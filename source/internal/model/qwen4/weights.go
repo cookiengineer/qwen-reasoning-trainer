@@ -57,6 +57,11 @@ type LayerWeights struct {
 	FfnGateExps     *Weight // [n_embd, n_ff_exp, n_expert]
 	FfnUpExps       *Weight
 	FfnDownExps     *Weight // [n_ff_exp, n_embd, n_expert]
+	// Stable per-expert views used by the forward pass. The pointers are the
+	// device weight-cache keys, so they must not be recreated per token.
+	FfnGateExpsV []*Weight
+	FfnUpExpsV   []*Weight
+	FfnDownExpsV []*Weight
 
 	// PLE layer.
 	PLEKey      *Weight
@@ -276,6 +281,23 @@ func LoadFromGGUF(g gguf.TensorSource, mc *modelcfg.Config) (*Weights, error) {
 		}
 		if err := wgt(&lw.FfnDownExps, "ffn_down_exps.weight"); err != nil {
 			return nil, err
+		}
+		if lw.FfnGateExps != nil {
+			n := lw.FfnGateExps.ExpertCount()
+			lw.FfnGateExpsV = make([]*Weight, n)
+			lw.FfnUpExpsV = make([]*Weight, n)
+			lw.FfnDownExpsV = make([]*Weight, n)
+			for e := 0; e < n; e++ {
+				if lw.FfnGateExpsV[e], err = lw.FfnGateExps.Expert(e); err != nil {
+					return nil, err
+				}
+				if lw.FfnUpExpsV[e], err = lw.FfnUpExps.Expert(e); err != nil {
+					return nil, err
+				}
+				if lw.FfnDownExpsV[e], err = lw.FfnDownExps.Expert(e); err != nil {
+					return nil, err
+				}
+			}
 		}
 
 		if cfg.HasPLE() && il == cfg.PLELayer {

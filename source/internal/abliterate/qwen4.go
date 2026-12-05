@@ -2,6 +2,9 @@ package abliterate
 
 import (
 	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen38"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen4"
@@ -102,16 +105,41 @@ func AblateQwen4(w *qwen4.Weights, dirs [][]float64, p Params) (int, error) {
 			weight := p.MLP.weightAt(il)
 			if weight != 0 {
 				n := lw.FfnDownExps.ExpertCount()
-				for e := 0; e < n; e++ {
-					view, err := lw.FfnDownExps.Expert(e)
-					if err != nil {
-						return changed, err
-					}
-					if err := ablateWeightInPlace(view, v, weight, p.RowNormalization); err != nil {
-						return changed, fmt.Errorf("layer %d expert %d: %w", il, e, err)
-					}
-					changed++
+				workers := runtime.GOMAXPROCS(0)
+				if workers > n {
+					workers = n
 				}
+				jobs := make(chan int)
+				var wg sync.WaitGroup
+				var once sync.Once
+				var firstErr error
+				var done int64
+				for w := 0; w < workers; w++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						for e := range jobs {
+							view, err := lw.FfnDownExps.Expert(e)
+							if err == nil {
+								err = ablateWeightInPlace(view, v, weight, p.RowNormalization)
+							}
+							if err != nil {
+								once.Do(func() { firstErr = fmt.Errorf("layer %d expert %d: %w", il, e, err) })
+								continue
+							}
+							atomic.AddInt64(&done, 1)
+						}
+					}()
+				}
+				for e := 0; e < n; e++ {
+					jobs <- e
+				}
+				close(jobs)
+				wg.Wait()
+				if firstErr != nil {
+					return changed, firstErr
+				}
+				changed += int(done)
 			}
 		}
 	}

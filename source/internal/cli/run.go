@@ -410,6 +410,15 @@ func cmdAbliterateQwen4(cfg *Config, path string, mc *modelcfg.Config, goodLines
 	}
 	fmt.Fprintf(stderr, "weights loaded in %s\n", time.Since(t0).Round(time.Millisecond))
 	m := qwen4.NewModel(w)
+	be, err := resolveBackend(uint64(set.Size())+gpuHeadroomBytes, cfg, stderr)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	if be != nil {
+		defer func() { m.FreeDevice(); be.Close() }()
+		m.Backend = be
+	}
 
 	good := encodePrompts(vocab, system, goodLines)
 	bad := encodePrompts(vocab, system, badLines)
@@ -878,9 +887,6 @@ func cmdRun(cfg *Config, stdout, stderr io.Writer) int {
 // implementation for Qwen4's HC/MoE/PLE graph is added separately; until then
 // this keeps the real-model smoke test and correctness work CPU-only.
 func runQwen4Host(cfg *Config, path string, tokens []int32, gen int, stdout, stderr io.Writer) int {
-	if cfg.Backend == "vulkan" {
-		fmt.Fprintln(stderr, "warning: Qwen4 Vulkan forward is not wired yet; using the host path")
-	}
 	set, err := gguf.OpenSetPath(path)
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
@@ -906,6 +912,15 @@ func runQwen4Host(cfg *Config, path string, tokens []int32, gen int, stdout, std
 	}
 	fmt.Fprintf(stderr, "weights loaded in %s\n", time.Since(t0).Round(time.Millisecond))
 	m := qwen4.NewModel(w)
+	be, err := resolveBackend(uint64(set.Size())+gpuHeadroomBytes, cfg, stderr)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	if be != nil {
+		defer func() { m.FreeDevice(); be.Close() }()
+		m.Backend = be
+	}
 	st := qwen4.NewState(m.Cfg)
 	t1 := time.Now()
 	res, err := m.Forward(tokens, qwen4.ForwardOptions{State: st, LastTokenOnly: true})
@@ -996,6 +1011,27 @@ func cmdEvaluate(cfg *Config, stdout, stderr io.Writer) int {
 	if *promptsFile == "" && *pplFile == "" && *tasksFile == "" {
 		fmt.Fprintln(stderr, "error: one of --prompts, --perplexity, or --tasks is required")
 		return 2
+	}
+
+	// Qwen4 has its own evaluator; detect it before building the Qwen3.8 model.
+	prePath, err := resolveModel(cfg, stderr)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	preSet, err := gguf.OpenSetPath(prePath)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	preMC, err := modelcfg.FromGGUF(preSet)
+	preSet.Close()
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	if preMC.Arch == "qwen4exp" {
+		return cmdEvaluateQwen4(cfg, prePath, *promptsFile, *baseFile, *system, *maxTokens, *kw, *pplFile, *tasksFile, stdout, stderr)
 	}
 
 	newModel := func(path string, be compute.Backend) (*qwen38.Model, *tokenizer.Vocab, func(), error) {
@@ -1127,6 +1163,108 @@ func cmdEvaluate(cfg *Config, stdout, stderr io.Writer) int {
 
 // cmdDataset tokenizes extractor JSONL with the model chat template and reports
 // assistant-only loss-mask statistics.
+func cmdEvaluateQwen4(cfg *Config, path, promptsFile, baseFile, system string, maxTokens int, kw, pplFile, tasksFile string, stdout, stderr io.Writer) int {
+	if pplFile != "" || tasksFile != "" {
+		fmt.Fprintln(stderr, "error: --perplexity/--tasks are not implemented for Qwen4 yet; use --prompts")
+		return 2
+	}
+	if promptsFile == "" {
+		fmt.Fprintln(stderr, "error: --prompts is required for Qwen4 evaluation")
+		return 2
+	}
+	type loaded struct {
+		m     *qwen4.Model
+		vocab *tokenizer.Vocab
+		set   *gguf.Set
+		be    compute.Backend
+	}
+	load := func(p string) (*loaded, error) {
+		set, err := gguf.OpenSetPath(p)
+		if err != nil {
+			return nil, err
+		}
+		mc, err := modelcfg.FromGGUF(set)
+		if err != nil {
+			set.Close()
+			return nil, err
+		}
+		vocab, err := tokenizer.FromGGUF(set.Files[0])
+		if err != nil {
+			set.Close()
+			return nil, err
+		}
+		w, err := qwen4.LoadFromGGUF(set, mc)
+		if err != nil {
+			set.Close()
+			return nil, err
+		}
+		m := qwen4.NewModel(w)
+		be, err := resolveBackend(uint64(set.Size())+gpuHeadroomBytes, cfg, stderr)
+		if err != nil {
+			set.Close()
+			return nil, err
+		}
+		if be != nil {
+			m.Backend = be
+		}
+		return &loaded{m: m, vocab: vocab, set: set, be: be}, nil
+	}
+	lines := readLines(promptsFile, 0)
+	if len(lines) == 0 {
+		fmt.Fprintln(stderr, "error: no prompts loaded")
+		return 2
+	}
+	keywords := evaluate.DefaultKeywords
+	if kw != "" {
+		keywords = strings.Split(kw, ",")
+	}
+
+	cur, err := load(path)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	defer func() {
+		cur.m.FreeDevice()
+		if cur.be != nil {
+			cur.be.Close()
+		}
+		cur.set.Close()
+	}()
+	prompts := encodePrompts(cur.vocab, system, lines)
+	rate, err := evaluate.RefusalRateQwen4(cur.m, cur.vocab, prompts, maxTokens, keywords)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "refusal_rate: %.4f (%d prompts, up to %d tokens)\n", rate, len(prompts), maxTokens)
+
+	if baseFile != "" {
+		baseline, err := load(baseFile)
+		if err != nil {
+			fmt.Fprintln(stderr, "error:", err)
+			return 1
+		}
+		baseLogits, err := evaluate.BaselineLogitsQwen4(baseline.m, prompts)
+		baseline.m.FreeDevice()
+		if baseline.be != nil {
+			baseline.be.Close()
+		}
+		baseline.set.Close()
+		if err != nil {
+			fmt.Fprintln(stderr, "error:", err)
+			return 1
+		}
+		kl, err := evaluate.KLFromBaselineQwen4(baseLogits, cur.m, prompts)
+		if err != nil {
+			fmt.Fprintln(stderr, "error:", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "kl_divergence: %.5f\n", kl)
+	}
+	return 0
+}
+
 func cmdDataset(cfg *Config, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("dataset", flag.ContinueOnError)
 	fs.SetOutput(stderr)

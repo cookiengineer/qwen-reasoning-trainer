@@ -3,21 +3,79 @@ package qwen4
 import (
 	"fmt"
 	"math"
+	"sync"
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/quant"
 )
 
-// Model binds configuration and weights for a host forward pass.
+// Model binds configuration and weights for a forward pass. When Backend is
+// set the large matmuls run on the device; the Qwen4-specific HC, routing,
+// PLE and attention state stays on the host until dedicated kernels land.
 type Model struct {
 	Cfg *Config
 	W   *Weights
+
+	Backend    compute.Backend
+	devWeights map[*Weight]compute.Buffer
+	devMu      sync.Mutex
 }
 
 // NewModel creates a model from loaded weights.
 func NewModel(w *Weights) *Model { return &Model{Cfg: w.Cfg, W: w} }
 
 func (m *Model) mm(w *Weight, x *compute.Tensor) (*compute.Tensor, error) {
-	return w.MatMulParallel(x)
+	// BF16/F16 weights are small (PLE key/value, indexer) and the Vulkan
+	// dequant shaders do not cover BF16; keep them on the host.
+	if m.Backend == nil || w.Typ == quant.TypeBF16 || w.Typ == quant.TypeF16 ||
+		int64(w.In())*int64(w.Out()) < 1<<18 {
+		return w.MatMulParallel(x)
+	}
+	m.devMu.Lock()
+	if m.devWeights == nil {
+		m.devWeights = map[*Weight]compute.Buffer{}
+	}
+	wb, ok := m.devWeights[w]
+	m.devMu.Unlock()
+	var err error
+	if !ok {
+		wb, err = m.Backend.UploadWeight(w.Typ, w.Raw, w.Dims)
+		if err != nil {
+			return nil, err
+		}
+		m.devMu.Lock()
+		if existing, ok := m.devWeights[w]; ok {
+			m.Backend.Free(wb)
+			wb = existing
+		} else {
+			m.devWeights[w] = wb
+		}
+		m.devMu.Unlock()
+	}
+	xb, err := m.Backend.Upload(x)
+	if err != nil {
+		return nil, err
+	}
+	defer m.Backend.Free(xb)
+	ob, err := m.Backend.MatMulWeight(wb, xb)
+	if err != nil {
+		return nil, err
+	}
+	defer m.Backend.Free(ob)
+	return m.Backend.Download(ob)
+}
+
+// FreeDevice releases the lazily uploaded device weights.
+func (m *Model) FreeDevice() {
+	if m.Backend == nil {
+		return
+	}
+	m.devMu.Lock()
+	defer m.devMu.Unlock()
+	for _, b := range m.devWeights {
+		m.Backend.Free(b)
+	}
+	m.devWeights = nil
 }
 
 // ForwardOptions controls what the forward pass returns.
@@ -558,19 +616,10 @@ func (m *Model) swiglu(gate, up, down *Weight, x *compute.Tensor) (*compute.Tens
 }
 
 func (m *Model) routedExpert(lw *LayerWeights, e int, x *compute.Tensor) (*compute.Tensor, error) {
-	gw, err := lw.FfnGateExps.Expert(e)
-	if err != nil {
-		return nil, err
+	if e < 0 || e >= len(lw.FfnGateExpsV) {
+		return nil, fmt.Errorf("qwen4: expert %d out of range", e)
 	}
-	uw, err := lw.FfnUpExps.Expert(e)
-	if err != nil {
-		return nil, err
-	}
-	dw, err := lw.FfnDownExps.Expert(e)
-	if err != nil {
-		return nil, err
-	}
-	return m.swiglu(gw, uw, dw, x)
+	return m.swiglu(lw.FfnGateExpsV[e], lw.FfnUpExpsV[e], lw.FfnDownExpsV[e], x)
 }
 
 // pleLayer implements the Qwen4 per-layer n-gram embedding and dilated conv.

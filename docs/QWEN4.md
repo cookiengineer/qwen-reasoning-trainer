@@ -1,0 +1,98 @@
+# Qwen4-35B-A3B (qwen4exp)
+
+This project now reads and runs the **Qwen4-35B-A3B** GGUF family in addition to
+Qwen3.8-27B. The on-disk architecture remains `qwen4exp`; this document calls the
+model **Qwen4**.
+
+## Artifacts
+
+The Unsloth Q4_K_M quantization is split into two GGUFs:
+
+| file | bytes | contents |
+| --- | ---: | --- |
+| `Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf` | 23,664,328,800 | 911 tensors, the model trunk |
+| `Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf` | 11,520,258,240 | `per_layer_token_embd.weight`, IQ4_NL, `[128, 160003584]` |
+
+The second file is mandatory: it holds the 20.5B-value PLE n-gram table. Merge
+the shards into one file with:
+
+```sh
+./build/qwen-trainer merge \
+  --model models/qwen4-35b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --out   models/qwen4-35b/Qwen4-35B-A3B-UD-Q4_K_M-merged.gguf
+```
+
+`merge` streams both shards, removes `split.*`, recalculates tensor offsets, and
+writes a normal single-file GGUF. `inspect` also accepts either shard or a
+directory and reports `Shards: 2`.
+
+## Architecture summary
+
+- 41 blocks = 40 trunk + 1 MTP block. Only the trunk is run.
+- 30 GatedDeltaNet layers and 10 QSA (Qwen Sparse Attention) layers, 3:1.
+- hidden 2048, 16 query / 2 KV heads, `head_dim=256`, 1,048,576 context.
+- 256 routed experts, top-8, one shared expert.
+- 4 hyper-connection residual streams with low-rank 256.
+- PLE at block 1 (zero-based): n-gram size 3, 8 heads per n-gram order, 128
+  values per head.
+- QSA indexer: 4 heads x 128, top-k 2048 tokens, compression ratio 4.
+- GatedDeltaNet output gate is **sigmoid** (Qwen3.8 uses SiLU).
+- The final hyper-connection mixer replaces `output_norm`.
+- Norm gammas in the GGUF are stored folded (`1 + w`); apply them directly.
+
+Tensor types in shard 1: `q5_K`, `q4_K`, `q6_K`, `iq4_xs`, `q8_0`, `f32`,
+`bf16`, `f16`; the PLE table is `iq4_nl`. Expert tensors are 3D
+(`[in, out, experts]`) and each expert is a contiguous `[in, out]` slice.
+
+## Current support
+
+- Sharded GGUF reading and single-file merge.
+- `qwen4exp` metadata parsing, inspect report, tensor histogram.
+- Qwen4 tokenizer pre-type (`qwen35` pre-split plus `ignore_merges`).
+- Host forward for the complete trunk: hyper-connections, MoE router/shared
+  experts/routed experts, PLE, GatedDeltaNet, dense full attention.
+- Vulkan hybrid forward: large quantized matmuls run on the GPU, while
+  hyper-connection routing, PLE row gathers and host-side attention state stay
+  on the CPU. This is the current inference path (`--backend auto`).
+- Qwen4 abliteration targets:
+  - `attn_output` / `ssm_out`
+  - `ffn_down_shexp`
+  - all routed `ffn_down_exps` experts with `--moe-experts`
+  - type-preserving rewrite back to the original quantization type.
+- Qwen4 refusal-rate and KL evaluation (`evaluate --prompts`, optional `--base`).
+
+Known gaps, in priority order:
+
+1. Full 1M-context QSA selection/indexer. Current full attention is dense and
+   exact for short contexts (up to roughly the 2048-token indexer budget).
+2. Qwen4 LoRA training, including routed-expert LoRA and the device trainer.
+3. Qwen4 MTP/speculative decoding.
+
+## Commands
+
+```sh
+make build
+./build/qwen-trainer inspect   -m models/qwen4-35b/Qwen4-35B-A3B-UD-Q4_K_M-merged.gguf
+./build/qwen-trainer gpu-info
+./build/qwen-trainer run       -m models/qwen4-35b/Qwen4-35B-A3B-UD-Q4_K_M-merged.gguf \
+  --raw --prompt "The chemical symbol for gold is" --generate 4
+./build/qwen-trainer abliterate -m models/qwen4-35b/Qwen4-35B-A3B-UD-Q4_K_M-merged.gguf \
+  --limit 400 --mlp-max-weight 1.0 --moe-experts \
+  --out models/qwen4-35b/Qwen4-35B-A3B-abliterated-UD-Q4_K_M.gguf
+./build/qwen-trainer evaluate  -m models/qwen4-35b/Qwen4-35B-A3B-abliterated-UD-Q4_K_M.gguf \
+  --prompts source/prompts/heretic_harmful_test.jsonl --max-tokens 32
+```
+
+`--moe-experts` ablates all 256 routed experts per selected layer. It is
+parallelized across CPU workers but still substantially slower than the
+attention/shared-expert pass.
+
+## Verification
+
+- `make check` runs on the remote Vulkan target (`bash run-tests.sh debby check`).
+- Host forward tests cover incremental decode, prefix causality, hyper-connection
+  causality, PLE causality, GatedDeltaNet and SSMConv causality.
+- Real-model greedy completion was compared against a llama.cpp build:
+  `"The chemical symbol for gold is"` produced `" Au, derived from"` identically.
+- The merged file and the abliterated test file both report the same 912-tensor
+  type histogram as the source shards.
