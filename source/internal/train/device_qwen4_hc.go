@@ -258,6 +258,59 @@ func (d *DeviceHCMix) Backward(dMixed, dInject *compute.Tensor) (*compute.Tensor
 	if err != nil {
 		return nil, err
 	}
+	if dInject != nil && d.inject != nil {
+		dib, err := d.be.Upload(dInject)
+		if err != nil {
+			return nil, err
+		}
+		defer d.be.Free(dib)
+		// injectOut = 2*sigmoid(raw/hc); d raw = dOut * 2*s*(1-s).
+		one := compute.NewF32(d.hc, d.t)
+		for i := range one.F32 {
+			one.F32[i] = 1
+		}
+		oneB, err := d.be.Upload(one)
+		if err != nil {
+			return nil, err
+		}
+		defer d.be.Free(oneB)
+		oneMinus, err := d.be.Binary(compute.BinarySub, oneB, d.injSig)
+		if err != nil {
+			return nil, err
+		}
+		defer d.be.Free(oneMinus)
+		deriv, err := d.be.Binary(compute.BinaryMul, d.injSig, oneMinus)
+		if err != nil {
+			return nil, err
+		}
+		dRaw, err := d.be.Binary(compute.BinaryMul, dib, deriv)
+		d.be.Free(deriv)
+		if err != nil {
+			return nil, err
+		}
+		scaleRaw, err := d.be.Scale(dRaw, 2/float32(d.hc))
+		d.be.Free(dRaw)
+		if err != nil {
+			return nil, err
+		}
+		dXfInj, err := d.be.MatMulWeightTranspose(d.inject, scaleRaw)
+		d.be.Free(scaleRaw)
+		if err != nil {
+			return nil, err
+		}
+		dXnInj, err := d.slice(dXfInj, d.n, d.hc, d.t)
+		if err != nil {
+			d.be.Free(dXfInj)
+			return nil, err
+		}
+		sum, err := d.be.Binary(compute.BinaryAdd, dXn, dXnInj)
+		d.be.Free(dXfInj)
+		if err != nil {
+			return nil, err
+		}
+		d.be.Free(dXn)
+		dXn = sum
+	}
 	defer d.be.Free(dXn)
 	dNorm, err := d.hcbe.StreamGamma(dXn, d.gamma, d.n, d.hc, d.t)
 	if err != nil {

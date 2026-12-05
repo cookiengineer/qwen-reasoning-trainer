@@ -111,9 +111,9 @@ loss 5.5218, and a 692 MB adapter checkpoint. The frozen base matmuls are
 offloaded to Vulkan when a backend is available; the autograd graph, LoRA
 adapters and optimizer still live on the host. Device hyper-connection, PLE, sparse MoE, full-attention and GatedDeltaNet
 blocks (forward and backward) are implemented and gradient-checked. The MoE
-block includes shared- and routed-expert LoRA plus device adapter gradients.
-The next milestone is the full assembled device layer/model graph and device
-optimizer/checkpointing.
+block includes shared- and routed-expert LoRA; attention and GDN include their
+projection LoRA. The remaining work is the full assembled device layer/model
+graph and device optimizer/checkpointing.
 
 ## Verification
 
