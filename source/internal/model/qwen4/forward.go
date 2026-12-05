@@ -107,6 +107,9 @@ type State struct {
 	// history for the single PLE layer.
 	PLEPrev []int32
 	PLEConv []float32
+
+	// QSA holds the compressed indexer keys for each indexed attention layer.
+	QSA []*qsaGroupCache
 }
 
 type kvCache struct {
@@ -120,6 +123,7 @@ func NewState(cfg *Config) *State {
 		Conv: make([][]float32, cfg.NLayer),
 		SSM:  make([][]float32, cfg.NLayer),
 		KV:   make([]*kvCache, cfg.NLayer),
+		QSA:  make([]*qsaGroupCache, cfg.NLayer),
 	}
 	for il := 0; il < cfg.NLayer; il++ {
 		if cfg.IsRecurrent(il) {
@@ -128,6 +132,10 @@ func NewState(cfg *Config) *State {
 			continue
 		}
 		s.KV[il] = &kvCache{}
+		if cfg.Indexed(il) && cfg.IndexerDim > 0 {
+			r := cfg.CompressRatio(il)
+			s.QSA[il] = &qsaGroupCache{raw: make([]float32, r*cfg.IndexerDim)}
+		}
 	}
 	if cfg.HasPLE() {
 		s.PLEPrev = []int32{cfg.PLEEOS, cfg.PLEEOS}
@@ -492,7 +500,17 @@ func (m *Model) fullAttn(lw *LayerWeights, h *compute.Tensor, positions []int32,
 	}
 	scale := float32(1 / math.Sqrt(float64(hd)))
 	kc, vc, total := appendKV(st.KV[il], kn, vn, hd, cfg.NHeadKV, T)
-	attn, err := compute.Attention(q, kc, vc, nHead, cfg.NHeadKV, scale, T == total)
+	var attn *compute.Tensor
+	if cfg.Indexed(il) {
+		if err := m.qsaAppendKeys(lw, h, positions, st, il); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.Indexed(il) && lw.IndexerQProj != nil && total > cfg.IndexerTopK+cfg.CompressRatio(il)-1 {
+		attn, err = m.qsaAttention(lw, h, positions, st, il, q, kc, vc, nHead, cfg.NHeadKV, hd, T)
+	} else {
+		attn, err = compute.Attention(q, kc, vc, nHead, cfg.NHeadKV, scale, T == total)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -804,3 +804,47 @@ func TestPLEStages(t *testing.T) {
 	cmp("conv", a.conv, b.conv)
 	cmp("hidden", a.hidden, b.hidden)
 }
+
+func TestQSACausality(t *testing.T) {
+	m, tokens := tinyQwen4(t)
+	m.Cfg.IndexerTopK = 2 // one group of budget; forces selection for T > 3
+	toks := append(append([]int32{}, tokens...), 4, 5, 6)
+	fullState := NewState(m.Cfg)
+	full, err := m.Forward(toks, ForwardOptions{State: fullState, LastTokenOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := NewState(m.Cfg)
+	if _, err := m.Forward(toks[:3], ForwardOptions{State: st, LastTokenOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	inc, err := m.Forward(toks[3:], ForwardOptions{State: st, LastTokenOnly: true, Positions: []int32{3, 4, 5}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range full.Logits.F32 {
+		if d := math.Abs(float64(full.Logits.F32[i] - inc.Logits.F32[i])); d > 1e-4 {
+			t.Fatalf("logit %d: full %g incremental %g diff %g", i, full.Logits.F32[i], inc.Logits.F32[i], d)
+		}
+	}
+}
+
+func TestQSAMatchesDenseWhenAllGroupsFit(t *testing.T) {
+	m, tokens := tinyQwen4(t)
+	toks := append(append([]int32{}, tokens...), 4, 5, 6)
+	states := make([]*compute.Tensor, 2)
+	for k, topK := range []int{100, 4} {
+		m.Cfg.IndexerTopK = topK
+		st := NewState(m.Cfg)
+		res, err := m.Forward(toks, ForwardOptions{State: st, LastTokenOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		states[k] = res.Logits
+	}
+	for i := range states[0].F32 {
+		if d := math.Abs(float64(states[0].F32[i] - states[1].F32[i])); d > 1e-3 {
+			t.Fatalf("logit %d: dense %g qsa %g diff %g", i, states[0].F32[i], states[1].F32[i], d)
+		}
+	}
+}
