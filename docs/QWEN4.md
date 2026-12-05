@@ -59,14 +59,21 @@ Tensor types in shard 1: `q5_K`, `q4_K`, `q6_K`, `iq4_xs`, `q8_0`, `f32`,
   - `ffn_down_shexp`
   - all routed `ffn_down_exps` experts with `--moe-experts`
   - type-preserving rewrite back to the original quantization type.
+  - a one-prompt all-expert smoke test ablated 7,482 matrices successfully.
 - Qwen4 refusal-rate and KL evaluation (`evaluate --prompts`, optional `--base`).
+
+- QSA indexer implemented: raw-key group pooling, K normalization + RoPE,
+  indexer scoring, top-k group selection, tail retention, and selected-block
+  attention. Dense attention remains the exact fast path up to the indexer
+  budget.
 
 Known gaps, in priority order:
 
-1. Full 1M-context QSA selection/indexer. Current full attention is dense and
-   exact for short contexts (up to roughly the 2048-token indexer budget).
-2. Qwen4 LoRA training, including routed-expert LoRA and the device trainer.
-3. Qwen4 MTP/speculative decoding.
+1. Qwen4 LoRA training, including routed-expert LoRA and the device trainer.
+2. Qwen4 MTP/speculative decoding.
+3. Real 1M-context validation and a device-resident quantized KV cache. The
+   current host KV cache scales with context and is not suitable for 1M tokens
+   on the 48 GB target.
 
 ## Commands
 
