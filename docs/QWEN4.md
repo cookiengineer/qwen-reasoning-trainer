@@ -109,10 +109,11 @@ the Vulkan training kernels are being added:
 A real 35B one-step smoke completed with 30,940 adapters (all routed experts),
 loss 5.5218, and a 692 MB adapter checkpoint. The frozen base matmuls are
 offloaded to Vulkan when a backend is available; the autograd graph, LoRA
-adapters and optimizer still live on the host. Device hyper-connection, PLE and
-sparse MoE blocks (forward and activation backward) are implemented and
-gradient-checked. The next milestone is expert LoRA inside the device MoE,
-Qwen4 device attention/GDN variants, and the full assembled device graph.
+adapters and optimizer still live on the host. Device hyper-connection, PLE, sparse MoE, full-attention and GatedDeltaNet
+blocks (forward and backward) are implemented and gradient-checked. The MoE
+block includes shared- and routed-expert LoRA plus device adapter gradients.
+The next milestone is the full assembled device layer/model graph and device
+optimizer/checkpointing.
 
 ## Verification
 
