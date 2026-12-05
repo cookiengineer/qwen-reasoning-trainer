@@ -28,6 +28,8 @@ type RenderOptions struct {
 	AddGenerationPrompt bool
 	// Tools is the tool/function registry used to render the tools preamble.
 	Tools []ToolSchema
+	// Template selects the chat template family: "qwen38" (default) or "qwen4".
+	Template string
 }
 
 // DefaultRenderOptions returns the model template's defaults.
@@ -36,6 +38,7 @@ func DefaultRenderOptions() RenderOptions {
 		EnableThinking:   true,
 		ReasoningEffort:  "xhigh",
 		PreserveThinking: true,
+		Template:         "qwen38",
 	}
 }
 
@@ -58,6 +61,9 @@ const toolsPreambleSuffix = "\n</tools>" +
 // Every assistant message becomes a Loss=true segment; system, user, and tool
 // messages are Loss=false context.
 func RenderSegments(msgs []ChatMessage, opt RenderOptions) ([]Segment, error) {
+	if opt.Template == "qwen4" {
+		return renderQwen4Segments(msgs, opt)
+	}
 	if len(msgs) == 0 {
 		return nil, fmt.Errorf("dataset: no messages")
 	}

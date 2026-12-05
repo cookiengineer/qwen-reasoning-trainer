@@ -215,3 +215,76 @@ func TestEncodeSegmentsMask(t *testing.T) {
 		t.Fatalf("mask = %v", mask)
 	}
 }
+
+func TestRenderQwen4Segments(t *testing.T) {
+	msgs := []ChatMessage{
+		{Role: "system", Content: "You are helpful."},
+		{Role: "user", Content: "Hello"},
+		{Role: "assistant", Content: "Hi", ReasoningContent: "Because"},
+	}
+	opt := DefaultRenderOptions()
+	opt.Template = "qwen4"
+	opt.ReasoningEffort = "high"
+	opt.AddGenerationPrompt = true
+	segs, err := RenderSegments(msgs, opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var text string
+	sawAssistantLoss := false
+	for _, s := range segs {
+		text += s.Text
+		if s.Loss {
+			sawAssistantLoss = true
+		}
+	}
+	for _, want := range []string{
+		"<|im_start|>system\nReasoning effort is set to high.",
+		"You are helpful.",
+		"<|im_start|>user\nHello<|im_end|>\n",
+		"<|im_start|>assistant\n<think>Because</think>Hi<|im_end|>\n",
+		"<|im_start|>assistant\n<think>",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q in %q", want, text)
+		}
+	}
+	if !sawAssistantLoss {
+		t.Error("assistant segment did not have Loss=true")
+	}
+
+	opt.EnableThinking = false
+	opt.AddGenerationPrompt = true
+	segs, err = RenderSegments(msgs, opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text = ""
+	for _, s := range segs {
+		text += s.Text
+	}
+	if !strings.Contains(text, "Reasoning effort is set to off.") {
+		t.Errorf("missing off effort: %q", text)
+	}
+	if !strings.Contains(text, "<|im_start|>assistant\n<think></think>") {
+		t.Errorf("missing closed generation think: %q", text)
+	}
+}
+
+func TestRenderQwen4Tools(t *testing.T) {
+	msgs := []ChatMessage{{Role: "user", Content: "hi"}}
+	opt := DefaultRenderOptions()
+	opt.Template = "qwen4"
+	opt.Tools = []ToolSchema{{Name: "read_file", Description: "read", Parameters: json.RawMessage("{}")}}
+	segs, err := RenderSegments(msgs, opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var text string
+	for _, s := range segs {
+		text += s.Text
+	}
+	if !strings.Contains(text, qwen4Tools) || !strings.Contains(text, "read_file") {
+		t.Fatalf("tools preamble missing: %q", text)
+	}
+}

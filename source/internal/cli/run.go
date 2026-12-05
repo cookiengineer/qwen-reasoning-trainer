@@ -1309,6 +1309,11 @@ func cmdDataset(cfg *Config, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
+	mc, err := modelcfg.FromGGUF(g)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
 
 	d, err := dataset.OpenAll(datasets, dataset.WithSubagents(*subagents))
 	if err != nil {
@@ -1322,6 +1327,9 @@ func cmdDataset(cfg *Config, stdout, stderr io.Writer) int {
 	}
 
 	opt := dataset.DefaultBuildOptions()
+	if mc.Arch == "qwen4exp" {
+		opt.Render.Template = "qwen4"
+	}
 	opt.MaxSeqLen = *seqLen
 	opt.MinTargetTokens = *minTarget
 	opt.Render.ReasoningEffort = *effort
