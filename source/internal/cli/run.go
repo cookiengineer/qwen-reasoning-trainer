@@ -1391,6 +1391,120 @@ func cmdStatus(cfg *Config, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func cmdTrainQwen4(cfg *Config, path string, mc *modelcfg.Config, vocab *tokenizer.Vocab, datasets []string, steps, seqLen int, lr float64, rank int, alpha float64, accum, warmup int, maxGrad float64, seed int64, out, adapterOut string, valRatio float64, subagents bool, limit int, resume string, saveEvery int, evalCkpt string, stdout, stderr io.Writer) int {
+	if evalCkpt != "" {
+		fmt.Fprintln(stderr, "error: --eval-checkpoint is not implemented for Qwen4; use --adapter-out and merge manually")
+		return 2
+	}
+	if resume != "" || saveEvery > 0 {
+		fmt.Fprintln(stderr, "error: Qwen4 device checkpoints are not implemented yet; remove --resume/--save-every")
+		return 2
+	}
+	if cfg.Backend == "vulkan" {
+		fmt.Fprintln(stderr, "warning: Qwen4 device training is not implemented yet; using the host autograd graph")
+	}
+	set, err := gguf.OpenSetPath(path)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	defer set.Close()
+	fmt.Fprintf(stderr, "loading Qwen4 weights from %d shard(s)...\n", len(set.Files))
+	w, err := qwen4.LoadFromGGUF(set, mc)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	cfgq, err := qwen4.FromModelcfg(mc)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	fmt.Fprintln(stderr, "warning: the Qwen4 host trainer builds an autograd graph per token; use small --seq-len/--limit for now")
+	lo := train.Qwen4LoRA()
+	lo.Rank = rank
+	lo.Alpha = float32(alpha)
+	tm := train.NewQwen4Model(cfgq, w, lo, uint64(seed))
+
+	d, err := dataset.OpenAll(datasets, dataset.WithSubagents(subagents))
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	recs, err := d.Sessions()
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	if limit > 0 && len(recs) > limit {
+		recs = recs[:limit]
+	}
+	bo := dataset.DefaultBuildOptions()
+	bo.Render.Template = "qwen4"
+	bo.MaxSeqLen = seqLen
+	bo.Render.Tools = d.Manifest.Tools
+	exs, err := dataset.BuildExamples(vocab, recs, bo)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	if len(exs) == 0 {
+		fmt.Fprintln(stderr, "error: no training examples built")
+		return 1
+	}
+	toTrain := func(src []dataset.Example) []train.Example {
+		out := make([]train.Example, len(src))
+		for i, e := range src {
+			mask := make([]bool, len(e.Mask))
+			for j, m := range e.Mask {
+				mask[j] = m != 0
+			}
+			out[i] = train.Example{Tokens: e.IDs, LossMask: mask}
+		}
+		return out
+	}
+	trainSet, valSet := dataset.Split(exs, valRatio)
+	data := toTrain(trainSet)
+	valData := toTrain(valSet)
+	fmt.Fprintf(stderr, "training: %d examples (%d val), %d adapters, %d trainable tensors\n",
+		len(data), len(valSet), len(tm.Adapters()), len(tm.Params()))
+	if len(valSet) > 0 {
+		fmt.Fprintf(stderr, "val loss before: %.4f\n", meanLoss(tm, valData))
+	}
+	params := tm.Params()
+	o := train.NewAdamW(train.DefaultAdamW(float32(lr)), params)
+	sched := train.CosineSchedule(float32(lr), float32(lr)*0.1, warmup, steps)
+	tr := &train.Trainer{Cfg: train.TrainerConfig{Steps: steps, Accum: accum, MaxGradNorm: float32(maxGrad), LogEvery: 1, Seed: uint64(seed)}}
+	hist, err := tr.Run(tm, o, sched, data, func(step int, loss float32) {
+		if cfg.LogLevel != "quiet" {
+			fmt.Fprintf(stderr, "step %d/%d: loss %.4f lr %.2e\n", step+1, steps, loss, sched(step))
+		}
+	})
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	if len(hist) > 0 {
+		fmt.Fprintf(stderr, "final loss: %.4f\n", hist[len(hist)-1])
+	}
+	if adapterOut != "" {
+		if err := train.SaveCheckpoint(adapterOut, params); err != nil {
+			fmt.Fprintln(stderr, "error:", err)
+			return 1
+		}
+		fmt.Fprintf(stderr, "wrote adapters: %s\n", adapterOut)
+	}
+	if out != "" {
+		fmt.Fprintf(stderr, "merging adapters into %s...\n", out)
+		if err := tm.WriteMerged(set, out); err != nil {
+			fmt.Fprintln(stderr, "error:", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "wrote %s\n", out)
+	}
+	return 0
+}
+
 // cmdTrain runs QLoRA fine-tuning on the extractor dataset. The quantized base
 // is frozen and only F32 LoRA adapters are trained. It uses the device-resident
 // Vulkan graph by default and falls back to the host autograd reference when no
@@ -1468,6 +1582,11 @@ func cmdTrain(cfg *Config, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
+	}
+	if mc.Arch == "qwen4exp" {
+		return cmdTrainQwen4(cfg, path, mc, vocab, datasets, *steps, *seqLen, *lr, *rank, *alpha,
+			*accum, *warmup, *maxGrad, *seed, *out, *adapterOut, *valRatio, *subagents, *limit,
+			*resume, *saveEvery, *evalCkpt, stdout, stderr)
 	}
 	fmt.Fprintf(stderr, "loading weights from %s...\n", path)
 	w, err := qwen38.LoadFromGGUF(g, mc)
@@ -1856,7 +1975,7 @@ func runDeviceTrain(cfg *Config, g *gguf.File, w *qwen38.Weights, loCfg train.Lo
 	return 0
 }
 
-func meanLoss(tm *train.QwenModel, data []train.Example) float32 {
+func meanLoss(tm train.Model, data []train.Example) float32 {
 	if len(data) == 0 {
 		return 0
 	}

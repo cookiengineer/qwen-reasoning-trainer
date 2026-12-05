@@ -94,6 +94,18 @@ make build
 parallelized across CPU workers but still substantially slower than the
 attention/shared-expert pass.
 
+Qwen4 training currently uses the host autograd graph and includes routed-expert
+LoRA by default. Use small `--seq-len`, `--limit`, `--rank` and `--steps` while
+the Vulkan training kernels are being added:
+
+```sh
+./build/qwen-trainer train \
+  -m models/qwen4-35b/Qwen4-35B-A3B-UD-Q4_K_M-merged.gguf \
+  --dataset datasets/reasoning-hydraone \
+  --seq-len 64 --steps 1 --rank 4 --limit 1 \
+  --adapter-out models/qwen4-adapters.gob
+```
+
 ## Verification
 
 - `make check` runs on the remote Vulkan target (`bash run-tests.sh debby check`).
