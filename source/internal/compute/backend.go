@@ -132,6 +132,9 @@ type Backend interface {
 	Binary(op BinaryOp, a, b Buffer) (Buffer, error)
 	Scale(a Buffer, s float32) (Buffer, error)
 	MatMul(a, b Buffer) (Buffer, error)
+	// MatMulTranspose computes dX = W^T dY for a dense F32 weight [K,N] and
+	// dY [N,M], giving [K,M]. It is used for LoRA factors.
+	MatMulTranspose(w, dY Buffer) (Buffer, error)
 	RMSNorm(a, w Buffer, eps float32) (Buffer, error)
 	// RMSNormBack computes the RMSNorm input gradient; w may be nil.
 	RMSNormBack(a, w, dOut Buffer, eps float32) (Buffer, error)

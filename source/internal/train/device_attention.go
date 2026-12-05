@@ -6,7 +6,6 @@ import (
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen38"
-	"github.com/cookiengineer/qwen-reasoning-trainer/internal/quant"
 )
 
 // devLin is a device-resident frozen-weight linear layer plus its LoRA adapter.
@@ -20,6 +19,12 @@ type devLin struct {
 	// name is the GGUF tensor name of the frozen base weight, used to key the
 	// merged overrides (e.g. "blk.3.attn_q.weight").
 	name string
+	// The remaining fields describe a routed-expert view of a parent 3D
+	// tensor, so merged overrides can rewrite the right slice.
+	parentName string
+	parent     *qwen38.Weight
+	expert     int
+	expertW    bool
 }
 
 func newDevLin(be compute.Backend, w *qwen38.Weight, loCfg LoRAConfig, seed uint64) (devLin, error) {
@@ -28,20 +33,11 @@ func newDevLin(be compute.Backend, w *qwen38.Weight, loCfg LoRAConfig, seed uint
 		return devLin{}, err
 	}
 	l := NewLoRA(seed, w.In(), w.Out(), loCfg.Rank, loCfg.Alpha)
-	aRaw, err := quant.Quantize(quant.TypeF32, l.A.F32)
+	a, err := be.Upload(l.A)
 	if err != nil {
 		return devLin{}, err
 	}
-	a, err := be.UploadWeight(quant.TypeF32, aRaw, l.A.Dims)
-	if err != nil {
-		return devLin{}, err
-	}
-	bRaw, err := quant.Quantize(quant.TypeF32, l.B.F32)
-	if err != nil {
-		be.Free(a)
-		return devLin{}, err
-	}
-	b, err := be.UploadWeight(quant.TypeF32, bRaw, l.B.Dims)
+	b, err := be.Upload(l.B)
 	if err != nil {
 		be.Free(a)
 		return devLin{}, err

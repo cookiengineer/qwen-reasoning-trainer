@@ -1391,13 +1391,9 @@ func cmdStatus(cfg *Config, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func cmdTrainQwen4(cfg *Config, path string, mc *modelcfg.Config, vocab *tokenizer.Vocab, datasets []string, steps, seqLen int, lr float64, rank int, alpha float64, accum, warmup int, maxGrad float64, seed int64, out, adapterOut string, valRatio float64, subagents bool, limit int, resume string, saveEvery int, evalCkpt string, stdout, stderr io.Writer) int {
+func cmdTrainQwen4(cfg *Config, path string, mc *modelcfg.Config, vocab *tokenizer.Vocab, datasets []string, steps, seqLen int, lr float64, rank int, alpha float64, accum, warmup int, maxGrad float64, seed int64, out, adapterOut string, valRatio float64, subagents bool, limit int, resume string, saveEvery int, evalCkpt string, deviceTrain bool, stdout, stderr io.Writer) int {
 	if evalCkpt != "" {
 		fmt.Fprintln(stderr, "error: --eval-checkpoint is not implemented for Qwen4; use --adapter-out and merge manually")
-		return 2
-	}
-	if resume != "" || saveEvery > 0 {
-		fmt.Fprintln(stderr, "error: Qwen4 device checkpoints are not implemented yet; remove --resume/--save-every")
 		return 2
 	}
 	set, err := gguf.OpenSetPath(path)
@@ -1417,21 +1413,9 @@ func cmdTrainQwen4(cfg *Config, path string, mc *modelcfg.Config, vocab *tokeniz
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
-	fmt.Fprintln(stderr, "warning: the Qwen4 host trainer builds an autograd graph per token; use small --seq-len/--limit for now")
 	lo := train.Qwen4LoRA()
 	lo.Rank = rank
 	lo.Alpha = float32(alpha)
-	tm := train.NewQwen4Model(cfgq, w, lo, uint64(seed))
-	be, err := resolveBackend(uint64(set.Size())+gpuHeadroomBytes, cfg, stderr)
-	if err != nil {
-		fmt.Fprintln(stderr, "error:", err)
-		return 1
-	}
-	if be != nil {
-		defer func() { tm.FreeDevice(); be.Close() }()
-		tm.Backend = be
-		fmt.Fprintln(stderr, "Qwen4 base matmuls are offloaded to Vulkan; the autograd graph and adapters stay on the host")
-	}
 
 	d, err := dataset.OpenAll(datasets, dataset.WithSubagents(subagents))
 	if err != nil {
@@ -1473,6 +1457,43 @@ func cmdTrainQwen4(cfg *Config, path string, mc *modelcfg.Config, vocab *tokeniz
 	trainSet, valSet := dataset.Split(exs, valRatio)
 	data := toTrain(trainSet)
 	valData := toTrain(valSet)
+
+	if cfg.Backend != "cpu" && deviceTrain && evalCkpt == "" {
+		be, berr := resolveBackend(uint64(set.Size())+(8<<30), cfg, stderr)
+		if berr != nil {
+			fmt.Fprintln(stderr, "error:", berr)
+			return 1
+		}
+		if be != nil {
+			defer be.Close()
+			opts := deviceTrainOpts{
+				steps: steps, accum: accum, warmup: warmup, maxGrad: maxGrad, lr: lr,
+				seed: seed, checkpoint: true, adapterOut: adapterOut, out: out,
+				resume: resume, saveEvery: saveEvery,
+			}
+			devData := padQwen4Examples(data, seqLen)
+			devVal := padQwen4Examples(valData, seqLen)
+			return runQwen4DeviceTrain(cfg, set, w, cfgq, lo, devData, devVal, stdout, stderr, opts, be)
+		}
+	}
+
+	if resume != "" || saveEvery > 0 {
+		fmt.Fprintln(stderr, "error: Qwen4 device checkpoints require a Vulkan backend; remove --resume/--save-every or use --backend auto/vulkan")
+		return 2
+	}
+	fmt.Fprintln(stderr, "warning: the Qwen4 host trainer builds an autograd graph per token; use small --seq-len/--limit for now")
+	tm := train.NewQwen4Model(cfgq, w, lo, uint64(seed))
+	be, err := resolveBackend(uint64(set.Size())+gpuHeadroomBytes, cfg, stderr)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	if be != nil {
+		defer func() { tm.FreeDevice(); be.Close() }()
+		tm.Backend = be
+		fmt.Fprintln(stderr, "Qwen4 base matmuls are offloaded to Vulkan; the autograd graph and adapters stay on the host")
+	}
+
 	fmt.Fprintf(stderr, "training: %d examples (%d val), %d adapters, %d trainable tensors\n",
 		len(data), len(valSet), len(tm.Adapters()), len(tm.Params()))
 	if len(valSet) > 0 {
@@ -1512,6 +1533,224 @@ func cmdTrainQwen4(cfg *Config, path string, mc *modelcfg.Config, vocab *tokeniz
 	return 0
 }
 
+// padQwen4Examples pads every example to the fixed device sequence length so
+// the resident blocks keep their preallocated shapes. Padded positions are
+// masked out of the loss and are causally after every real token.
+func padQwen4Examples(src []train.Example, T int) []train.Example {
+	out := make([]train.Example, len(src))
+	for i, e := range src {
+		tokens := make([]int32, T)
+		mask := make([]bool, T)
+		n := len(e.Tokens)
+		if n > T {
+			n = T
+		}
+		copy(tokens, e.Tokens[:n])
+		for j := 0; j < n; j++ {
+			if j < len(e.LossMask) {
+				mask[j] = e.LossMask[j]
+			}
+		}
+		out[i] = train.Example{Tokens: tokens, LossMask: mask}
+	}
+	return out
+}
+
+func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwen4.Config, loCfg train.LoRAConfig, data, valData []train.Example, stdout, stderr io.Writer, o deviceTrainOpts, be compute.Backend) int {
+	T := 0
+	if len(data) > 0 {
+		T = len(data[0].Tokens)
+	}
+	for _, ex := range data {
+		if len(ex.Tokens) != T {
+			fmt.Fprintln(stderr, "error: internal Qwen4 padding mismatch")
+			return 1
+		}
+	}
+	if T < 2 {
+		fmt.Fprintln(stderr, "error: Qwen4 device path requires examples with at least 2 tokens")
+		return 1
+	}
+	dm, err := train.NewDeviceQwen4Model(be, qcfg, w, T, loCfg, uint64(o.seed))
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	defer dm.Free()
+	dm.SetCheckpoint(o.checkpoint)
+	if cfg.LogLevel != "quiet" {
+		logMemory(stderr, "device model resident")
+	}
+	opt, err := train.NewDeviceAdamW(be, train.DefaultAdamW(float32(o.lr)), dm.AdapterLins())
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+
+	startStep := 0
+	if o.resume != "" {
+		if _, statErr := os.Stat(o.resume); statErr == nil {
+			startStep, err = dm.LoadDeviceState(o.resume, opt)
+			if err != nil {
+				fmt.Fprintln(stderr, "error: resume:", err)
+				return 1
+			}
+			fmt.Fprintf(stderr, "resumed from %s at step %d\n", o.resume, startStep)
+		} else if o.saveEvery <= 0 {
+			fmt.Fprintf(stderr, "note: %s does not exist; starting a fresh run\n", o.resume)
+		}
+	} else if o.saveEvery > 0 {
+		fmt.Fprintln(stderr, "error: --save-every requires --resume <checkpoint-path>")
+		return 1
+	}
+	if startStep >= o.steps {
+		fmt.Fprintf(stderr, "error: checkpoint step %d >= --steps %d; nothing to do\n", startStep, o.steps)
+		return 1
+	}
+
+	fmt.Fprintf(stderr, "Qwen4 device training: %d examples (%d val), %d adapters, seq len %d, steps %d..%d\n",
+		len(data), len(valData), len(dm.AdapterLins()), T, startStep, o.steps)
+	if len(valData) > 0 {
+		if vl, err := dm.EvalLoss(valData); err == nil {
+			fmt.Fprintf(stderr, "val loss before: %.4f\n", vl)
+		}
+	}
+
+	tr := &train.DeviceQwen4Trainer{
+		Model: dm, Opt: opt,
+		Cfg: train.DeviceTrainerConfig{Steps: o.steps, StartStep: startStep, Accum: o.accum, MaxGradNorm: float32(o.maxGrad)},
+	}
+	sched := train.CosineSchedule(float32(o.lr), float32(o.lr)*0.1, o.warmup, o.steps)
+
+	runStart := time.Now()
+	last := runStart
+	var stepTimes []time.Duration
+
+	stPath := status.Path(cfg.StatusFile)
+	st := status.New("train", cfg.Model, o.steps, "step")
+	st.Phase = "training"
+	st.Done = startStep
+	st.CheckpointPath = o.resume
+	st.CheckpointEvery = o.saveEvery
+	if o.saveEvery > 0 {
+		st.CheckpointTotal = (o.steps + o.saveEvery - 1) / o.saveEvery
+		st.CheckpointDone = startStep / o.saveEvery
+	} else {
+		st.CheckpointTotal = 1
+	}
+	st.Message = fmt.Sprintf("training steps %d..%d", startStep, o.steps)
+	sw := status.NewWriter(stPath, st)
+	if sw.Err() != nil {
+		fmt.Fprintf(stderr, "warning: cannot write status file %s: %v\n", stPath, sw.Err())
+	}
+	var bestLoss float32
+
+	onStep := func(step int, loss float32) {
+		now := time.Now()
+		dt := now.Sub(last)
+		last = now
+		stepTimes = append(stepTimes, dt)
+		if o.saveEvery > 0 && (step+1)%o.saveEvery == 0 && o.resume != "" {
+			if err := dm.SaveDeviceState(o.resume, opt); err != nil {
+				fmt.Fprintf(stderr, "warning: checkpoint save failed: %v\n", err)
+			} else {
+				st.CheckpointDone++
+				if cfg.LogLevel != "quiet" {
+					fmt.Fprintf(stderr, "checkpoint saved at step %d\n", step+1)
+					logMemory(stderr, fmt.Sprintf("checkpoint step %d", step+1))
+				}
+			}
+		}
+		done := step + 1 - startStep
+		elapsed := now.Sub(runStart)
+		var remaining time.Duration
+		if done > 0 {
+			remaining = time.Duration(float64(o.steps-(step+1)) * elapsed.Seconds() / float64(done) * float64(time.Second))
+		}
+		if bestLoss == 0 || loss < bestLoss {
+			bestLoss = loss
+		}
+		st.Done = step + 1
+		st.Loss = float64(loss)
+		st.BestLoss = float64(bestLoss)
+		st.LR = float64(sched(step))
+		st.ETASeconds = remaining.Seconds()
+		st.Message = fmt.Sprintf("step %d/%d  loss %.4f  lr %.2e", step+1, o.steps, loss, sched(step))
+		sw.Save()
+
+		if cfg.LogLevel == "quiet" {
+			return
+		}
+		fmt.Fprintf(stderr, "step %d/%d: loss %.4f lr %.2e  %s/step  elapsed %s  eta %s\n",
+			step+1, o.steps, loss, sched(step),
+			dt.Round(time.Millisecond), elapsed.Round(time.Second), remaining.Round(time.Second))
+	}
+	hist, err := tr.Run(data, sched, onStep)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		sw.Finish("failed")
+		return 1
+	}
+	st.CheckpointDone = st.CheckpointTotal
+	st.Phase = "merging"
+	st.Message = "training complete; writing outputs"
+	sw.Save()
+	if vb, ok := be.(*vulkan.Backend); ok {
+		if st := vb.Stats(); st.PeakDeviceBytes > 0 {
+			fmt.Fprintf(stderr, "peak device memory: %s\n", humanBytes(int64(st.PeakDeviceBytes)))
+		}
+	}
+	if len(hist) == 0 {
+		fmt.Fprintln(stderr, "error: no steps run")
+		return 1
+	}
+	fmt.Fprintf(stdout, "steps: %d\n", len(hist))
+	fmt.Fprintf(stdout, "initial_loss: %.4f\n", hist[0])
+	fmt.Fprintf(stdout, "final_loss: %.4f\n", hist[len(hist)-1])
+	fmt.Fprintf(stdout, "wall_time: %s\n", time.Since(runStart).Round(time.Second))
+	if len(valData) > 0 {
+		if vl, err := dm.EvalLoss(valData); err == nil {
+			fmt.Fprintf(stdout, "val_loss: %.4f\n", vl)
+		}
+	}
+	if o.resume != "" {
+		runtime.GC()
+		debug.FreeOSMemory()
+		if err := dm.SaveDeviceState(o.resume, opt); err != nil {
+			fmt.Fprintln(stderr, "error: final checkpoint save:", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "checkpoint: %s\n", o.resume)
+		logMemory(stderr, "after final checkpoint")
+	}
+	if o.adapterOut != "" {
+		if err := dm.SyncAdapters(); err != nil {
+			fmt.Fprintln(stderr, "error:", err)
+			return 1
+		}
+		if err := train.SaveCheckpoint(o.adapterOut, dm.Params()); err != nil {
+			fmt.Fprintln(stderr, "error:", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "wrote adapters: %s\n", o.adapterOut)
+	}
+	if o.out != "" {
+		fmt.Fprintf(stderr, "merging %d adapters into %s...\n", len(dm.AdapterLins()), o.out)
+		runtime.GC()
+		debug.FreeOSMemory()
+		logMemory(stderr, "before merge")
+		t0 := time.Now()
+		if err := dm.WriteMerged(set, o.out); err != nil {
+			fmt.Fprintln(stderr, "error:", err)
+			return 1
+		}
+		logMemory(stderr, "after merge")
+		fmt.Fprintf(stdout, "wrote merged model: %s (%s)\n", o.out, time.Since(t0).Round(time.Second))
+	}
+	sw.Finish("done")
+	return 0
+}
+
 // cmdTrain runs QLoRA fine-tuning on the extractor dataset. The quantized base
 // is frozen and only F32 LoRA adapters are trained. It uses the device-resident
 // Vulkan graph by default and falls back to the host autograd reference when no
@@ -1540,6 +1779,7 @@ func cmdTrain(cfg *Config, stdout, stderr io.Writer) int {
 	resume := fs.String("resume", "", "device checkpoint file to resume from (and save to)")
 	saveEvery := fs.Int("save-every", 0, "write the device checkpoint every N steps (0 = only at the end)")
 	evalCkpt := fs.String("eval-checkpoint", "", "load a device checkpoint, merge its adapters into --out on the CPU, and exit")
+	deviceTrain := fs.Bool("device", true, "use the fully device-resident trainer when a Vulkan backend is available")
 	if err := fs.Parse(cfg.Args); err != nil {
 		return 2
 	}
@@ -1593,7 +1833,7 @@ func cmdTrain(cfg *Config, stdout, stderr io.Writer) int {
 	if mc.Arch == "qwen4exp" {
 		return cmdTrainQwen4(cfg, path, mc, vocab, datasets, *steps, *seqLen, *lr, *rank, *alpha,
 			*accum, *warmup, *maxGrad, *seed, *out, *adapterOut, *valRatio, *subagents, *limit,
-			*resume, *saveEvery, *evalCkpt, stdout, stderr)
+			*resume, *saveEvery, *evalCkpt, *deviceTrain, stdout, stderr)
 	}
 	fmt.Fprintf(stderr, "loading weights from %s...\n", path)
 	w, err := qwen38.LoadFromGGUF(g, mc)

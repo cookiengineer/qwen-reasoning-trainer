@@ -317,3 +317,27 @@ func (d *DeviceQwen4GDN) Backward(ctx *qwen4GDNCtx, dY compute.Buffer) (*qwen4GD
 	}
 	return g, nil
 }
+
+// releaseCtx frees the device buffers retained by a forward context and clears
+// the pointers so a recompute cannot double-free them.
+func (d *DeviceQwen4GDN) releaseCtx(c *qwen4GDNCtx) {
+	if c == nil {
+		return
+	}
+	freeBufs(d.be, &c.qkvz, &c.qkv, &c.z, &c.ba, &c.betaRaw, &c.alpha, &c.beta,
+		&c.pre, &c.sigPre, &c.sp, &c.gate, &c.betaT, &c.convIn, &c.convRaw,
+		&c.convOut, &c.qPre, &c.kPre, &c.v, &c.q, &c.k, &c.q48, &c.k48,
+		&c.out, &c.norm, &c.zr, &c.sigZ, &c.gated, &c.flat, &c.y,
+		&c.uQKV, &c.uOut, &c.dtB, &c.aB, &c.zeroState)
+}
+
+// Free releases the GDN weights and adapters.
+func (d *DeviceQwen4GDN) Free() {
+	if d == nil || d.be == nil {
+		return
+	}
+	freeBufs(d.be, &d.ssmNormB, &d.conv1dB, &d.betaAlphaB)
+	d.qkvz.Free()
+	d.out.Free()
+	d.be = nil
+}

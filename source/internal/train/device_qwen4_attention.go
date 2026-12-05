@@ -207,3 +207,26 @@ func (d *DeviceQwen4Attention) Backward(ctx *qwen4AttentionCtx, dY compute.Buffe
 	}
 	return g, nil
 }
+
+// releaseCtx frees the device buffers retained by a forward context and clears
+// the pointers so a recompute cannot double-free them.
+func (d *DeviceQwen4Attention) releaseCtx(c *qwen4AttentionCtx) {
+	if c == nil {
+		return
+	}
+	freeBufs(d.be, &c.qg, &c.uQ, &c.qPre, &c.kPre, &c.vn, &c.gateSig,
+		&c.qR, &c.kR, &c.attn0, &c.attn, &c.attnFlat, &c.o, &c.uK, &c.uV, &c.uO)
+}
+
+// Free releases the attention weights and adapters.
+func (d *DeviceQwen4Attention) Free() {
+	if d == nil || d.be == nil {
+		return
+	}
+	freeBufs(d.be, &d.qNormB, &d.kNormB)
+	d.q.Free()
+	d.k.Free()
+	d.v.Free()
+	d.o.Free()
+	d.be = nil
+}

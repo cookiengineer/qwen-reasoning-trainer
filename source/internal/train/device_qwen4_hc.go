@@ -107,7 +107,7 @@ func (d *DeviceHCMix) slice(buf compute.Buffer, dims ...int) (compute.Buffer, er
 func (d *DeviceHCMix) Forward(x *compute.Tensor) (*compute.Tensor, *compute.Tensor, error) {
 	d.release()
 	if len(x.F32) != d.n*d.hc*d.t {
-		return nil, nil, compute.ErrShape
+		return nil, nil, fmt.Errorf("train: HC input %v has %d elems, want n*hc*T=%d", x.Dims, len(x.F32), d.n*d.hc*d.t)
 	}
 	var err error
 	if d.x, err = d.be.Upload(x); err != nil {

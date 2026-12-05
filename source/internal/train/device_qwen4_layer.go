@@ -1,0 +1,782 @@
+package train
+
+import (
+	"fmt"
+
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/gguf"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen38"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen4"
+)
+
+// freeBufs releases every non-nil buffer and clears the handle.
+func freeBufs(be compute.Backend, bufs ...*compute.Buffer) {
+	for _, b := range bufs {
+		if b == nil || *b == nil {
+			continue
+		}
+		be.Free(*b)
+		*b = nil
+	}
+}
+
+// DeviceQwen4Layer assembles the Qwen4 block order:
+// PLE? -> HC attn mix -> attention/GDN -> HC combine -> HC ffn mix -> MoE -> HC
+// combine. The heavy blocks are device-resident; this layer currently
+// orchestrates them through host tensor boundaries.
+type DeviceQwen4Layer struct {
+	be  compute.Backend
+	cfg *qwen4.Config
+	il  int
+
+	ple  *DevicePLE
+	hcA  *DeviceHCMix
+	hcF  *DeviceHCMix
+	attn *DeviceQwen4Attention
+	gdn  *DeviceQwen4GDN
+	moe  *DeviceMoE
+}
+
+func NewDeviceQwen4Layer(be compute.Backend, cfg *qwen4.Config, w *qwen4.Weights, il, T int, loCfg LoRAConfig, seed uint64) (*DeviceQwen4Layer, error) {
+	lw := &w.Layers[il]
+	d := &DeviceQwen4Layer{be: be, cfg: cfg, il: il}
+	var err error
+	if d.hcA, err = NewDeviceHCMix(be, cfg.NEmbd, cfg.HC, T, lw.HCAttnNorm, lw.HCAttnDown, lw.HCAttnUp, lw.HCAttnInject); err != nil {
+		return nil, err
+	}
+	if d.hcF, err = NewDeviceHCMix(be, cfg.NEmbd, cfg.HC, T, lw.HCFfnNorm, lw.HCFfnDown, lw.HCFfnUp, lw.HCFfnInject); err != nil {
+		d.Free()
+		return nil, err
+	}
+	if cfg.HasPLE() && il == cfg.PLELayer {
+		if d.ple, err = NewDevicePLE(be, cfg, lw, T); err != nil {
+			d.Free()
+			return nil, err
+		}
+	}
+	if cfg.IsRecurrent(il) {
+		if d.gdn, err = NewDeviceQwen4GDN(be, cfg, lw, loCfg, seed+1); err != nil {
+			d.Free()
+			return nil, err
+		}
+	} else {
+		if d.attn, err = NewDeviceQwen4Attention(be, cfg, lw, loCfg, seed+1); err != nil {
+			d.Free()
+			return nil, err
+		}
+	}
+	if d.moe, err = NewDeviceMoE(be, cfg, lw, T, loCfg, seed+16); err != nil {
+		d.Free()
+		return nil, err
+	}
+	if err := d.assignNames(w, loCfg); err != nil {
+		d.Free()
+		return nil, err
+	}
+	return d, nil
+}
+
+// devLins returns every adapter in the canonical Qwen4 order used by
+// qwen4TargetWeights: token mixer projections, shared expert, routed experts.
+func (d *DeviceQwen4Layer) devLins() []*devLin {
+	var out []*devLin
+	if d.attn != nil {
+		a := d.attn
+		out = append(out, &a.q, &a.k, &a.v, &a.o)
+	} else if d.gdn != nil {
+		g := d.gdn
+		out = append(out, &g.qkvz, &g.out)
+	}
+	out = append(out, &d.moe.sharedGate, &d.moe.sharedUp, &d.moe.sharedDown)
+	for e := range d.moe.gateExps {
+		out = append(out, &d.moe.gateExps[e], &d.moe.upExps[e], &d.moe.downExps[e])
+	}
+	return out
+}
+
+func (d *DeviceQwen4Layer) assignNames(w *qwen4.Weights, loCfg LoRAConfig) error {
+	names := qwen4TargetWeights(&w.Layers[d.il], d.cfg.IsRecurrent(d.il), loCfg.Targets, d.il)
+	lins := d.devLins()
+	if len(names) != len(lins) {
+		return fmt.Errorf("train: Qwen4 device path requires the full LoRA target set: %d names for %d adapters", len(names), len(lins))
+	}
+	for i := range lins {
+		lins[i].name = names[i].name
+		lins[i].parentName = names[i].parent
+		lins[i].parent = names[i].parentW
+		lins[i].expert = names[i].expert
+		lins[i].expertW = names[i].expertW
+	}
+	return nil
+}
+
+func (d *DeviceQwen4Layer) Free() {
+	if d == nil {
+		return
+	}
+	if d.ple != nil {
+		d.ple.Free()
+	}
+	if d.hcA != nil {
+		d.hcA.Free()
+	}
+	if d.hcF != nil {
+		d.hcF.Free()
+	}
+	if d.attn != nil {
+		d.attn.Free()
+		d.attn = nil
+	}
+	if d.gdn != nil {
+		d.gdn.Free()
+		d.gdn = nil
+	}
+	if d.moe != nil {
+		d.moe.Free()
+	}
+}
+
+// Release frees the device activations cached by a layer forward. It is safe to
+// call more than once.
+func (d *DeviceQwen4Layer) Release(c *qwen4LayerCtx) {
+	if c == nil {
+		return
+	}
+	if c.attn != nil && d.attn != nil {
+		d.attn.releaseCtx(c.attn)
+	}
+	if c.gdn != nil && d.gdn != nil {
+		d.gdn.releaseCtx(c.gdn)
+	}
+	if d.hcA != nil {
+		d.hcA.release()
+	}
+	if d.hcF != nil {
+		d.hcF.release()
+	}
+	if d.moe != nil {
+		d.moe.release()
+	}
+	if d.ple != nil {
+		d.ple.release()
+	}
+	c.attn, c.gdn = nil, nil
+}
+
+type qwen4LayerCtx struct {
+	x, x1, x2       *compute.Tensor
+	mixedA, mixedF  *compute.Tensor
+	injA, injF      *compute.Tensor
+	y, ffn          *compute.Tensor
+	attn            *qwen4AttentionCtx
+	gdn             *qwen4GDNCtx
+	attnOut, gdnOut compute.Buffer
+}
+
+type qwen4LayerGrads struct {
+	Attn *qwen4AttentionGrads
+	GDN  *qwen4GDNGrads
+	MoE  *Qwen4MoEGrads
+}
+
+func combineHost(res, block, inject *compute.Tensor, hc int) *compute.Tensor {
+	n, T := res.Ne(0), res.Ne(2)
+	out := compute.NewF32(n, hc, T)
+	for s := 0; s < hc; s++ {
+		for t := 0; t < T; t++ {
+			w := inject.F32[s+t*hc]
+			for d := 0; d < n; d++ {
+				out.F32[d+s*n+t*n*hc] = res.F32[d+s*n+t*n*hc] + block.F32[d+t*n]*w
+			}
+		}
+	}
+	return out
+}
+
+func combineBackHost(g, block, inject *compute.Tensor, hc int) (dRes, dBlock, dInj *compute.Tensor) {
+	n, T := block.Ne(0), block.Ne(1)
+	dRes = compute.NewF32(g.Dims...)
+	copy(dRes.F32, g.F32)
+	dBlock = compute.NewF32(n, T)
+	dInj = compute.NewF32(hc, T)
+	for s := 0; s < hc; s++ {
+		for t := 0; t < T; t++ {
+			w := inject.F32[s+t*hc]
+			for d := 0; d < n; d++ {
+				gv := g.F32[d+s*n+t*n*hc]
+				dBlock.F32[d+t*n] += gv * w
+				dInj.F32[s+t*hc] += gv * block.F32[d+t*n]
+			}
+		}
+	}
+	return
+}
+
+func (d *DeviceQwen4Layer) Forward(table *qwen4.Weight, x *compute.Tensor, tokens []int32, positions []int32) (*qwen4LayerCtx, *compute.Tensor, error) {
+	ctx := &qwen4LayerCtx{x: x}
+	cur := x
+	var err error
+	if d.ple != nil {
+		ids, err := qwen4.PLEIndices(d.cfg, tokens)
+		if err != nil {
+			return nil, nil, fmt.Errorf("layer %d ple indices: %w", d.il, err)
+		}
+		emb, err := table.GetRows(ids)
+		if err != nil {
+			return nil, nil, fmt.Errorf("layer %d ple gather: %w", d.il, err)
+		}
+		cur, err = d.ple.Forward(cur, emb)
+		if err != nil {
+			return nil, nil, fmt.Errorf("layer %d ple: %w", d.il, err)
+		}
+	}
+	ctx.mixedA, ctx.injA, err = d.hcA.Forward(cur)
+	if err != nil {
+		return nil, nil, fmt.Errorf("layer %d hc attn: %w", d.il, err)
+	}
+	var y *compute.Tensor
+	if d.attn != nil {
+		xb, err := d.be.Upload(ctx.mixedA)
+		if err != nil {
+			return nil, nil, err
+		}
+		actx, err := d.attn.Forward(xb, positions)
+		d.be.Free(xb)
+		if err != nil {
+			return nil, nil, fmt.Errorf("layer %d attention: %w", d.il, err)
+		}
+		y, err = d.be.Download(actx.o)
+		if err != nil {
+			return nil, nil, err
+		}
+		ctx.attn = actx
+	} else {
+		xb, err := d.be.Upload(ctx.mixedA)
+		if err != nil {
+			return nil, nil, err
+		}
+		gctx, err := d.gdn.Forward(xb, positions)
+		d.be.Free(xb)
+		if err != nil {
+			return nil, nil, fmt.Errorf("layer %d gdn: %w", d.il, err)
+		}
+		y, err = d.be.Download(gctx.y)
+		if err != nil {
+			return nil, nil, err
+		}
+		ctx.gdn = gctx
+	}
+	ctx.y = y
+	ctx.x1 = combineHost(cur, y, ctx.injA, d.cfg.HC)
+	ctx.mixedF, ctx.injF, err = d.hcF.Forward(ctx.x1)
+	if err != nil {
+		return nil, nil, fmt.Errorf("layer %d hc ffn: %w", d.il, err)
+	}
+	ctx.ffn, err = d.moe.Forward(ctx.mixedF)
+	if err != nil {
+		return nil, nil, fmt.Errorf("layer %d moe: %w", d.il, err)
+	}
+	ctx.x2 = combineHost(ctx.x1, ctx.ffn, ctx.injF, d.cfg.HC)
+	return ctx, ctx.x2, nil
+}
+
+func (d *DeviceQwen4Layer) Backward(ctx *qwen4LayerCtx, dX2 *compute.Tensor, positions []int32) (*compute.Tensor, *qwen4LayerGrads, error) {
+	grads := &qwen4LayerGrads{}
+	_, dBlockF, dInjF := combineBackHost(dX2, ctx.ffn, ctx.injF, d.cfg.HC)
+	dMixedF, mg, err := d.moe.Backward(dBlockF)
+	if err != nil {
+		return nil, nil, fmt.Errorf("layer %d moe backward: %w", d.il, err)
+	}
+	grads.MoE = mg
+	dX1F, err := d.hcF.Backward(dMixedF, dInjF)
+	if err != nil {
+		return nil, nil, fmt.Errorf("layer %d hc ffn backward: %w", d.il, err)
+	}
+	dX1 := addHost(dX2, dX1F)
+	_, dBlockA, dInjA := combineBackHost(dX1, ctx.y, ctx.injA, d.cfg.HC)
+	db, err := d.be.Upload(dBlockA)
+	if err != nil {
+		return nil, nil, err
+	}
+	var dMixedAB compute.Buffer
+	if d.attn != nil {
+		g, err := d.attn.Backward(ctx.attn, db, positions)
+		if err != nil {
+			d.be.Free(db)
+			return nil, nil, fmt.Errorf("layer %d attention backward: %w", d.il, err)
+		}
+		grads.Attn = g
+		dMixedAB = g.DX
+	} else {
+		g, err := d.gdn.Backward(ctx.gdn, db)
+		if err != nil {
+			d.be.Free(db)
+			return nil, nil, fmt.Errorf("layer %d gdn backward: %w", d.il, err)
+		}
+		grads.GDN = g
+		dMixedAB = g.DX
+	}
+	d.be.Free(db)
+	dMixedA, err := d.be.Download(dMixedAB)
+	d.be.Free(dMixedAB)
+	if err != nil {
+		return nil, nil, err
+	}
+	dX0A, err := d.hcA.Backward(dMixedA, dInjA)
+	if err != nil {
+		return nil, nil, fmt.Errorf("layer %d hc attn backward: %w", d.il, err)
+	}
+	dX0 := addHost(dX1, dX0A)
+	if d.ple == nil {
+		return dX0, grads, nil
+	}
+	dX, err := d.ple.Backward(dX0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("layer %d ple backward: %w", d.il, err)
+	}
+	return dX, grads, nil
+}
+
+func addHost(a, b *compute.Tensor) *compute.Tensor {
+	out := compute.NewF32(a.Dims...)
+	for i := range out.F32 {
+		out.F32[i] = a.F32[i] + b.F32[i]
+	}
+	return out
+}
+
+// DeviceQwen4Model assembles the trunk and final HC head.
+type DeviceQwen4Model struct {
+	be         compute.Backend
+	cfg        *qwen4.Config
+	w          *qwen4.Weights
+	layers     []*DeviceQwen4Layer
+	hcHead     *DeviceHCMix
+	outW       compute.Buffer
+	Checkpoint bool
+}
+
+func NewDeviceQwen4Model(be compute.Backend, cfg *qwen4.Config, w *qwen4.Weights, T int, loCfg LoRAConfig, seed uint64) (*DeviceQwen4Model, error) {
+	m := &DeviceQwen4Model{be: be, cfg: cfg, w: w}
+	var err error
+	if m.outW, err = be.UploadWeight(w.Output.Typ, w.Output.Raw, w.Output.Dims); err != nil {
+		return nil, err
+	}
+	for il := 0; il < cfg.NLayer; il++ {
+		l, err := NewDeviceQwen4Layer(be, cfg, w, il, T, loCfg, seed+uint64(il)*64)
+		if err != nil {
+			m.Free()
+			return nil, err
+		}
+		m.layers = append(m.layers, l)
+	}
+	if m.hcHead, err = NewDeviceHCMix(be, cfg.NEmbd, cfg.HC, T, w.OutputHCNorm, w.OutputHCDown, w.OutputHCUp, nil); err != nil {
+		m.Free()
+		return nil, err
+	}
+	return m, nil
+}
+
+func (m *DeviceQwen4Model) Free() {
+	if m == nil {
+		return
+	}
+	for _, l := range m.layers {
+		l.Free()
+	}
+	if m.hcHead != nil {
+		m.hcHead.Free()
+	}
+	if m.be != nil && m.outW != nil {
+		m.be.Free(m.outW)
+	}
+}
+
+type qwen4ModelCtx struct {
+	layerCtx  []*qwen4LayerCtx
+	xs        []*compute.Tensor
+	x         *compute.Tensor
+	mixed     *compute.Tensor
+	hcInput   *compute.Tensor
+	tokenIDs  []int32
+	positions []int32
+}
+
+// Checkpoint enables activation checkpointing: the forward keeps only each
+// layer's input, and the backward recomputes the layer before differentiating.
+func (m *DeviceQwen4Model) SetCheckpoint(on bool) { m.Checkpoint = on }
+
+func (m *DeviceQwen4Model) forwardLogits(tokens []int32, positions []int32) (compute.Buffer, *qwen4ModelCtx, error) {
+	T := len(tokens)
+	emb, err := m.w.TokenEmbd.GetRows(tokens)
+	if err != nil {
+		return nil, nil, err
+	}
+	x := compute.NewF32(m.cfg.NEmbd, m.cfg.HC, T)
+	for t := 0; t < T; t++ {
+		src := emb.F32[t*m.cfg.NEmbd : (t+1)*m.cfg.NEmbd]
+		for s := 0; s < m.cfg.HC; s++ {
+			copy(x.F32[s*m.cfg.NEmbd+t*m.cfg.NEmbd*m.cfg.HC:], src)
+		}
+	}
+	ctx := &qwen4ModelCtx{x: x}
+	cur := x
+	for _, l := range m.layers {
+		if m.Checkpoint {
+			ctx.xs = append(ctx.xs, cur)
+			lc, out, err := l.Forward(m.w.PLETable, cur, tokens, positions)
+			if err != nil {
+				return nil, nil, err
+			}
+			l.Release(lc)
+			if err := m.be.Sync(); err != nil {
+				return nil, nil, err
+			}
+			cur = out
+			continue
+		}
+		lc, out, err := l.Forward(m.w.PLETable, cur, tokens, positions)
+		if err != nil {
+			return nil, nil, err
+		}
+		ctx.layerCtx = append(ctx.layerCtx, lc)
+		cur = out
+	}
+
+	ctx.hcInput = cur
+	mixed, _, err := m.hcHead.Forward(cur)
+	if err != nil {
+		return nil, nil, fmt.Errorf("hc head: %w", err)
+	}
+	if m.Checkpoint {
+		m.hcHead.release()
+	}
+	ctx.mixed = mixed
+	xb, err := m.be.Upload(mixed)
+	if err != nil {
+		return nil, nil, err
+	}
+	logits, err := m.be.MatMulWeight(m.outW, xb)
+	m.be.Free(xb)
+	if err != nil {
+		return nil, nil, err
+	}
+	return logits, ctx, nil
+}
+
+func (m *DeviceQwen4Model) backwardLogits(ctx *qwen4ModelCtx, dLogits compute.Buffer) ([]*qwen4LayerGrads, error) {
+	dMixedB, err := m.be.MatMulWeightTranspose(m.outW, dLogits)
+	if err != nil {
+		return nil, err
+	}
+	dMixed, err := m.be.Download(dMixedB)
+	m.be.Free(dMixedB)
+	if err != nil {
+		return nil, err
+	}
+
+	var dX *compute.Tensor
+	if m.Checkpoint {
+		if _, _, err := m.hcHead.Forward(ctx.hcInput); err != nil {
+			return nil, fmt.Errorf("hc head recompute: %w", err)
+		}
+	}
+	dX, err = m.hcHead.Backward(dMixed, nil)
+	m.hcHead.release()
+	if err != nil {
+		return nil, err
+	}
+
+	grads := make([]*qwen4LayerGrads, len(m.layers))
+	for i := len(m.layers) - 1; i >= 0; i-- {
+		var lg *qwen4LayerGrads
+		var dx *compute.Tensor
+		if m.Checkpoint {
+			lc, _, err := m.layers[i].Forward(m.w.PLETable, ctx.xs[i], ctx.tokenIDs, ctx.positions)
+			if err != nil {
+				return nil, err
+			}
+			if err := m.be.Sync(); err != nil {
+				return nil, err
+			}
+			dx, lg, err = m.layers[i].Backward(lc, dX, ctx.positions)
+			m.layers[i].Release(lc)
+			if err != nil {
+				return nil, err
+			}
+			if err := m.be.Sync(); err != nil {
+				return nil, err
+			}
+			ctx.xs[i] = nil
+		} else {
+			dx, lg, err = m.layers[i].Backward(ctx.layerCtx[i], dX, ctx.positions)
+			if err != nil {
+				return nil, err
+			}
+			m.layers[i].Release(ctx.layerCtx[i])
+			ctx.layerCtx[i] = nil
+		}
+		grads[i] = lg
+		dX = dx
+	}
+	return grads, nil
+}
+
+// ForwardBackward runs one training example and returns the mean loss plus the
+// per-layer adapter gradients.
+func (m *DeviceQwen4Model) ForwardBackward(tokens []int32, targets []int32, positions []int32) (float32, []*qwen4LayerGrads, error) {
+	logits, ctx, err := m.forwardLogits(tokens, positions)
+	if err != nil {
+		return 0, nil, err
+	}
+	lb, dl, err := m.be.CrossEntropy(logits, targets, -100)
+	m.be.Free(logits)
+	if err != nil {
+		return 0, nil, err
+	}
+	lt, err := m.be.Download(lb)
+	m.be.Free(lb)
+	if err != nil {
+		m.be.Free(dl)
+		return 0, nil, err
+	}
+	ctx.tokenIDs = tokens
+	ctx.positions = positions
+	grads, err := m.backwardLogits(ctx, dl)
+	m.be.Free(dl)
+	if err != nil {
+		return 0, nil, err
+	}
+	return lt.F32[0], grads, nil
+}
+
+// EvalLoss returns the mean cross-entropy over data without updating params.
+func (m *DeviceQwen4Model) EvalLoss(data []Example) (float32, error) {
+	if len(data) == 0 {
+		return 0, nil
+	}
+	var sum float32
+	var n int
+	for _, ex := range data {
+		tokens, targets := exampleTargets(ex)
+		if len(tokens) < 2 {
+			continue
+		}
+		positions := make([]int32, len(tokens))
+		for i := range positions {
+			positions[i] = int32(i)
+		}
+		logits, _, err := m.forwardLogits(tokens, positions)
+		if err != nil {
+			return 0, err
+		}
+		lb, dl, err := m.be.CrossEntropy(logits, targets, -100)
+		m.be.Free(logits)
+		m.be.Free(dl)
+		if err != nil {
+			return 0, err
+		}
+		lt, err := m.be.Download(lb)
+		m.be.Free(lb)
+		if err != nil {
+			return 0, err
+		}
+		sum += lt.F32[0]
+		n++
+	}
+	return sum / float32(n), nil
+}
+
+func (d *DeviceQwen4Layer) adapterGrads(g *qwen4LayerGrads) []adapterGrad {
+	var out []adapterGrad
+	if g == nil {
+		return out
+	}
+	if d.attn != nil && g.Attn != nil {
+		a := d.attn
+		out = append(out,
+			adapterGrad{&a.q, g.Attn.DQ[0], g.Attn.DQ[1]},
+			adapterGrad{&a.k, g.Attn.DK[0], g.Attn.DK[1]},
+			adapterGrad{&a.v, g.Attn.DV[0], g.Attn.DV[1]},
+			adapterGrad{&a.o, g.Attn.DO[0], g.Attn.DO[1]},
+		)
+	}
+	if d.gdn != nil && g.GDN != nil {
+		x := d.gdn
+		out = append(out,
+			adapterGrad{&x.qkvz, g.GDN.DQKV[0], g.GDN.DQKV[1]},
+			adapterGrad{&x.out, g.GDN.DOUT[0], g.GDN.DOUT[1]},
+		)
+	}
+	if g.MoE != nil {
+		out = append(out,
+			adapterGrad{&d.moe.sharedGate, g.MoE.SharedGate.DA, g.MoE.SharedGate.DB},
+			adapterGrad{&d.moe.sharedUp, g.MoE.SharedUp.DA, g.MoE.SharedUp.DB},
+			adapterGrad{&d.moe.sharedDown, g.MoE.SharedDown.DA, g.MoE.SharedDown.DB},
+		)
+		for e := range g.MoE.GateExps {
+			if g.MoE.GateExps[e].DA == nil {
+				continue
+			}
+			out = append(out,
+				adapterGrad{&d.moe.gateExps[e], g.MoE.GateExps[e].DA, g.MoE.GateExps[e].DB},
+				adapterGrad{&d.moe.upExps[e], g.MoE.UpExps[e].DA, g.MoE.UpExps[e].DB},
+				adapterGrad{&d.moe.downExps[e], g.MoE.DownExps[e].DA, g.MoE.DownExps[e].DB},
+			)
+		}
+	}
+	return out
+}
+
+// AdapterLins returns every device adapter in canonical order.
+func (m *DeviceQwen4Model) AdapterLins() []*devLin {
+	var out []*devLin
+	for _, l := range m.layers {
+		out = append(out, l.devLins()...)
+	}
+	return out
+}
+
+// Params returns the host LoRA tensors [A,B] per adapter in AdapterLins order.
+func (m *DeviceQwen4Model) Params() []*compute.Tensor {
+	var out []*compute.Tensor
+	for _, l := range m.AdapterLins() {
+		out = append(out, l.lora.A, l.lora.B)
+	}
+	return out
+}
+
+// SyncAdapters downloads the trained device adapters into their host tensors.
+func (m *DeviceQwen4Model) SyncAdapters() error {
+	for _, l := range m.AdapterLins() {
+		a, err := m.be.Download(l.a)
+		if err != nil {
+			return err
+		}
+		copy(l.lora.A.F32, a.F32)
+		b, err := m.be.Download(l.b)
+		if err != nil {
+			return err
+		}
+		copy(l.lora.B.F32, b.F32)
+	}
+	return nil
+}
+
+// PushAdapters uploads the host LoRA tensors into the device adapters.
+func (m *DeviceQwen4Model) PushAdapters() error {
+	for _, l := range m.AdapterLins() {
+		if err := uploadInto(m.be, l.a, l.lora.A); err != nil {
+			return err
+		}
+		if err := uploadInto(m.be, l.b, l.lora.B); err != nil {
+			return err
+		}
+	}
+	return m.be.Sync()
+}
+
+// Overrides merges every adapter into its frozen base and returns GGUF tensor
+// replacements keyed by name. Routed expert views are merged into a copy of
+// their parent 3D tensor.
+func (m *DeviceQwen4Model) Overrides() (map[string]qwen38.Override, error) {
+	if err := m.SyncAdapters(); err != nil {
+		return nil, err
+	}
+	out := map[string]qwen38.Override{}
+	parents := map[string]*qwen38.Weight{}
+	expertLins := map[string][]*devLin{}
+	for _, l := range m.AdapterLins() {
+		if l.expertW {
+			parents[l.parentName] = l.parent
+			expertLins[l.parentName] = append(expertLins[l.parentName], l)
+			continue
+		}
+		t, raw, err := l.lora.MergeToQuant(l.w.Typ, l.w.Raw, l.w.Dims)
+		if err != nil {
+			return nil, err
+		}
+		out[l.name] = qwen38.Override{Type: t, Raw: raw}
+	}
+	for name, list := range expertLins {
+		parent := parents[name]
+		if parent == nil {
+			return nil, fmt.Errorf("train: qwen4: missing parent for %s", name)
+		}
+		raw := append([]byte(nil), parent.Raw...)
+		size, err := parent.Typ.Size(int64(parent.In()) * int64(parent.Out()))
+		if err != nil {
+			return nil, err
+		}
+		for _, l := range list {
+			off := int64(l.expert) * size
+			if off+size > int64(len(raw)) {
+				return nil, fmt.Errorf("train: qwen4: expert %s offset out of range", l.name)
+			}
+			_, merged, err := l.lora.MergeToQuant(l.w.Typ, raw[off:off+size], l.w.Dims)
+			if err != nil {
+				return nil, err
+			}
+			copy(raw[off:off+size], merged)
+		}
+		out[name] = qwen38.Override{Type: parent.Typ, Raw: raw}
+	}
+	return out, nil
+}
+
+// WriteMerged streams a merged GGUF from a shard set.
+func (m *DeviceQwen4Model) WriteMerged(base *gguf.Set, outPath string) error {
+	ov, err := m.Overrides()
+	if err != nil {
+		return err
+	}
+	return qwen4.RewriteGGUFSet(base, ov, outPath)
+}
+
+// SaveDeviceState streams the adapters, AdamW moments and step counter to path.
+func (m *DeviceQwen4Model) SaveDeviceState(path string, opt *DeviceAdamW) error {
+	if err := m.SyncAdapters(); err != nil {
+		return err
+	}
+	params := m.Params()
+	st, err := newCheckpointStream(path, opt.StepCount(), len(params), 4*len(opt.order))
+	if err != nil {
+		return err
+	}
+	for _, t := range params {
+		if err := st.WriteTensor(t); err != nil {
+			st.Abort()
+			return err
+		}
+	}
+	if err := opt.ForEachMoment(st.WriteTensor); err != nil {
+		st.Abort()
+		return err
+	}
+	return st.Commit()
+}
+
+// LoadDeviceState restores adapters, AdamW moments and the step counter.
+func (m *DeviceQwen4Model) LoadDeviceState(path string, opt *DeviceAdamW) (int, error) {
+	ck, err := LoadDeviceCheckpoint(path)
+	if err != nil {
+		return 0, err
+	}
+	params := m.Params()
+	if len(ck.Params) != len(params) {
+		return 0, fmt.Errorf("train: checkpoint has %d adapter tensors, want %d", len(ck.Params), len(params))
+	}
+	for i := range params {
+		if len(ck.Params[i].F32) != len(params[i].F32) {
+			return 0, fmt.Errorf("train: adapter tensor %d size mismatch", i)
+		}
+		copy(params[i].F32, ck.Params[i].F32)
+	}
+	if err := m.PushAdapters(); err != nil {
+		return 0, err
+	}
+	if err := opt.Restore(ck.Step, ck.Moments); err != nil {
+		return 0, err
+	}
+	return ck.Step, nil
+}

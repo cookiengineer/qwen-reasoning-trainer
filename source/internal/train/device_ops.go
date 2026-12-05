@@ -10,11 +10,11 @@ func deviceLinear(be compute.Backend, base, a, b, x compute.Buffer, scale float3
 	if err != nil {
 		return nil, nil, err
 	}
-	u, err = be.MatMulWeight(a, x)
+	u, err = be.MatMul(a, x)
 	if err != nil {
 		return nil, nil, err
 	}
-	v, err := be.MatMulWeight(b, u)
+	v, err := be.MatMul(b, u)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -44,7 +44,7 @@ func deviceLinearBackward(be compute.Backend, base, a, b, x, u, dY compute.Buffe
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	dU, err := be.MatMulWeightTranspose(b, dVs)
+	dU, err := be.MatMulTranspose(b, dVs)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -52,7 +52,7 @@ func deviceLinearBackward(be compute.Backend, base, a, b, x, u, dY compute.Buffe
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	dXlora, err := be.MatMulWeightTranspose(a, dU)
+	dXlora, err := be.MatMulTranspose(a, dU)
 	if err != nil {
 		return nil, nil, nil, err
 	}

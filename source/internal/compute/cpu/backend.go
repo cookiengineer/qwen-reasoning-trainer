@@ -551,6 +551,34 @@ func (b *Backend) MatMulWeight(w, x compute.Buffer) (compute.Buffer, error) {
 	return b.MatMul(dq, x)
 }
 
+// MatMulTranspose implements compute.Backend.
+func (b *Backend) MatMulTranspose(w, x compute.Buffer) (compute.Buffer, error) {
+	tw, err := tensor(w)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := tensor(x)
+	if err != nil {
+		return nil, err
+	}
+	K, N := tw.Ne(0), tw.Ne(1)
+	if tx.Ne(0) != N {
+		return nil, compute.ErrShape
+	}
+	M := tx.Ne(1)
+	out := compute.NewF32(K, M)
+	for m := 0; m < M; m++ {
+		for k := 0; k < K; k++ {
+			var sum float32
+			for n := 0; n < N; n++ {
+				sum += tw.F32[n*K+k] * tx.F32[m*N+n]
+			}
+			out.F32[m*K+k] = sum
+		}
+	}
+	return wrap(out), nil
+}
+
 // MatMulWeightTranspose implements compute.Backend. It is the reference for the
 // device dX = W^T dY kernel: w [K,N], dY [N,M] -> [K,M].
 func (b *Backend) MatMulWeightTranspose(w, dY compute.Buffer) (compute.Buffer, error) {

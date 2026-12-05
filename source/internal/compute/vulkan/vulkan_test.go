@@ -1410,3 +1410,32 @@ func TestVulkanSumSquares(t *testing.T) {
 		}
 	}
 }
+
+func TestVulkanMatMulTranspose(t *testing.T) {
+	c, v := newBackends(t)
+	k, n, m := 5, 3, 4
+	w := []float32{
+		0.1, -0.2, 0.3, 0.4, -0.5,
+		0.6, 0.7, -0.8, 0.9, 0.2,
+		-0.1, 0.5, 0.25, -0.75, 1.1,
+	}
+	x := []float32{
+		0.2, -0.3, 0.5,
+		0.1, 0.4, -0.6,
+		-0.7, 0.8, 0.9,
+		0.3, -0.2, 0.15,
+	}
+	cw := up(t, c, []int{k, n}, w)
+	cx := up(t, c, []int{n, m}, x)
+	co, err := c.MatMulTranspose(cw, cx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vw := up(t, v, []int{k, n}, w)
+	vx := up(t, v, []int{n, m}, x)
+	vo, err := v.MatMulTranspose(vw, vx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compare(t, "MatMulTranspose", down(t, v, vo), down(t, c, co))
+}

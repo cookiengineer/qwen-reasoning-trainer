@@ -414,6 +414,36 @@ func (b *Backend) MatMul(a, c compute.Buffer) (compute.Buffer, error) {
 	return out, nil
 }
 
+// MatMulTranspose implements compute.Backend.
+func (b *Backend) MatMulTranspose(w, x compute.Buffer) (compute.Buffer, error) {
+	wb, err := asBuffer(w)
+	if err != nil {
+		return nil, err
+	}
+	xb, err := asBuffer(x)
+	if err != nil {
+		return nil, err
+	}
+	k := wb.Ne0()
+	n := dimOr1(wb.dims, 1)
+	if xb.Ne0() != n {
+		return nil, compute.ErrShape
+	}
+	m := dimOr1(xb.dims, 1)
+	out, err := b.newF32Buffer(k, m)
+	if err != nil {
+		return nil, err
+	}
+	total := uint32(k * m)
+	if err := b.dispatch1D("matmul_transpose", []*buffer{wb, xb, out}, total, func(base uint32) []byte {
+		return push(uint32(k), uint32(n), uint32(m), base)
+	}); err != nil {
+		b.Free(out)
+		return nil, err
+	}
+	return out, nil
+}
+
 // RMSNorm implements compute.Backend.
 func (b *Backend) RMSNorm(a, w compute.Buffer, eps float32) (compute.Buffer, error) {
 	x, err := asBuffer(a)
