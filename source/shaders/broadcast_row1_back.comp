@@ -1,0 +1,24 @@
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly  buffer G { float g[]; };
+layout(binding = 1) writeonly buffer O { float o[]; };
+
+layout(push_constant) uniform P {
+    uint n;
+    uint T;
+    uint base;
+} p;
+
+void main() {
+    uint t = gl_GlobalInvocationID.x + p.base;
+    if (t >= p.T) {
+        return;
+    }
+    float sum = 0.0;
+    for (uint d = 0u; d < p.n; d++) {
+        sum += g[d + t * p.n];
+    }
+    o[t] = sum;
+}

@@ -363,3 +363,91 @@ func (b *Backend) ExpandStreamsBack(g compute.Buffer, n, hc, T int) (compute.Buf
 	}
 	return out, nil
 }
+
+// ScaleCols implements compute.Qwen4MoEBackend.
+func (b *Backend) ScaleCols(x, weights compute.Buffer, n, count int) (compute.Buffer, error) {
+	xb, err := asBuffer(x)
+	if err != nil {
+		return nil, err
+	}
+	wb, err := asBuffer(weights)
+	if err != nil {
+		return nil, err
+	}
+	out, err := b.newF32Buffer(n, count)
+	if err != nil {
+		return nil, err
+	}
+	total := uint32(n * count)
+	if err := b.dispatch1D("scale_cols", []*buffer{xb, wb, out}, total, func(base uint32) []byte {
+		return push(uint32(n), uint32(count), base)
+	}); err != nil {
+		b.Free(out)
+		return nil, err
+	}
+	return out, nil
+}
+
+// ScatterAddCols implements compute.Qwen4MoEBackend.
+func (b *Backend) ScatterAddCols(dst, src, weights, indices compute.Buffer, n, count, T int) error {
+	db, err := asBuffer(dst)
+	if err != nil {
+		return err
+	}
+	sb, err := asBuffer(src)
+	if err != nil {
+		return err
+	}
+	wb, err := asBuffer(weights)
+	if err != nil {
+		return err
+	}
+	ib, err := asBuffer(indices)
+	if err != nil {
+		return err
+	}
+	total := uint32(n * count)
+	return b.dispatch1D("scatter_add_cols", []*buffer{db, sb, wb, ib}, total, func(base uint32) []byte {
+		return push(uint32(n), uint32(count), uint32(T), base)
+	})
+}
+
+// BroadcastRow1 implements compute.Qwen4MoEBackend.
+func (b *Backend) BroadcastRow1(g compute.Buffer, n, T int) (compute.Buffer, error) {
+	gb, err := asBuffer(g)
+	if err != nil {
+		return nil, err
+	}
+	out, err := b.newF32Buffer(n, T)
+	if err != nil {
+		return nil, err
+	}
+	total := uint32(n * T)
+	if err := b.dispatch1D("broadcast_row1", []*buffer{gb, out}, total, func(base uint32) []byte {
+		return push(uint32(n), uint32(T), base)
+	}); err != nil {
+		b.Free(out)
+		return nil, err
+	}
+	return out, nil
+}
+
+// BroadcastRow1Back implements compute.Qwen4MoEBackend.
+func (b *Backend) BroadcastRow1Back(g compute.Buffer, n, T int) (compute.Buffer, error) {
+	gb, err := asBuffer(g)
+	if err != nil {
+		return nil, err
+	}
+	out, err := b.newF32Buffer(1, T)
+	if err != nil {
+		return nil, err
+	}
+	total := uint32(T)
+	if err := b.dispatch1D("broadcast_row1_back", []*buffer{gb, out}, total, func(base uint32) []byte {
+		return push(uint32(n), uint32(T), base)
+	}); err != nil {
+		b.Free(out)
+		return nil, err
+	}
+	return out, nil
+}

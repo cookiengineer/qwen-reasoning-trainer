@@ -268,3 +268,15 @@ type Qwen4HCBackend interface {
 	// ExpandStreamsBack reduces [n,hc,T] -> [n,T].
 	ExpandStreamsBack(g Buffer, n, hc, T int) (Buffer, error)
 }
+
+// Qwen4MoEBackend is the optional scatter surface used by the device MoE block.
+type Qwen4MoEBackend interface {
+	// ScaleCols multiplies each column of [n,count] by weights[count].
+	ScaleCols(x, weights Buffer, n, count int) (Buffer, error)
+	// ScatterAddCols accumulates weighted columns into dst [n,T] at indices.
+	ScatterAddCols(dst, src, weights, indices Buffer, n, count, T int) error
+	// BroadcastRow1 broadcasts [1,T] to [n,T].
+	BroadcastRow1(g Buffer, n, T int) (Buffer, error)
+	// BroadcastRow1Back reduces [n,T] to [1,T].
+	BroadcastRow1Back(g Buffer, n, T int) (Buffer, error)
+}

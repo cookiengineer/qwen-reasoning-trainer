@@ -390,3 +390,96 @@ func (b *Backend) ExpandStreamsBack(g compute.Buffer, n, hc, T int) (compute.Buf
 	}
 	return wrap(out), nil
 }
+
+// ScaleCols implements compute.Qwen4MoEBackend.
+func (b *Backend) ScaleCols(x, weights compute.Buffer, n, count int) (compute.Buffer, error) {
+	tx, err := tensor(x)
+	if err != nil {
+		return nil, err
+	}
+	tw, err := tensor(weights)
+	if err != nil {
+		return nil, err
+	}
+	if len(tx.F32) != n*count || len(tw.F32) < count {
+		return nil, fmt.Errorf("cpu: scale_cols shape")
+	}
+	out := compute.NewF32(n, count)
+	for j := 0; j < count; j++ {
+		w := tw.F32[j]
+		for d := 0; d < n; d++ {
+			out.F32[d+j*n] = tx.F32[d+j*n] * w
+		}
+	}
+	return wrap(out), nil
+}
+
+// ScatterAddCols implements compute.Qwen4MoEBackend.
+func (b *Backend) ScatterAddCols(dst, src, weights, indices compute.Buffer, n, count, T int) error {
+	td, err := tensor(dst)
+	if err != nil {
+		return err
+	}
+	ts, err := tensor(src)
+	if err != nil {
+		return err
+	}
+	tw, err := tensor(weights)
+	if err != nil {
+		return err
+	}
+	ti, err := tensor(indices)
+	if err != nil {
+		return err
+	}
+	if len(td.F32) != n*T || len(ts.F32) != n*count || len(tw.F32) < count || len(ti.F32) < count {
+		return fmt.Errorf("cpu: scatter_add_cols shape")
+	}
+	for j := 0; j < count; j++ {
+		tok := int(ti.F32[j])
+		if tok < 0 || tok >= T {
+			continue
+		}
+		w := tw.F32[j]
+		for d := 0; d < n; d++ {
+			td.F32[d+tok*n] += ts.F32[d+j*n] * w
+		}
+	}
+	return nil
+}
+
+// BroadcastRow1 implements compute.Qwen4MoEBackend.
+func (b *Backend) BroadcastRow1(g compute.Buffer, n, T int) (compute.Buffer, error) {
+	tg, err := tensor(g)
+	if err != nil {
+		return nil, err
+	}
+	if len(tg.F32) != T {
+		return nil, fmt.Errorf("cpu: broadcast_row1 shape")
+	}
+	out := compute.NewF32(n, T)
+	for t := 0; t < T; t++ {
+		for d := 0; d < n; d++ {
+			out.F32[d+t*n] = tg.F32[t]
+		}
+	}
+	return wrap(out), nil
+}
+
+// BroadcastRow1Back implements compute.Qwen4MoEBackend.
+func (b *Backend) BroadcastRow1Back(g compute.Buffer, n, T int) (compute.Buffer, error) {
+	tg, err := tensor(g)
+	if err != nil {
+		return nil, err
+	}
+	if len(tg.F32) != n*T {
+		return nil, fmt.Errorf("cpu: broadcast_row1_back shape")
+	}
+	out := compute.NewF32(T)
+	for t := 0; t < T; t++ {
+		for d := 0; d < n; d++ {
+			out.F32[t] += tg.F32[d+t*n]
+		}
+	}
+	return wrap(out), nil
+}
