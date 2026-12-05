@@ -109,8 +109,9 @@ the Vulkan training kernels are being added:
 A real 35B one-step smoke completed with 30,940 adapters (all routed experts),
 loss 5.5218, and a 692 MB adapter checkpoint. The frozen base matmuls are
 offloaded to Vulkan when a backend is available; the autograd graph, LoRA
-adapters and optimizer still live on the host. A fully device-resident trainer
-with paged expert adapters is the next milestone.
+adapters and optimizer still live on the host. Device hyper-connection and PLE
+blocks (forward and backward) are implemented and gradient-checked; the device
+MoE block and the full device graph are the next milestone.
 
 ## Verification
 
