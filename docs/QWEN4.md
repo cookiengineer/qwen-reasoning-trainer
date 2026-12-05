@@ -106,6 +106,10 @@ the Vulkan training kernels are being added:
   --adapter-out models/qwen4-adapters.gob
 ```
 
+A real 35B one-step host smoke completed with 30,940 adapters (all routed
+experts), loss 5.5218, and a 692 MB adapter checkpoint. At larger sequence
+lengths the host graph is slow, so the device trainer is the next milestone.
+
 ## Verification
 
 - `make check` runs on the remote Vulkan target (`bash run-tests.sh debby check`).
