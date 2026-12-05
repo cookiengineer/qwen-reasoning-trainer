@@ -1,0 +1,31 @@
+#version 450
+
+// Hyper-connection residual combine:
+//   out[s,d,t] = residual[s,d,t] + block[d,t] * inject[s,t]
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly  buffer RES { float res[]; };
+layout(binding = 1) readonly  buffer BLK { float blk[]; };
+layout(binding = 2) readonly  buffer INJ { float inj[]; };
+layout(binding = 3) writeonly buffer OUT { float outv[]; };
+
+layout(push_constant) uniform P {
+    uint n;
+    uint hc;
+    uint T;
+    uint base;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + p.base;
+    uint total = p.n * p.hc * p.T;
+    if (i >= total) {
+        return;
+    }
+    uint d = i % p.n;
+    uint tmp = i / p.n;
+    uint s = tmp % p.hc;
+    uint t = tmp / p.hc;
+    outv[i] = res[i] + blk[d + t * p.n] * inj[s + t * p.hc];
+}

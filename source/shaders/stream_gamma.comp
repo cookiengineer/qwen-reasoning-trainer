@@ -1,0 +1,29 @@
+#version 450
+
+// Apply the per-hyper-connection-stream gamma of a grouped RMSNorm.
+// x is [n, hc, T]; gamma is [hc*n] in stream-major order.
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly  buffer X { float x[]; };
+layout(binding = 1) readonly  buffer G { float g[]; };
+layout(binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform P {
+    uint n;
+    uint hc;
+    uint T;
+    uint base;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + p.base;
+    uint total = p.n * p.hc * p.T;
+    if (i >= total) {
+        return;
+    }
+    uint d = i % p.n;
+    uint tmp = i / p.n;
+    uint s = tmp % p.hc;
+    y[i] = x[i] * g[s * p.n + d];
+}

@@ -1,0 +1,27 @@
+#version 450
+
+// Backward of mean_streams: [n,T] gradient -> [n,hc,T], divided by hc.
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly  buffer G { float g[]; };
+layout(binding = 1) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform P {
+    uint n;
+    uint hc;
+    uint T;
+    uint base;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + p.base;
+    uint total = p.n * p.hc * p.T;
+    if (i >= total) {
+        return;
+    }
+    uint d = i % p.n;
+    uint tmp = i / p.n;
+    uint t = tmp / p.hc;
+    y[i] = g[d + t * p.n] / float(p.hc);
+}

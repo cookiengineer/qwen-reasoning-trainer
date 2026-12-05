@@ -228,3 +228,22 @@ func Run(b Backend, fn func() error) error {
 	}
 	return fn()
 }
+
+// Qwen4HCBackend is the optional hyper-connection primitive surface used by the
+// Qwen4 device trainer. Inputs are float32 buffers; n/hc/T describe the
+// [n,hc,T] layout.
+type Qwen4HCBackend interface {
+	// StreamGamma applies the per-stream grouped-RMSNorm gamma. gamma is
+	// [hc*n] in stream-major order.
+	StreamGamma(x, gamma Buffer, n, hc, T int) (Buffer, error)
+	// MeanStreams reduces [n,hc,T] to [n,T].
+	MeanStreams(x Buffer, n, hc, T int) (Buffer, error)
+	// MeanStreamsBack expands [n,T] to [n,hc,T], divided by hc.
+	MeanStreamsBack(g Buffer, n, hc, T int) (Buffer, error)
+	// HCCombine computes residual + block * inject.
+	HCCombine(residual, block, inject Buffer, n, hc, T int) (Buffer, error)
+	// HCCombineBackBlock returns the gradient for the block output [n,T].
+	HCCombineBackBlock(g, inject Buffer, n, hc, T int) (Buffer, error)
+	// HCCombineBackInject returns the gradient for the injection weights [hc,T].
+	HCCombineBackInject(g, block Buffer, n, hc, T int) (Buffer, error)
+}

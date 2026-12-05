@@ -1,0 +1,31 @@
+#version 450
+
+// Backward of hc_combine for the per-stream injection weights: [hc,T].
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly  buffer G   { float g[];   };
+layout(binding = 1) readonly  buffer BLK { float blk[]; };
+layout(binding = 2) writeonly buffer OUT { float outv[]; };
+
+layout(push_constant) uniform P {
+    uint n;
+    uint hc;
+    uint T;
+    uint base;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + p.base;
+    uint total = p.hc * p.T;
+    if (i >= total) {
+        return;
+    }
+    uint s = i % p.hc;
+    uint t = i / p.hc;
+    float sum = 0.0;
+    for (uint d = 0u; d < p.n; d++) {
+        sum += g[d + s * p.n + t * p.n * p.hc] * blk[d + t * p.n];
+    }
+    outv[i] = sum;
+}
