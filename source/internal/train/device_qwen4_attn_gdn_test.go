@@ -1,0 +1,155 @@
+package train
+
+import (
+	"bytes"
+	"math"
+	"testing"
+
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute/cpu"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/gguf"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen4"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/modelcfg"
+)
+
+func tinyQwen4Weights(t *testing.T) (*qwen4.Config, *qwen4.Weights) {
+	t.Helper()
+	buf := tinyQwen4GGUF(t)
+	g, err := gguf.ReadFrom(bytes.NewReader(buf), int64(len(buf)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mc, err := modelcfg.FromGGUF(g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := qwen4.LoadFromGGUF(g, mc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := qwen4.FromModelcfg(mc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg, w
+}
+
+func gradCheckInput(t *testing.T, x *compute.Tensor, dx *compute.Tensor, forward func(*compute.Tensor) (*compute.Tensor, error), tol float64) {
+	t.Helper()
+	eps := float32(1e-3)
+	obj := func(v []float32) float64 {
+		xx := &compute.Tensor{Dims: x.Dims, Type: 0, F32: v}
+		m, err := forward(xx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var s float64
+		for _, y := range m.F32 {
+			s += float64(y)
+		}
+		return s
+	}
+	base := append([]float32(nil), x.F32...)
+	for i := range base {
+		v := append([]float32(nil), base...)
+		v[i] += eps
+		fp := obj(v)
+		v[i] = base[i] - eps
+		fm := obj(v)
+		num := (fp - fm) / (2 * float64(eps))
+		if math.Abs(num-float64(dx.F32[i])) > tol*math.Max(1, math.Abs(num)) {
+			t.Fatalf("elem %d: analytic %g numeric %g", i, dx.F32[i], num)
+		}
+	}
+}
+
+func TestDeviceQwen4AttentionGrad(t *testing.T) {
+	cfg, w := tinyQwen4Weights(t)
+	const T = 2
+	x := compute.NewF32(cfg.NEmbd, T)
+	for i := range x.F32 {
+		x.F32[i] = float32(i%7)*0.1 - 0.3
+	}
+	lo := Qwen4LoRA()
+	lo.Rank = 2
+	lo.Alpha = 4
+	be := cpu.New()
+	attn, err := NewDeviceQwen4Attention(be, cfg, &w.Layers[1], lo, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := attn.Forward(upTensor(t, be, x), []int32{0, 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dY := compute.NewF32(cfg.NEmbd, T)
+	for i := range dY.F32 {
+		dY.F32[i] = 1
+	}
+	dYb, _ := be.Upload(dY)
+	g, err := attn.Backward(ctx, dYb, []int32{0, 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dx, err := be.Download(g.DX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gradCheckInput(t, x, dx, func(xx *compute.Tensor) (*compute.Tensor, error) {
+		c, err := attn.Forward(upTensor(t, be, xx), []int32{0, 1})
+		if err != nil {
+			return nil, err
+		}
+		return be.Download(c.o)
+	}, 5e-2)
+}
+
+func TestDeviceQwen4GDNGrad(t *testing.T) {
+	cfg, w := tinyQwen4Weights(t)
+	const T = 2
+	x := compute.NewF32(cfg.NEmbd, T)
+	for i := range x.F32 {
+		x.F32[i] = float32(i%7)*0.1 - 0.3
+	}
+	lo := Qwen4LoRA()
+	lo.Rank = 2
+	lo.Alpha = 4
+	be := cpu.New()
+	gdn, err := NewDeviceQwen4GDN(be, cfg, &w.Layers[0], lo, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := gdn.Forward(upTensor(t, be, x), []int32{0, 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dY := compute.NewF32(cfg.NEmbd, T)
+	for i := range dY.F32 {
+		dY.F32[i] = 1
+	}
+	dYb, _ := be.Upload(dY)
+	g, err := gdn.Backward(ctx, dYb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dx, err := be.Download(g.DX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gradCheckInput(t, x, dx, func(xx *compute.Tensor) (*compute.Tensor, error) {
+		c, err := gdn.Forward(upTensor(t, be, xx), []int32{0, 1})
+		if err != nil {
+			return nil, err
+		}
+		return be.Download(c.y)
+	}, 5e-2)
+}
+
+func upTensor(t *testing.T, be compute.Backend, x *compute.Tensor) compute.Buffer {
+	t.Helper()
+	b, err := be.Upload(x)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}

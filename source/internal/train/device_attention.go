@@ -6,6 +6,7 @@ import (
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen38"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/quant"
 )
 
 // devLin is a device-resident frozen-weight linear layer plus its LoRA adapter.
@@ -27,12 +28,22 @@ func newDevLin(be compute.Backend, w *qwen38.Weight, loCfg LoRAConfig, seed uint
 		return devLin{}, err
 	}
 	l := NewLoRA(seed, w.In(), w.Out(), loCfg.Rank, loCfg.Alpha)
-	a, err := be.Upload(l.A)
+	aRaw, err := quant.Quantize(quant.TypeF32, l.A.F32)
 	if err != nil {
 		return devLin{}, err
 	}
-	b, err := be.Upload(l.B)
+	a, err := be.UploadWeight(quant.TypeF32, aRaw, l.A.Dims)
 	if err != nil {
+		return devLin{}, err
+	}
+	bRaw, err := quant.Quantize(quant.TypeF32, l.B.F32)
+	if err != nil {
+		be.Free(a)
+		return devLin{}, err
+	}
+	b, err := be.UploadWeight(quant.TypeF32, bRaw, l.B.Dims)
+	if err != nil {
+		be.Free(a)
 		return devLin{}, err
 	}
 	return devLin{be: be, w: w, base: base, lora: l, a: a, b: b, scale: l.Scale}, nil
@@ -350,4 +361,15 @@ func (d *DeviceAttention) Backward(ctx *attentionCtx, dY compute.Buffer, positio
 		return nil, err
 	}
 	return g, nil
+}
+
+// Free releases a devLin's base and adapter buffers.
+func (d *devLin) Free() {
+	if d == nil || d.be == nil {
+		return
+	}
+	d.be.Free(d.base)
+	d.be.Free(d.a)
+	d.be.Free(d.b)
+	d.be = nil
 }

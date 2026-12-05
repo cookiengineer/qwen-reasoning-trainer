@@ -1,0 +1,33 @@
+#version 450
+
+// Split a per-token merged projection [first|second] into [first,T] and
+// [second,T]. X is [first+second, T].
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly  buffer X { float x[]; };
+layout(binding = 1) writeonly buffer A { float a[]; };
+layout(binding = 2) writeonly buffer B { float b[]; };
+
+layout(push_constant) uniform P {
+    uint first;
+    uint second;
+    uint T;
+    uint base;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + p.base;
+    uint stride = p.first + p.second;
+    uint total = p.T * stride;
+    if (i >= total) {
+        return;
+    }
+    uint r = i % stride;
+    uint t = i / stride;
+    if (r < p.first) {
+        a[t * p.first + r] = x[i];
+    } else {
+        b[t * p.second + (r - p.first)] = x[i];
+    }
+}

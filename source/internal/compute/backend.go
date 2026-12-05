@@ -280,3 +280,9 @@ type Qwen4MoEBackend interface {
 	// BroadcastRow1Back reduces [n,T] to [1,T].
 	BroadcastRow1Back(g Buffer, n, T int) (Buffer, error)
 }
+
+// Qwen4SplitBackend splits the per-token merged projections used by Qwen4.
+type Qwen4SplitBackend interface {
+	SplitMergedRows(x Buffer, first, second, T int) (a, b Buffer, err error)
+	SplitMergedRowsBack(da, db Buffer, first, second, T int) (dx Buffer, err error)
+}

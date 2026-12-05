@@ -451,3 +451,53 @@ func (b *Backend) BroadcastRow1Back(g compute.Buffer, n, T int) (compute.Buffer,
 	}
 	return out, nil
 }
+
+// SplitMergedRows implements compute.Qwen4SplitBackend.
+func (b *Backend) SplitMergedRows(x compute.Buffer, first, second, T int) (compute.Buffer, compute.Buffer, error) {
+	xb, err := asBuffer(x)
+	if err != nil {
+		return nil, nil, err
+	}
+	a, err := b.newF32Buffer(first, T)
+	if err != nil {
+		return nil, nil, err
+	}
+	bv, err := b.newF32Buffer(second, T)
+	if err != nil {
+		b.Free(a)
+		return nil, nil, err
+	}
+	total := uint32((first + second) * T)
+	if err := b.dispatch1D("split_merged_rows", []*buffer{xb, a, bv}, total, func(base uint32) []byte {
+		return push(uint32(first), uint32(second), uint32(T), base)
+	}); err != nil {
+		b.Free(a)
+		b.Free(bv)
+		return nil, nil, err
+	}
+	return a, bv, nil
+}
+
+// SplitMergedRowsBack implements compute.Qwen4SplitBackend.
+func (b *Backend) SplitMergedRowsBack(da, db compute.Buffer, first, second, T int) (compute.Buffer, error) {
+	ab, err := asBuffer(da)
+	if err != nil {
+		return nil, err
+	}
+	bb, err := asBuffer(db)
+	if err != nil {
+		return nil, err
+	}
+	out, err := b.newF32Buffer(first+second, T)
+	if err != nil {
+		return nil, err
+	}
+	total := uint32((first + second) * T)
+	if err := b.dispatch1D("split_merged_rows_back", []*buffer{ab, bb, out}, total, func(base uint32) []byte {
+		return push(uint32(first), uint32(second), uint32(T), base)
+	}); err != nil {
+		b.Free(out)
+		return nil, err
+	}
+	return out, nil
+}

@@ -44,7 +44,10 @@ func TestDeviceMoEGrad(t *testing.T) {
 	lw.FfnGateInp = newF32Weight([]int{cfg.NEmbd, cfg.NExperts}, router)
 
 	be := cpu.New()
-	moe, err := NewDeviceMoE(be, cfg, lw, T)
+	lo := Qwen4LoRA()
+	lo.Rank = 2
+	lo.Alpha = 4
+	moe, err := NewDeviceMoE(be, cfg, lw, T, lo, 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +63,7 @@ func TestDeviceMoEGrad(t *testing.T) {
 	for i := range dOut.F32 {
 		dOut.F32[i] = 1
 	}
-	dx, err := moe.Backward(dOut)
+	dx, _, err := moe.Backward(dOut)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -483,3 +483,44 @@ func (b *Backend) BroadcastRow1Back(g compute.Buffer, n, T int) (compute.Buffer,
 	}
 	return wrap(out), nil
 }
+
+// SplitMergedRows implements compute.Qwen4SplitBackend.
+func (b *Backend) SplitMergedRows(x compute.Buffer, first, second, T int) (compute.Buffer, compute.Buffer, error) {
+	tx, err := tensor(x)
+	if err != nil {
+		return nil, nil, err
+	}
+	stride := first + second
+	if len(tx.F32) != stride*T {
+		return nil, nil, fmt.Errorf("cpu: split_merged_rows shape")
+	}
+	a := compute.NewF32(first, T)
+	bv := compute.NewF32(second, T)
+	for t := 0; t < T; t++ {
+		copy(a.F32[t*first:(t+1)*first], tx.F32[t*stride:t*stride+first])
+		copy(bv.F32[t*second:(t+1)*second], tx.F32[t*stride+first:t*stride+stride])
+	}
+	return wrap(a), wrap(bv), nil
+}
+
+// SplitMergedRowsBack implements compute.Qwen4SplitBackend.
+func (b *Backend) SplitMergedRowsBack(da, db compute.Buffer, first, second, T int) (compute.Buffer, error) {
+	ta, err := tensor(da)
+	if err != nil {
+		return nil, err
+	}
+	tb, err := tensor(db)
+	if err != nil {
+		return nil, err
+	}
+	stride := first + second
+	if len(ta.F32) != first*T || len(tb.F32) != second*T {
+		return nil, fmt.Errorf("cpu: split_merged_rows_back shape")
+	}
+	out := compute.NewF32(stride, T)
+	for t := 0; t < T; t++ {
+		copy(out.F32[t*stride:t*stride+first], ta.F32[t*first:(t+1)*first])
+		copy(out.F32[t*stride+first:t*stride+stride], tb.F32[t*second:(t+1)*second])
+	}
+	return wrap(out), nil
+}

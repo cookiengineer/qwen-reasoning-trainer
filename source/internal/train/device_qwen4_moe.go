@@ -15,25 +15,38 @@ type moeRoute struct {
 	weights []float32
 }
 
-// DeviceMoE is the device-resident Qwen4 sparse MoE block with frozen base
-// weights. Routing is computed from the small router logits on the host; all
-// expert projections, shared expert, scatter and activation backward stay on
-// the backend. Expert LoRA is added by the device trainer layer above this.
+// Qwen4LinearGrad is a pair of device-resident LoRA adapter gradients.
+type Qwen4LinearGrad struct {
+	DA, DB compute.Buffer
+}
+
+// Qwen4MoEGrads holds all adapter gradients produced by the device MoE block.
+type Qwen4MoEGrads struct {
+	SharedGate, SharedUp, SharedDown Qwen4LinearGrad
+	GateExps, UpExps, DownExps       []Qwen4LinearGrad
+}
+
+// DeviceMoE is the device-resident Qwen4 sparse MoE block. Routing is computed
+// from the small router logits on the host; shared and routed expert
+// projections, activation backward and all LoRA adapter gradients stay on the
+// backend.
 type DeviceMoE struct {
 	be                      compute.Backend
 	mobe                    compute.Qwen4MoEBackend
 	n, T                    int
 	nExp, topK, ffExp, ffSh int
 
-	router, sharedGate, sharedUp, sharedDown, sharedInp compute.Buffer
-	gateExps, upExps, downExps                          []compute.Buffer
+	router, sharedInp                compute.Buffer
+	sharedGate, sharedUp, sharedDown devLin
+	gateExps, upExps, downExps       []devLin
 
-	routes                                        []moeRoute
-	x                                             compute.Buffer
-	sg, su, siluG, sd, sgate, sgateN, shared, out compute.Buffer
+	routes []moeRoute
+
+	x, sg, su, siluG, sact, sd, sgate, sgateN, shared, out compute.Buffer
+	uSG, uSU, uSD                                          compute.Buffer
 }
 
-func NewDeviceMoE(be compute.Backend, cfg *qwen4.Config, lw *qwen4.LayerWeights, T int) (*DeviceMoE, error) {
+func NewDeviceMoE(be compute.Backend, cfg *qwen4.Config, lw *qwen4.LayerWeights, T int, loCfg LoRAConfig, seed uint64) (*DeviceMoE, error) {
 	mb, ok := be.(compute.Qwen4MoEBackend)
 	if !ok {
 		return nil, fmt.Errorf("train: backend lacks Qwen4MoEBackend")
@@ -44,36 +57,37 @@ func NewDeviceMoE(be compute.Backend, cfg *qwen4.Config, lw *qwen4.LayerWeights,
 	if d.router, err = be.UploadWeight(lw.FfnGateInp.Typ, lw.FfnGateInp.Raw, lw.FfnGateInp.Dims); err != nil {
 		return nil, err
 	}
-	if d.sharedGate, err = be.UploadWeight(lw.FfnGateShexp.Typ, lw.FfnGateShexp.Raw, lw.FfnGateShexp.Dims); err != nil {
-		d.Free()
-		return nil, err
-	}
-	if d.sharedUp, err = be.UploadWeight(lw.FfnUpShexp.Typ, lw.FfnUpShexp.Raw, lw.FfnUpShexp.Dims); err != nil {
-		d.Free()
-		return nil, err
-	}
-	if d.sharedDown, err = be.UploadWeight(lw.FfnDownShexp.Typ, lw.FfnDownShexp.Raw, lw.FfnDownShexp.Dims); err != nil {
-		d.Free()
-		return nil, err
-	}
 	if d.sharedInp, err = be.UploadWeight(lw.FfnGateInpShexp.Typ, lw.FfnGateInpShexp.Raw, lw.FfnGateInpShexp.Dims); err != nil {
 		d.Free()
 		return nil, err
 	}
+	if d.sharedGate, err = newDevLin(be, lw.FfnGateShexp, loCfg, seed+1); err != nil {
+		d.Free()
+		return nil, err
+	}
+	if d.sharedUp, err = newDevLin(be, lw.FfnUpShexp, loCfg, seed+2); err != nil {
+		d.Free()
+		return nil, err
+	}
+	if d.sharedDown, err = newDevLin(be, lw.FfnDownShexp, loCfg, seed+3); err != nil {
+		d.Free()
+		return nil, err
+	}
 	n := lw.FfnGateExps.ExpertCount()
-	d.gateExps = make([]compute.Buffer, n)
-	d.upExps = make([]compute.Buffer, n)
-	d.downExps = make([]compute.Buffer, n)
+	d.gateExps = make([]devLin, n)
+	d.upExps = make([]devLin, n)
+	d.downExps = make([]devLin, n)
 	for e := 0; e < n; e++ {
-		if d.gateExps[e], err = be.UploadWeight(lw.FfnGateExpsV[e].Typ, lw.FfnGateExpsV[e].Raw, lw.FfnGateExpsV[e].Dims); err != nil {
+		base := seed + 4 + uint64(e)*3
+		if d.gateExps[e], err = newDevLin(be, lw.FfnGateExpsV[e], loCfg, base); err != nil {
 			d.Free()
 			return nil, err
 		}
-		if d.upExps[e], err = be.UploadWeight(lw.FfnUpExpsV[e].Typ, lw.FfnUpExpsV[e].Raw, lw.FfnUpExpsV[e].Dims); err != nil {
+		if d.upExps[e], err = newDevLin(be, lw.FfnUpExpsV[e], loCfg, base+1); err != nil {
 			d.Free()
 			return nil, err
 		}
-		if d.downExps[e], err = be.UploadWeight(lw.FfnDownExpsV[e].Typ, lw.FfnDownExpsV[e].Raw, lw.FfnDownExpsV[e].Dims); err != nil {
+		if d.downExps[e], err = newDevLin(be, lw.FfnDownExpsV[e], loCfg, base+2); err != nil {
 			d.Free()
 			return nil, err
 		}
@@ -85,20 +99,15 @@ func (d *DeviceMoE) Free() {
 	if d == nil || d.be == nil {
 		return
 	}
-	free := func(b compute.Buffer) {
-		if b != nil {
-			d.be.Free(b)
-		}
-	}
-	free(d.router)
-	free(d.sharedGate)
-	free(d.sharedUp)
-	free(d.sharedDown)
-	free(d.sharedInp)
+	d.be.Free(d.router)
+	d.be.Free(d.sharedInp)
+	d.sharedGate.Free()
+	d.sharedUp.Free()
+	d.sharedDown.Free()
 	for e := range d.gateExps {
-		free(d.gateExps[e])
-		free(d.upExps[e])
-		free(d.downExps[e])
+		d.gateExps[e].Free()
+		d.upExps[e].Free()
+		d.downExps[e].Free()
 	}
 	d.release()
 	d.be = nil
@@ -114,17 +123,20 @@ func (d *DeviceMoE) release() {
 	free(d.sg)
 	free(d.su)
 	free(d.siluG)
+	free(d.sact)
 	free(d.sd)
 	free(d.sgate)
 	free(d.sgateN)
 	free(d.shared)
 	free(d.out)
-	d.x, d.sg, d.su, d.siluG, d.sd, d.sgate, d.sgateN = nil, nil, nil, nil, nil, nil, nil
-	d.shared, d.out = nil, nil
+	free(d.uSG)
+	free(d.uSU)
+	free(d.uSD)
+	d.x, d.sg, d.su, d.siluG, d.sact, d.sd, d.sgate, d.sgateN = nil, nil, nil, nil, nil, nil, nil, nil
+	d.shared, d.out, d.uSG, d.uSU, d.uSD = nil, nil, nil, nil, nil
 }
 
 func topKProbs(logits []float32, nExp, T, k int) []moeRoute {
-	routes := make([]moeRoute, 0)
 	weightsByExp := make([][]float32, nExp)
 	tokensByExp := make([][]int32, nExp)
 	for t := 0; t < T; t++ {
@@ -164,6 +176,7 @@ func topKProbs(logits []float32, nExp, T, k int) []moeRoute {
 			weightsByExp[e] = append(weightsByExp[e], w)
 		}
 	}
+	routes := make([]moeRoute, 0)
 	for e := 0; e < nExp; e++ {
 		if len(tokensByExp[e]) > 0 {
 			routes = append(routes, moeRoute{expert: e, tokens: tokensByExp[e], weights: weightsByExp[e]})
@@ -192,40 +205,37 @@ func (d *DeviceMoE) Forward(x *compute.Tensor) (*compute.Tensor, error) {
 	}
 	d.routes = topKProbs(logitT.F32, d.nExp, d.T, d.topK)
 
-	// Shared expert.
-	if d.sg, err = d.be.MatMulWeight(d.sharedGate, d.x); err != nil {
+	if d.sg, d.uSG, err = d.sharedGate.forward(d.x); err != nil {
 		return nil, err
 	}
-	if d.su, err = d.be.MatMulWeight(d.sharedUp, d.x); err != nil {
+	if d.su, d.uSU, err = d.sharedUp.forward(d.x); err != nil {
 		return nil, err
 	}
 	if d.siluG, err = d.be.Unary(compute.UnarySilu, d.sg); err != nil {
 		return nil, err
 	}
-	sact, err := d.be.Binary(compute.BinaryMul, d.siluG, d.su)
+	if d.sact, err = d.be.Binary(compute.BinaryMul, d.siluG, d.su); err != nil {
+		return nil, err
+	}
+	if d.sd, d.uSD, err = d.sharedDown.forward(d.sact); err != nil {
+		return nil, err
+	}
+	sgRaw, err := d.be.MatMulWeight(d.sharedInp, d.x)
 	if err != nil {
 		return nil, err
 	}
-	defer d.be.Free(sact)
-	if d.sd, err = d.be.MatMulWeight(d.sharedDown, sact); err != nil {
+	if d.sgate, err = d.be.Unary(compute.UnarySigmoid, sgRaw); err != nil {
+		d.be.Free(sgRaw)
 		return nil, err
 	}
-	sg, err := d.be.MatMulWeight(d.sharedInp, d.x)
-	if err != nil {
-		return nil, err
-	}
-	if d.sgate, err = d.be.Unary(compute.UnarySigmoid, sg); err != nil {
-		d.be.Free(sg)
-		return nil, err
-	}
-	d.be.Free(sg)
+	d.be.Free(sgRaw)
 	if d.sgateN, err = d.mobe.BroadcastRow1(d.sgate, d.n, d.T); err != nil {
 		return nil, err
 	}
 	if d.shared, err = d.be.Binary(compute.BinaryMul, d.sd, d.sgateN); err != nil {
 		return nil, err
 	}
-	// Routed experts.
+
 	zero := compute.NewF32(d.n, d.T)
 	d.out, err = d.be.Upload(zero)
 	if err != nil {
@@ -236,30 +246,29 @@ func (d *DeviceMoE) Forward(x *compute.Tensor) (*compute.Tensor, error) {
 		if err != nil {
 			return nil, err
 		}
-		g, err := d.be.MatMulWeight(d.gateExps[r.expert], xg)
+		g, uG, err := d.gateExps[r.expert].forward(xg)
 		if err != nil {
 			d.be.Free(xg)
 			return nil, err
 		}
-		u, err := d.be.MatMulWeight(d.upExps[r.expert], xg)
-		d.be.Free(xg)
+		d.be.Free(uG)
+		u, uU, err := d.upExps[r.expert].forward(xg)
 		if err != nil {
-			d.be.Free(g)
+			d.be.Free(xg)
 			return nil, err
 		}
+		d.be.Free(uU)
+		d.be.Free(xg)
 		silu, err := d.be.Unary(compute.UnarySilu, g)
-		d.be.Free(g)
 		if err != nil {
-			d.be.Free(u)
 			return nil, err
 		}
 		act, err := d.be.Binary(compute.BinaryMul, silu, u)
-		d.be.Free(silu)
-		d.be.Free(u)
 		if err != nil {
 			return nil, err
 		}
-		down, err := d.be.MatMulWeight(d.downExps[r.expert], act)
+		down, uD, err := d.downExps[r.expert].forward(act)
+		d.be.Free(uD)
 		d.be.Free(act)
 		if err != nil {
 			return nil, err
@@ -295,173 +304,185 @@ func (d *DeviceMoE) Forward(x *compute.Tensor) (*compute.Tensor, error) {
 	return d.be.Download(sum)
 }
 
-// Backward returns the activation gradient for the MoE block. Router weights
-// and expert LoRA are not differentiated here; the device trainer layer adds
-// adapter gradients around this block.
-func (d *DeviceMoE) Backward(dOut *compute.Tensor) (*compute.Tensor, error) {
+// Backward returns the activation gradient and every adapter gradient.
+func (d *DeviceMoE) Backward(dOut *compute.Tensor) (*compute.Tensor, *Qwen4MoEGrads, error) {
 	if d.x == nil {
-		return nil, fmt.Errorf("train: MoE backward without forward")
-	}
-	if len(dOut.F32) != d.n*d.T {
-		return nil, compute.ErrShape
+		return nil, nil, fmt.Errorf("train: MoE backward without forward")
 	}
 	db, err := d.be.Upload(dOut)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer d.be.Free(db)
+	grads := &Qwen4MoEGrads{
+		GateExps: make([]Qwen4LinearGrad, len(d.gateExps)),
+		UpExps:   make([]Qwen4LinearGrad, len(d.upExps)),
+		DownExps: make([]Qwen4LinearGrad, len(d.downExps)),
+	}
 
-	// Shared expert branch.
 	dSd, err := d.be.Binary(compute.BinaryMul, db, d.sgateN)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer d.be.Free(dSd)
 	dSgateN, err := d.be.Binary(compute.BinaryMul, db, d.sd)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer d.be.Free(dSgateN)
 	dSgate, err := d.mobe.BroadcastRow1Back(dSgateN, d.n, d.T)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer d.be.Free(dSgate)
 	dSgatePre, err := d.be.Binary(compute.BinarySigmoidBack, d.sgate, dSgate)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer d.be.Free(dSgatePre)
 	dXGate, err := d.be.MatMulWeightTranspose(d.sharedInp, dSgatePre)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer d.be.Free(dXGate)
-	dSact, err := d.be.MatMulWeightTranspose(d.sharedDown, dSd)
+	dSact, dASD, dBSD, err := d.sharedDown.backward(d.sact, d.uSD, dSd)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	grads.SharedDown = Qwen4LinearGrad{DA: dASD, DB: dBSD}
 	defer d.be.Free(dSact)
 	tmp, err := d.be.Binary(compute.BinaryMul, dSact, d.su)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	dSg, err := d.be.SiluBack(d.sg, tmp)
 	d.be.Free(tmp)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer d.be.Free(dSg)
 	dSu, err := d.be.Binary(compute.BinaryMul, dSact, d.siluG)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer d.be.Free(dSu)
-	dXSharedGate, err := d.be.MatMulWeightTranspose(d.sharedGate, dSg)
+	dXSG, dASG, dBSG, err := d.sharedGate.backward(d.x, d.uSG, dSg)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	defer d.be.Free(dXSharedGate)
-	dXSharedUp, err := d.be.MatMulWeightTranspose(d.sharedUp, dSu)
+	grads.SharedGate = Qwen4LinearGrad{DA: dASG, DB: dBSG}
+	defer d.be.Free(dXSG)
+	dXSU, dASU, dBSu, err := d.sharedUp.backward(d.x, d.uSU, dSu)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	defer d.be.Free(dXSharedUp)
-	dXShared, err := d.be.Binary(compute.BinaryAdd, dXGate, dXSharedGate)
+	grads.SharedUp = Qwen4LinearGrad{DA: dASU, DB: dBSu}
+	defer d.be.Free(dXSU)
+	dXShared, err := d.be.Binary(compute.BinaryAdd, dXGate, dXSG)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	dXShared2, err := d.be.Binary(compute.BinaryAdd, dXShared, dXSharedUp)
+	dXShared2, err := d.be.Binary(compute.BinaryAdd, dXShared, dXSU)
 	d.be.Free(dXShared)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer d.be.Free(dXShared2)
 
-	// Routed experts.
 	zero := compute.NewF32(d.n, d.T)
 	dXr, err := d.be.Upload(zero)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer d.be.Free(dXr)
 	for _, r := range d.routes {
 		xg, err := d.be.GetRows(d.x, r.tokens)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		g, err := d.be.MatMulWeight(d.gateExps[r.expert], xg)
+		g, uG, err := d.gateExps[r.expert].forward(xg)
 		if err != nil {
 			d.be.Free(xg)
-			return nil, err
+			return nil, nil, err
 		}
-		u, err := d.be.MatMulWeight(d.upExps[r.expert], xg)
-		d.be.Free(xg)
+		u, uU, err := d.upExps[r.expert].forward(xg)
 		if err != nil {
 			d.be.Free(g)
-			return nil, err
+			d.be.Free(uG)
+			d.be.Free(xg)
+			return nil, nil, err
 		}
 		silu, err := d.be.Unary(compute.UnarySilu, g)
 		if err != nil {
-			d.be.Free(g)
-			d.be.Free(u)
-			return nil, err
+			return nil, nil, err
+		}
+		act, err := d.be.Binary(compute.BinaryMul, silu, u)
+		if err != nil {
+			return nil, nil, err
+		}
+		_, uD, err := d.downExps[r.expert].forward(act)
+		if err != nil {
+			return nil, nil, err
 		}
 		dE, err := d.be.GetRows(db, r.tokens)
 		if err != nil {
-			d.be.Free(g)
-			d.be.Free(u)
-			d.be.Free(silu)
-			return nil, err
+			return nil, nil, err
 		}
 		wbuf, err := d.be.Upload(&compute.Tensor{Dims: []int{len(r.weights)}, F32: r.weights})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		dEW, err := d.mobe.ScaleCols(dE, wbuf, d.n, len(r.tokens))
 		d.be.Free(dE)
 		d.be.Free(wbuf)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		dAct, err := d.be.MatMulWeightTranspose(d.downExps[r.expert], dEW)
+		dAct, dAD, dBD, err := d.downExps[r.expert].backward(act, uD, dEW)
 		d.be.Free(dEW)
+		grads.DownExps[r.expert] = Qwen4LinearGrad{DA: dAD, DB: dBD}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		tmp, err := d.be.Binary(compute.BinaryMul, dAct, u)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		dGpre, err := d.be.SiluBack(g, tmp)
 		d.be.Free(tmp)
-		d.be.Free(g)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		dU, err := d.be.Binary(compute.BinaryMul, dAct, silu)
 		d.be.Free(dAct)
-		d.be.Free(silu)
-		d.be.Free(u)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		dXg, err := d.be.MatMulWeightTranspose(d.gateExps[r.expert], dGpre)
+		dXg, dAG, dBG, err := d.gateExps[r.expert].backward(xg, uG, dGpre)
+		grads.GateExps[r.expert] = Qwen4LinearGrad{DA: dAG, DB: dBG}
+		if err != nil {
+			return nil, nil, err
+		}
+		dXu, dAU, dBU, err := d.upExps[r.expert].backward(xg, uU, dU)
+		grads.UpExps[r.expert] = Qwen4LinearGrad{DA: dAU, DB: dBU}
 		d.be.Free(dGpre)
-		if err != nil {
-			return nil, err
-		}
-		dXu, err := d.be.MatMulWeightTranspose(d.upExps[r.expert], dU)
 		d.be.Free(dU)
+		d.be.Free(g)
+		d.be.Free(u)
+		d.be.Free(silu)
+		d.be.Free(act)
+		d.be.Free(uG)
+		d.be.Free(uU)
+		d.be.Free(uD)
+		d.be.Free(xg)
 		if err != nil {
-			d.be.Free(dXg)
-			return nil, err
+			return nil, nil, err
 		}
 		dXe, err := d.be.Binary(compute.BinaryAdd, dXg, dXu)
 		d.be.Free(dXg)
 		d.be.Free(dXu)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		ones := make([]float32, len(r.tokens))
 		for i := range ones {
@@ -470,7 +491,7 @@ func (d *DeviceMoE) Backward(dOut *compute.Tensor) (*compute.Tensor, error) {
 		wone, err := d.be.Upload(&compute.Tensor{Dims: []int{len(ones)}, F32: ones})
 		if err != nil {
 			d.be.Free(dXe)
-			return nil, err
+			return nil, nil, err
 		}
 		idx := make([]float32, len(r.tokens))
 		for i, t := range r.tokens {
@@ -480,20 +501,24 @@ func (d *DeviceMoE) Backward(dOut *compute.Tensor) (*compute.Tensor, error) {
 		if err != nil {
 			d.be.Free(dXe)
 			d.be.Free(wone)
-			return nil, err
+			return nil, nil, err
 		}
 		err = d.mobe.ScatterAddCols(dXr, dXe, wone, ibuf, d.n, len(r.tokens), d.T)
 		d.be.Free(dXe)
 		d.be.Free(wone)
 		d.be.Free(ibuf)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	dX, err := d.be.Binary(compute.BinaryAdd, dXShared2, dXr)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer d.be.Free(dX)
-	return d.be.Download(dX)
+	out, err := d.be.Download(dX)
+	if err != nil {
+		return nil, nil, err
+	}
+	return out, grads, nil
 }

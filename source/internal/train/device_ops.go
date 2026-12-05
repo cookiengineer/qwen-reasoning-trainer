@@ -10,11 +10,11 @@ func deviceLinear(be compute.Backend, base, a, b, x compute.Buffer, scale float3
 	if err != nil {
 		return nil, nil, err
 	}
-	u, err = be.MatMul(a, x)
+	u, err = be.MatMulWeight(a, x)
 	if err != nil {
 		return nil, nil, err
 	}
-	v, err := be.MatMul(b, u)
+	v, err := be.MatMulWeight(b, u)
 	if err != nil {
 		return nil, nil, err
 	}
