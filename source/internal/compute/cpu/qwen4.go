@@ -2,6 +2,7 @@ package cpu
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
 )
@@ -152,6 +153,239 @@ func (b *Backend) HCCombineBackInject(g, block compute.Buffer, n, hc, T int) (co
 				sum += tg.F32[d+s*n+t*n*hc] * tb.F32[d+t*n]
 			}
 			out.F32[s+t*hc] = sum
+		}
+	}
+	return wrap(out), nil
+}
+
+// DotStreams implements compute.Qwen4HCBackend.
+func (b *Backend) DotStreams(a, bb compute.Buffer, n, hc, T int) (compute.Buffer, error) {
+	ta, err := tensor(a)
+	if err != nil {
+		return nil, err
+	}
+	tb, err := tensor(bb)
+	if err != nil {
+		return nil, err
+	}
+	if len(ta.F32) != n*hc*T || len(tb.F32) != n*hc*T {
+		return nil, fmt.Errorf("cpu: dot_streams shape")
+	}
+	out := compute.NewF32(hc, T)
+	for s := 0; s < hc; s++ {
+		for t := 0; t < T; t++ {
+			var sum float32
+			for d := 0; d < n; d++ {
+				i := d + s*n + t*n*hc
+				sum += ta.F32[i] * tb.F32[i]
+			}
+			out.F32[s+t*hc] = sum
+		}
+	}
+	return wrap(out), nil
+}
+
+// DotStreamsBackB implements compute.Qwen4HCBackend.
+func (b *Backend) DotStreamsBackB(g, a compute.Buffer, n, hc, T int) (compute.Buffer, error) {
+	tg, err := tensor(g)
+	if err != nil {
+		return nil, err
+	}
+	ta, err := tensor(a)
+	if err != nil {
+		return nil, err
+	}
+	if len(tg.F32) != hc*T || len(ta.F32) != n*hc*T {
+		return nil, fmt.Errorf("cpu: dot_streams_back_b shape")
+	}
+	out := compute.NewF32(n, hc, T)
+	for s := 0; s < hc; s++ {
+		for t := 0; t < T; t++ {
+			gv := tg.F32[s+t*hc]
+			for d := 0; d < n; d++ {
+				i := d + s*n + t*n*hc
+				out.F32[i] = gv * ta.F32[i]
+			}
+		}
+	}
+	return wrap(out), nil
+}
+
+// ReplicateFeatures implements compute.Qwen4HCBackend.
+func (b *Backend) ReplicateFeatures(g compute.Buffer, n, hc, T int) (compute.Buffer, error) {
+	tg, err := tensor(g)
+	if err != nil {
+		return nil, err
+	}
+	if len(tg.F32) != hc*T {
+		return nil, fmt.Errorf("cpu: replicate_features shape")
+	}
+	out := compute.NewF32(n, hc, T)
+	for s := 0; s < hc; s++ {
+		for t := 0; t < T; t++ {
+			v := tg.F32[s+t*hc]
+			for d := 0; d < n; d++ {
+				out.F32[d+s*n+t*n*hc] = v
+			}
+		}
+	}
+	return wrap(out), nil
+}
+
+// ReplicateFeaturesBack implements compute.Qwen4HCBackend.
+func (b *Backend) ReplicateFeaturesBack(g compute.Buffer, n, hc, T int) (compute.Buffer, error) {
+	tg, err := tensor(g)
+	if err != nil {
+		return nil, err
+	}
+	if len(tg.F32) != n*hc*T {
+		return nil, fmt.Errorf("cpu: replicate_features_back shape")
+	}
+	out := compute.NewF32(hc, T)
+	for s := 0; s < hc; s++ {
+		for t := 0; t < T; t++ {
+			var sum float32
+			for d := 0; d < n; d++ {
+				sum += tg.F32[d+s*n+t*n*hc]
+			}
+			out.F32[s+t*hc] = sum
+		}
+	}
+	return wrap(out), nil
+}
+
+// SignedSqrt implements compute.Qwen4HCBackend.
+func (b *Backend) SignedSqrt(a compute.Buffer) (compute.Buffer, error) {
+	ta, err := tensor(a)
+	if err != nil {
+		return nil, err
+	}
+	out := compute.NewF32(ta.Dims...)
+	for i, v := range ta.F32 {
+		mag := float32(math.Sqrt(math.Max(math.Abs(float64(v)), 1e-6)))
+		out.F32[i] = float32(math.Copysign(float64(mag), float64(v)))
+	}
+	return wrap(out), nil
+}
+
+// SignedSqrtBack implements compute.Qwen4HCBackend.
+func (b *Backend) SignedSqrtBack(x, dOut compute.Buffer) (compute.Buffer, error) {
+	tx, err := tensor(x)
+	if err != nil {
+		return nil, err
+	}
+	td, err := tensor(dOut)
+	if err != nil {
+		return nil, err
+	}
+	if len(tx.F32) != len(td.F32) {
+		return nil, fmt.Errorf("cpu: signed_sqrt_back shape")
+	}
+	out := compute.NewF32(tx.Dims...)
+	for i, v := range tx.F32 {
+		if v == 0 {
+			continue
+		}
+		out.F32[i] = td.F32[i] * float32(0.5/math.Sqrt(math.Max(math.Abs(float64(v)), 1e-6)))
+	}
+	return wrap(out), nil
+}
+
+// DilatedConv implements compute.Qwen4HCBackend.
+func (b *Backend) DilatedConv(x, w compute.Buffer, kernel, dilation, channels, T int) (compute.Buffer, error) {
+	tx, err := tensor(x)
+	if err != nil {
+		return nil, err
+	}
+	tw, err := tensor(w)
+	if err != nil {
+		return nil, err
+	}
+	if len(tx.F32) != channels*T || len(tw.F32) < kernel*channels {
+		return nil, fmt.Errorf("cpu: dilated_conv shape")
+	}
+	out := compute.NewF32(channels, T)
+	for t := 0; t < T; t++ {
+		for c := 0; c < channels; c++ {
+			var sum float32
+			for k := 0; k < kernel; k++ {
+				src := t - (kernel-1-k)*dilation
+				if src < 0 {
+					continue
+				}
+				sum += tx.F32[c+src*channels] * tw.F32[c*kernel+k]
+			}
+			out.F32[c+t*channels] = sum
+		}
+	}
+	return wrap(out), nil
+}
+
+// DilatedConvBack implements compute.Qwen4HCBackend.
+func (b *Backend) DilatedConvBack(dOut, w compute.Buffer, kernel, dilation, channels, T int) (compute.Buffer, error) {
+	tg, err := tensor(dOut)
+	if err != nil {
+		return nil, err
+	}
+	tw, err := tensor(w)
+	if err != nil {
+		return nil, err
+	}
+	if len(tg.F32) != channels*T || len(tw.F32) < kernel*channels {
+		return nil, fmt.Errorf("cpu: dilated_conv_back shape")
+	}
+	out := compute.NewF32(channels, T)
+	for t := 0; t < T; t++ {
+		for c := 0; c < channels; c++ {
+			var sum float32
+			for k := 0; k < kernel; k++ {
+				to := t + (kernel-1-k)*dilation
+				if to >= T {
+					continue
+				}
+				sum += tg.F32[c+to*channels] * tw.F32[c*kernel+k]
+			}
+			out.F32[c+t*channels] = sum
+		}
+	}
+	return wrap(out), nil
+}
+
+// ExpandStreams implements compute.Qwen4HCBackend.
+func (b *Backend) ExpandStreams(g compute.Buffer, n, hc, T int) (compute.Buffer, error) {
+	tg, err := tensor(g)
+	if err != nil {
+		return nil, err
+	}
+	if len(tg.F32) != n*T {
+		return nil, fmt.Errorf("cpu: expand_streams shape")
+	}
+	out := compute.NewF32(n, hc, T)
+	for s := 0; s < hc; s++ {
+		for t := 0; t < T; t++ {
+			for d := 0; d < n; d++ {
+				out.F32[d+s*n+t*n*hc] = tg.F32[d+t*n]
+			}
+		}
+	}
+	return wrap(out), nil
+}
+
+// ExpandStreamsBack implements compute.Qwen4HCBackend.
+func (b *Backend) ExpandStreamsBack(g compute.Buffer, n, hc, T int) (compute.Buffer, error) {
+	tg, err := tensor(g)
+	if err != nil {
+		return nil, err
+	}
+	if len(tg.F32) != n*hc*T {
+		return nil, fmt.Errorf("cpu: expand_streams_back shape")
+	}
+	out := compute.NewF32(n, T)
+	for s := 0; s < hc; s++ {
+		for t := 0; t < T; t++ {
+			for d := 0; d < n; d++ {
+				out.F32[d+t*n] += tg.F32[d+s*n+t*n*hc]
+			}
 		}
 	}
 	return wrap(out), nil

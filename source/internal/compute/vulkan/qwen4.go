@@ -143,3 +143,223 @@ func (b *Backend) HCCombineBackInject(g, block compute.Buffer, n, hc, T int) (co
 	}
 	return out, nil
 }
+
+// DotStreams implements compute.Qwen4HCBackend.
+func (b *Backend) DotStreams(a, bb compute.Buffer, n, hc, T int) (compute.Buffer, error) {
+	ab, err := asBuffer(a)
+	if err != nil {
+		return nil, err
+	}
+	bbuf, err := asBuffer(bb)
+	if err != nil {
+		return nil, err
+	}
+	out, err := b.newF32Buffer(hc, T)
+	if err != nil {
+		return nil, err
+	}
+	total := uint32(hc * T)
+	if err := b.dispatch1D("dot_streams", []*buffer{ab, bbuf, out}, total, func(base uint32) []byte {
+		return push(uint32(n), uint32(hc), uint32(T), base)
+	}); err != nil {
+		b.Free(out)
+		return nil, err
+	}
+	return out, nil
+}
+
+// DotStreamsBackB implements compute.Qwen4HCBackend.
+func (b *Backend) DotStreamsBackB(g, a compute.Buffer, n, hc, T int) (compute.Buffer, error) {
+	gb, err := asBuffer(g)
+	if err != nil {
+		return nil, err
+	}
+	ab, err := asBuffer(a)
+	if err != nil {
+		return nil, err
+	}
+	out, err := b.newF32Buffer(n, hc, T)
+	if err != nil {
+		return nil, err
+	}
+	total := uint32(n * hc * T)
+	if err := b.dispatch1D("dot_streams_back_b", []*buffer{gb, ab, out}, total, func(base uint32) []byte {
+		return push(uint32(n), uint32(hc), uint32(T), base)
+	}); err != nil {
+		b.Free(out)
+		return nil, err
+	}
+	return out, nil
+}
+
+// ReplicateFeatures implements compute.Qwen4HCBackend.
+func (b *Backend) ReplicateFeatures(g compute.Buffer, n, hc, T int) (compute.Buffer, error) {
+	gb, err := asBuffer(g)
+	if err != nil {
+		return nil, err
+	}
+	out, err := b.newF32Buffer(n, hc, T)
+	if err != nil {
+		return nil, err
+	}
+	total := uint32(n * hc * T)
+	if err := b.dispatch1D("replicate_features", []*buffer{gb, out}, total, func(base uint32) []byte {
+		return push(uint32(n), uint32(hc), uint32(T), base)
+	}); err != nil {
+		b.Free(out)
+		return nil, err
+	}
+	return out, nil
+}
+
+// ReplicateFeaturesBack implements compute.Qwen4HCBackend.
+func (b *Backend) ReplicateFeaturesBack(g compute.Buffer, n, hc, T int) (compute.Buffer, error) {
+	gb, err := asBuffer(g)
+	if err != nil {
+		return nil, err
+	}
+	out, err := b.newF32Buffer(hc, T)
+	if err != nil {
+		return nil, err
+	}
+	total := uint32(hc * T)
+	if err := b.dispatch1D("replicate_features_back", []*buffer{gb, out}, total, func(base uint32) []byte {
+		return push(uint32(n), uint32(hc), uint32(T), base)
+	}); err != nil {
+		b.Free(out)
+		return nil, err
+	}
+	return out, nil
+}
+
+// SignedSqrt implements compute.Qwen4HCBackend.
+func (b *Backend) SignedSqrt(a compute.Buffer) (compute.Buffer, error) {
+	ab, err := asBuffer(a)
+	if err != nil {
+		return nil, err
+	}
+	out, err := b.newF32Buffer(ab.dims...)
+	if err != nil {
+		return nil, err
+	}
+	n := uint32(ab.NumElements())
+	if err := b.dispatch1D("signed_sqrt", []*buffer{ab, out}, n, func(base uint32) []byte {
+		return push(n, base)
+	}); err != nil {
+		b.Free(out)
+		return nil, err
+	}
+	return out, nil
+}
+
+// SignedSqrtBack implements compute.Qwen4HCBackend.
+func (b *Backend) SignedSqrtBack(x, dOut compute.Buffer) (compute.Buffer, error) {
+	xb, err := asBuffer(x)
+	if err != nil {
+		return nil, err
+	}
+	db, err := asBuffer(dOut)
+	if err != nil {
+		return nil, err
+	}
+	out, err := b.newF32Buffer(xb.dims...)
+	if err != nil {
+		return nil, err
+	}
+	n := uint32(xb.NumElements())
+	if err := b.dispatch1D("signed_sqrt_back", []*buffer{xb, db, out}, n, func(base uint32) []byte {
+		return push(n, base)
+	}); err != nil {
+		b.Free(out)
+		return nil, err
+	}
+	return out, nil
+}
+
+// DilatedConv implements compute.Qwen4HCBackend.
+func (b *Backend) DilatedConv(x, w compute.Buffer, kernel, dilation, channels, T int) (compute.Buffer, error) {
+	xb, err := asBuffer(x)
+	if err != nil {
+		return nil, err
+	}
+	wb, err := asBuffer(w)
+	if err != nil {
+		return nil, err
+	}
+	out, err := b.newF32Buffer(channels, T)
+	if err != nil {
+		return nil, err
+	}
+	total := uint32(channels * T)
+	if err := b.dispatch1D("dilated_conv", []*buffer{xb, wb, out}, total, func(base uint32) []byte {
+		return push(uint32(channels), uint32(T), uint32(kernel), uint32(dilation), base)
+	}); err != nil {
+		b.Free(out)
+		return nil, err
+	}
+	return out, nil
+}
+
+// DilatedConvBack implements compute.Qwen4HCBackend.
+func (b *Backend) DilatedConvBack(dOut, w compute.Buffer, kernel, dilation, channels, T int) (compute.Buffer, error) {
+	db, err := asBuffer(dOut)
+	if err != nil {
+		return nil, err
+	}
+	wb, err := asBuffer(w)
+	if err != nil {
+		return nil, err
+	}
+	out, err := b.newF32Buffer(channels, T)
+	if err != nil {
+		return nil, err
+	}
+	total := uint32(channels * T)
+	if err := b.dispatch1D("dilated_conv_back", []*buffer{db, wb, out}, total, func(base uint32) []byte {
+		return push(uint32(channels), uint32(T), uint32(kernel), uint32(dilation), base)
+	}); err != nil {
+		b.Free(out)
+		return nil, err
+	}
+	return out, nil
+}
+
+// ExpandStreams implements compute.Qwen4HCBackend.
+func (b *Backend) ExpandStreams(g compute.Buffer, n, hc, T int) (compute.Buffer, error) {
+	gb, err := asBuffer(g)
+	if err != nil {
+		return nil, err
+	}
+	out, err := b.newF32Buffer(n, hc, T)
+	if err != nil {
+		return nil, err
+	}
+	total := uint32(n * hc * T)
+	if err := b.dispatch1D("expand_streams", []*buffer{gb, out}, total, func(base uint32) []byte {
+		return push(uint32(n), uint32(hc), uint32(T), base)
+	}); err != nil {
+		b.Free(out)
+		return nil, err
+	}
+	return out, nil
+}
+
+// ExpandStreamsBack implements compute.Qwen4HCBackend.
+func (b *Backend) ExpandStreamsBack(g compute.Buffer, n, hc, T int) (compute.Buffer, error) {
+	gb, err := asBuffer(g)
+	if err != nil {
+		return nil, err
+	}
+	out, err := b.newF32Buffer(n, T)
+	if err != nil {
+		return nil, err
+	}
+	total := uint32(n * T)
+	if err := b.dispatch1D("expand_streams_back", []*buffer{gb, out}, total, func(base uint32) []byte {
+		return push(uint32(n), uint32(hc), uint32(T), base)
+	}); err != nil {
+		b.Free(out)
+		return nil, err
+	}
+	return out, nil
+}

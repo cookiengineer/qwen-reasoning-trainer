@@ -1,0 +1,36 @@
+#version 450
+
+// Backward of dilated_conv for the input; the weight is frozen.
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly  buffer G { float g[]; };
+layout(binding = 1) readonly  buffer W { float w[]; };
+layout(binding = 2) writeonly buffer O { float o[]; };
+
+layout(push_constant) uniform P {
+    uint channels;
+    uint T;
+    uint kernel;
+    uint dilation;
+    uint base;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + p.base;
+    uint total = p.channels * p.T;
+    if (i >= total) {
+        return;
+    }
+    uint c = i % p.channels;
+    uint t = i / p.channels;
+    float sum = 0.0;
+    for (uint k = 0u; k < p.kernel; k++) {
+        uint to = t + (p.kernel - 1u - k) * p.dilation;
+        if (to >= p.T) {
+            continue;
+        }
+        sum += g[c + to * p.channels] * w[c * p.kernel + k];
+    }
+    o[i] = sum;
+}

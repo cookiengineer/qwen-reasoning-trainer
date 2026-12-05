@@ -246,4 +246,25 @@ type Qwen4HCBackend interface {
 	HCCombineBackBlock(g, inject Buffer, n, hc, T int) (Buffer, error)
 	// HCCombineBackInject returns the gradient for the injection weights [hc,T].
 	HCCombineBackInject(g, block Buffer, n, hc, T int) (Buffer, error)
+
+	// DotStreams computes the per-stream dot product [n,hc,T] -> [hc,T].
+	DotStreams(a, b Buffer, n, hc, T int) (Buffer, error)
+	// DotStreamsBackB returns the gradient for the second operand.
+	DotStreamsBackB(g, a Buffer, n, hc, T int) (Buffer, error)
+	// ReplicateFeatures broadcasts [hc,T] over n features -> [n,hc,T].
+	ReplicateFeatures(g Buffer, n, hc, T int) (Buffer, error)
+	// ReplicateFeaturesBack reduces [n,hc,T] -> [hc,T].
+	ReplicateFeaturesBack(g Buffer, n, hc, T int) (Buffer, error)
+	// SignedSqrt computes sign(x)*sqrt(max(|x|,1e-6)).
+	SignedSqrt(a Buffer) (Buffer, error)
+	// SignedSqrtBack computes its input gradient.
+	SignedSqrtBack(x, dOut Buffer) (Buffer, error)
+	// DilatedConv is a causal depthwise conv with frozen [kernel,channels] w.
+	DilatedConv(x, w Buffer, kernel, dilation, channels, T int) (Buffer, error)
+	// DilatedConvBack computes the input gradient of DilatedConv.
+	DilatedConvBack(dOut, w Buffer, kernel, dilation, channels, T int) (Buffer, error)
+	// ExpandStreams broadcasts [n,T] over hc streams -> [n,hc,T].
+	ExpandStreams(g Buffer, n, hc, T int) (Buffer, error)
+	// ExpandStreamsBack reduces [n,hc,T] -> [n,T].
+	ExpandStreamsBack(g Buffer, n, hc, T int) (Buffer, error)
 }

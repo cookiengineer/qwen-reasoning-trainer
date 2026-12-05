@@ -1,0 +1,29 @@
+#version 450
+
+// Gradient of dot_streams for the second operand: db = g * a.
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly  buffer G { float g[]; };
+layout(binding = 1) readonly  buffer A { float a[]; };
+layout(binding = 2) writeonly buffer O { float o[]; };
+
+layout(push_constant) uniform P {
+    uint n;
+    uint hc;
+    uint T;
+    uint base;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + p.base;
+    uint total = p.n * p.hc * p.T;
+    if (i >= total) {
+        return;
+    }
+    uint d = i % p.n;
+    uint tmp = i / p.n;
+    uint s = tmp % p.hc;
+    uint t = tmp / p.hc;
+    o[i] = g[s + t * p.hc] * a[i];
+}
