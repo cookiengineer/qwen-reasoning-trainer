@@ -860,3 +860,11 @@ func scaleInto(x *compute.Tensor, s float32) {
 func softplus(x float32) float32 {
 	return float32(math.Log1p(math.Exp(float64(x))))
 }
+
+// PLEIndices computes the PLE table indices for a standalone token sequence
+// starting from the beginning of a conversation (EOS history).
+func PLEIndices(cfg *Config, tokens []int32) ([]int32, error) {
+	m := &Model{Cfg: cfg}
+	st := NewState(cfg)
+	return m.pleIndices(tokens, st)
+}
