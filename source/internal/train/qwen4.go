@@ -3,12 +3,14 @@ package train
 import (
 	"fmt"
 	"math"
+	"sync"
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/autograd"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/gguf"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen38"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen4"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/quant"
 )
 
 // Qwen4LoRA is the Qwen4 adapter policy. Routed-expert adapters are enabled by
@@ -48,6 +50,12 @@ type Qwen4Model struct {
 	entries []*qwen4LoraEntry
 	byW     map[*qwen4.Weight]*qwen4LoraEntry
 	params  []*compute.Tensor
+
+	// Backend, when set, offloads the frozen base matmuls (including expert
+	// forward/backward) to Vulkan while the autograd graph stays on the host.
+	Backend    compute.Backend
+	devWeights map[*qwen4.Weight]compute.Buffer
+	devMu      sync.Mutex
 }
 
 func NewQwen4Model(cfg *qwen4.Config, w *qwen4.Weights, loCfg LoRAConfig, seed uint64) *Qwen4Model {
@@ -146,6 +154,100 @@ func qwen4TargetWeights(lw *qwen4.LayerWeights, recurrent bool, targets []string
 	return out
 }
 
+type qwen4GPUWeight struct {
+	m *Qwen4Model
+	w *qwen4.Weight
+}
+
+func (g qwen4GPUWeight) In() int  { return g.w.In() }
+func (g qwen4GPUWeight) Out() int { return g.w.Out() }
+
+func (g qwen4GPUWeight) MatMul(x *compute.Tensor) (*compute.Tensor, error) {
+	wb, err := g.m.deviceWeight(g.w)
+	if err != nil {
+		return nil, err
+	}
+	xb, err := g.m.Backend.Upload(x)
+	if err != nil {
+		return nil, err
+	}
+	defer g.m.Backend.Free(xb)
+	ob, err := g.m.Backend.MatMulWeight(wb, xb)
+	if err != nil {
+		return nil, err
+	}
+	defer g.m.Backend.Free(ob)
+	return g.m.Backend.Download(ob)
+}
+
+func (g qwen4GPUWeight) MatMulTranspose(dY *compute.Tensor) (*compute.Tensor, error) {
+	wb, err := g.m.deviceWeight(g.w)
+	if err != nil {
+		return nil, err
+	}
+	db, err := g.m.Backend.Upload(dY)
+	if err != nil {
+		return nil, err
+	}
+	defer g.m.Backend.Free(db)
+	ob, err := g.m.Backend.MatMulWeightTranspose(wb, db)
+	if err != nil {
+		return nil, err
+	}
+	defer g.m.Backend.Free(ob)
+	return g.m.Backend.Download(ob)
+}
+
+func (g qwen4GPUWeight) GetRows(indices []int32) (*compute.Tensor, error) {
+	return g.w.GetRows(indices)
+}
+
+func (m *Qwen4Model) wrap(w *qwen4.Weight) autograd.Weight {
+	if m.Backend == nil || w.Typ == quant.TypeBF16 || w.Typ == quant.TypeF16 ||
+		int64(w.In())*int64(w.Out()) < 1<<18 {
+		return w
+	}
+	return qwen4GPUWeight{m: m, w: w}
+}
+
+func (m *Qwen4Model) deviceWeight(w *qwen4.Weight) (compute.Buffer, error) {
+	m.devMu.Lock()
+	if m.devWeights == nil {
+		m.devWeights = map[*qwen4.Weight]compute.Buffer{}
+	}
+	if b, ok := m.devWeights[w]; ok {
+		m.devMu.Unlock()
+		return b, nil
+	}
+	m.devMu.Unlock()
+	b, err := m.Backend.UploadWeight(w.Typ, w.Raw, w.Dims)
+	if err != nil {
+		return nil, err
+	}
+	m.devMu.Lock()
+	if old, ok := m.devWeights[w]; ok {
+		m.devMu.Unlock()
+		m.Backend.Free(b)
+		return old, nil
+	}
+	m.devWeights[w] = b
+	m.devMu.Unlock()
+	return b, nil
+}
+
+// FreeDevice releases the cached device weights.
+func (m *Qwen4Model) FreeDevice() {
+	if m.Backend == nil {
+		return
+	}
+	m.devMu.Lock()
+	defer m.devMu.Unlock()
+	for _, b := range m.devWeights {
+		m.Backend.Free(b)
+	}
+	m.devWeights = nil
+}
+
 // Params returns the trainable adapter tensors (A/B pairs in entry order).
 func (m *Qwen4Model) Params() []*compute.Tensor { return m.params }
 
@@ -160,7 +262,7 @@ func (m *Qwen4Model) Adapters() map[*qwen4.Weight]*LoRA {
 
 // mm multiplies a frozen weight plus its optional LoRA adapter by x.
 func (m *Qwen4Model) mm(w *qwen4.Weight, x *autograd.Value) *autograd.Value {
-	y := autograd.VMatMulWeight(w, x)
+	y := autograd.VMatMulWeight(m.wrap(w), x)
 	if e := m.byW[w]; e != nil {
 		u := autograd.VMatMul(e.aLeaf, x)
 		upd := autograd.VScale(autograd.VMatMul(e.bLeaf, u), e.l.Scale)

@@ -1400,9 +1400,6 @@ func cmdTrainQwen4(cfg *Config, path string, mc *modelcfg.Config, vocab *tokeniz
 		fmt.Fprintln(stderr, "error: Qwen4 device checkpoints are not implemented yet; remove --resume/--save-every")
 		return 2
 	}
-	if cfg.Backend == "vulkan" {
-		fmt.Fprintln(stderr, "warning: Qwen4 device training is not implemented yet; using the host autograd graph")
-	}
 	set, err := gguf.OpenSetPath(path)
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
@@ -1425,6 +1422,16 @@ func cmdTrainQwen4(cfg *Config, path string, mc *modelcfg.Config, vocab *tokeniz
 	lo.Rank = rank
 	lo.Alpha = float32(alpha)
 	tm := train.NewQwen4Model(cfgq, w, lo, uint64(seed))
+	be, err := resolveBackend(uint64(set.Size())+gpuHeadroomBytes, cfg, stderr)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	if be != nil {
+		defer func() { tm.FreeDevice(); be.Close() }()
+		tm.Backend = be
+		fmt.Fprintln(stderr, "Qwen4 base matmuls are offloaded to Vulkan; the autograd graph and adapters stay on the host")
+	}
 
 	d, err := dataset.OpenAll(datasets, dataset.WithSubagents(subagents))
 	if err != nil {
