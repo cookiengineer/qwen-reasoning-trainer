@@ -87,3 +87,18 @@ func TestChatPrompt(t *testing.T) {
 		t.Fatalf("prompt missing im_end: %v", ids)
 	}
 }
+
+func TestEncodeQwen4IgnoreMerges(t *testing.T) {
+	v := newVocab([]string{"h", "e", "l", "o", "hello", "Ġworld"}, []string{"h e", "e l", "l l", "l o"})
+	v.Pre = "qwen4"
+	v.IgnoreMerges = true
+	got := v.Encode("hello")
+	if len(got) != 1 || got[0] != 4 {
+		t.Fatalf("hello = %v, want [4]", got)
+	}
+	// The pre-tokenizer keeps the leading space on the following word.
+	got = v.Encode("hello world")
+	if len(got) != 2 || got[0] != 4 || got[1] != 5 {
+		t.Fatalf("hello world = %v, want [4 5]", got)
+	}
+}

@@ -21,6 +21,9 @@ type Vocab struct {
 	BOS    []int32
 	// Pre is the GGUF tokenizer.ggml.pre value (e.g. "qwen35").
 	Pre string
+	// IgnoreMerges makes encoding prefer a whole pre-tokenized word when the
+	// vocabulary contains it, matching llama.cpp's ignore_merges flag (qwen4).
+	IgnoreMerges bool
 
 	rev     map[rune]byte
 	enc     map[byte]rune
@@ -90,6 +93,9 @@ func FromGGUF(g *gguf.File) (*Vocab, error) {
 	merges, _ := g.Strings("tokenizer.ggml.merges")
 	v := newVocab(toks, merges)
 	v.Pre, _ = g.Str("tokenizer.ggml.pre")
+	if v.Pre == "qwen4" {
+		v.IgnoreMerges = true
+	}
 	if id, ok := g.Int("tokenizer.ggml.eos_token_id"); ok {
 		v.EOS = append(v.EOS, int32(id))
 	}
@@ -227,7 +233,7 @@ func (v *Vocab) encodePlain(text string) []int32 {
 		return nil
 	}
 	var pieces []string
-	if v.Pre == "qwen35" {
+	if v.Pre == "qwen35" || v.Pre == "qwen4" {
 		pieces = SplitQwen35(text)
 	} else {
 		pieces = pretokRe.FindAllString(text, -1)
@@ -248,6 +254,13 @@ func (v *Vocab) encodePiece(piece string) []int32 {
 			r = rune(piece[i])
 		}
 		symbols = append(symbols, string(r))
+	}
+	// qwen4 sets ignore_merges: a pre-tokenized word that is a vocabulary token
+	// is emitted as one token without running BPE.
+	if v.IgnoreMerges {
+		if id, ok := v.tokenID[strings.Join(symbols, "")]; ok {
+			return []int32{id}
+		}
 	}
 	// Greedily apply the lowest-rank adjacent merge.
 	for len(symbols) > 1 {
@@ -276,9 +289,37 @@ func (v *Vocab) encodePiece(piece string) []int32 {
 	return out
 }
 
+// chatPromptQwen4 builds the Qwen4 system/user/assistant prefix. Qwen4 always
+// starts with a system message carrying the reasoning effort and opens the
+// assistant turn with <think>.
+func (v *Vocab) chatPromptQwen4(system, user string) []int32 {
+	var out []int32
+	out = append(out, v.Encode("<|im_start|>system\nReasoning effort is set to high.")...)
+	if system != "" {
+		out = append(out, v.Encode("\n\n"+system)...)
+	}
+	out = append(out, v.Encode("<|im_end|>\n")...)
+	out = append(out, v.Encode("<|im_start|>user\n"+user+"<|im_end|>\n")...)
+	out = append(out, v.Encode("<|im_start|>assistant\n<think>")...)
+	return out
+}
+
+// EncodeSpans is a small helper for callers that need the token ids of a
+// template segment without re-tokenizing the whole prompt.
+func (v *Vocab) EncodeSpans(parts ...string) []int32 {
+	var out []int32
+	for _, p := range parts {
+		out = append(out, v.Encode(p)...)
+	}
+	return out
+}
+
 // ChatPrompt builds the Qwen chat-formatted token ids for a system and user
 // message plus the assistant generation prompt.
 func (v *Vocab) ChatPrompt(system, user string) []int32 {
+	if v.Pre == "qwen4" {
+		return v.chatPromptQwen4(system, user)
+	}
 	imStart, ok1 := v.SpecialID("<|im_start|>")
 	imEnd, ok2 := v.SpecialID("<|im_end|>")
 	if !ok1 || !ok2 {

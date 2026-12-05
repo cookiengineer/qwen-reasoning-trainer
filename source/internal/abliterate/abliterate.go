@@ -41,6 +41,10 @@ type Params struct {
 	MLP ComponentParams
 	// RowNormalization is "none", "pre", or "full" (MPOA).
 	RowNormalization string
+	// MoEExperts also ablates every routed-expert down projection. This is
+	// expensive (256 experts per layer) and is intended for a final pass, not
+	// for the fast search stage.
+	MoEExperts bool
 }
 
 // DefaultParams returns Heretic-like defaults (per-layer direction, MPOA).

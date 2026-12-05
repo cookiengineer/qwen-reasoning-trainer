@@ -133,6 +133,13 @@ type KV struct {
 	Value Value
 }
 
+// TensorSource is the read surface shared by a single GGUF file and a
+// multi-shard Set.
+type TensorSource interface {
+	Tensor(name string) (*TensorInfo, bool)
+	ReadTensor(t *TensorInfo) ([]byte, error)
+}
+
 // TensorInfo describes one tensor in the file.
 type TensorInfo struct {
 	Name   string

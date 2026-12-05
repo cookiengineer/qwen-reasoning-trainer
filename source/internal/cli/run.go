@@ -23,6 +23,7 @@ import (
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/gguf"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/hf"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen38"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen4"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/modelcfg"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/quant"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/status"
@@ -44,6 +45,7 @@ follows it, so the syntax is uniform:
 
 Commands:
   download   Download the model GGUF from Hugging Face
+  merge      Merge split GGUF shards into one file
   inspect    Print model architecture, tensor types, and size
   gpu-info   Print Vulkan device capabilities
   run        Load the model and greedily generate tokens
@@ -86,6 +88,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "download":
 		return cmdDownload(cfg, stdout, stderr)
+	case "merge":
+		return cmdMerge(cfg, stdout, stderr)
 	case "inspect":
 		return cmdInspect(cfg, stdout, stderr)
 	case "gpu-info":
@@ -160,6 +164,46 @@ func cmdDownload(cfg *Config, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func cmdMerge(cfg *Config, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("merge", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfg.RegisterCommonFlags(fs)
+	out := fs.String("out", "", "output merged GGUF path")
+	if err := fs.Parse(cfg.Args); err != nil {
+		return 2
+	}
+	if err := cfg.RequireModel(); err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 2
+	}
+	if *out == "" {
+		fmt.Fprintln(stderr, "error: --out is required")
+		return 2
+	}
+	set, err := gguf.OpenSetPath(cfg.Model)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	defer set.Close()
+	fmt.Fprintf(stderr, "shards: %d, tensors: %d, bytes: %s\n",
+		len(set.Files), len(set.Tensors), humanBytes(set.Size()))
+	last := time.Now()
+	err = set.MergeToFile(*out, func(done, total int) {
+		if done == total || done%50 == 0 || time.Since(last) > 2*time.Second {
+			fmt.Fprintf(stderr, "\r  merged %d/%d tensors", done, total)
+			last = time.Now()
+		}
+	})
+	if err != nil {
+		fmt.Fprintln(stderr, "\nerror:", err)
+		return 1
+	}
+	fmt.Fprintf(stderr, "\nDone: %s (%s)\n", *out, humanBytes(set.Size()))
+	fmt.Fprintln(stdout, *out)
+	return 0
+}
+
 func cmdAbliterate(cfg *Config, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("abliterate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -181,6 +225,7 @@ func cmdAbliterate(cfg *Config, stdout, stderr io.Writer) int {
 	promptCol := fs.String("prompt-col", "", "JSONL prompt column (default: text)")
 	catalog := fs.String("catalog", DefaultCatalog, "bundled prompt catalog: "+strings.Join(CatalogNames(), "|"))
 	noDeviceResiduals := fs.Bool("no-device-residuals", false, "force host residual collection (debugging/parity)")
+	moeExperts := fs.Bool("moe-experts", false, "also ablate every routed Qwen4 expert down projection (expensive)")
 	if err := fs.Parse(cfg.Args); err != nil {
 		return 2
 	}
@@ -232,6 +277,11 @@ func cmdAbliterate(cfg *Config, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
+	}
+	if mc.Arch == "qwen4exp" {
+		return cmdAbliterateQwen4(cfg, path, mc, goodLines, badLines, *system, *out, *rowNorm,
+			*orthogonalize, *directionIndex, *attnMax, *attnMin, *mlpMax,
+			*maxPosFrac, *minDistFrac, *winsorize, *moeExperts, stdout, stderr)
 	}
 	fmt.Fprintf(stderr, "loading weights from %s...\n", path)
 	w, err := qwen38.LoadFromGGUF(g, mc)
@@ -335,6 +385,80 @@ func cmdAbliterate(cfg *Config, stdout, stderr io.Writer) int {
 	ast.Done = changed
 	fmt.Fprintf(stdout, "wrote %s (%d matrices ablated)\n", *out, changed)
 	swa.Finish("done")
+	return 0
+}
+
+func cmdAbliterateQwen4(cfg *Config, path string, mc *modelcfg.Config, goodLines, badLines []string, system, out, rowNorm string, orthogonalize bool, directionIndex, attnMax, attnMin, mlpMax, maxPosFrac, minDistFrac, winsorize float64, moeExperts bool, stdout, stderr io.Writer) int {
+	applyMemoryLimit()
+	set, err := gguf.OpenSetPath(path)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	defer set.Close()
+	vocab, err := tokenizer.FromGGUF(set.Files[0])
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	fmt.Fprintf(stderr, "loading Qwen4 weights from %d shard(s) (%d tensors)...\n", len(set.Files), len(set.Tensors))
+	t0 := time.Now()
+	w, err := qwen4.LoadFromGGUF(set, mc)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	fmt.Fprintf(stderr, "weights loaded in %s\n", time.Since(t0).Round(time.Millisecond))
+	m := qwen4.NewModel(w)
+
+	good := encodePrompts(vocab, system, goodLines)
+	bad := encodePrompts(vocab, system, badLines)
+	fmt.Fprintf(stderr, "collecting Qwen4 residuals (%d good, %d bad prompts, host path)...\n", len(good), len(bad))
+	gm, err := abliterate.CollectResidualsQwen4(m, good, winsorize)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	bm, err := abliterate.CollectResidualsQwen4(m, bad, winsorize)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	dirs := abliterate.Directions(gm, bm, orthogonalize)
+
+	L := m.Cfg.NLayer
+	p := abliterate.Params{
+		RowNormalization: rowNorm,
+		MoEExperts:       moeExperts,
+		Attn: abliterate.ComponentParams{
+			MaxWeight: attnMax, MaxWeightPosition: maxPosFrac * float64(L),
+			MinWeight: attnMin, MinWeightDistance: math.Max(1, minDistFrac*float64(L)),
+		},
+		MLP: abliterate.ComponentParams{
+			MaxWeight: mlpMax, MaxWeightPosition: maxPosFrac * float64(L),
+			MinWeightDistance: math.Max(1, minDistFrac*float64(L)),
+		},
+	}
+	if directionIndex >= 0 {
+		di := directionIndex
+		p.DirectionIndex = &di
+	}
+	fmt.Fprintf(stderr, "applying Qwen4 ablation (moe-experts=%v)...\n", moeExperts)
+	changed, err := abliterate.AblateQwen4(w, dirs, p)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	overrides := w.OverridesWithoutExperts()
+	if moeExperts {
+		overrides = w.Overrides()
+	}
+	fmt.Fprintf(stderr, "abliterated %d matrices; writing %s...\n", changed, out)
+	if err := qwen4.RewriteGGUFSet(set, overrides, out); err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "wrote %s (%d matrices ablated)\n", out, changed)
 	return 0
 }
 
@@ -634,12 +758,14 @@ func encodePrompts(vocab *tokenizer.Vocab, system string, lines []string) [][]in
 }
 
 func cmdRun(cfg *Config, stdout, stderr io.Writer) int {
+	applyMemoryLimit()
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cfg.RegisterCommonFlags(fs)
 	tokenList := fs.String("tokens", "", "comma-separated prompt token ids")
 	prompt := fs.String("prompt", "", "text prompt (encoded with the model tokenizer)")
 	system := fs.String("system", "", "optional system message for --prompt")
+	rawPrompt := fs.Bool("raw", false, "encode --prompt as plain text instead of a chat prompt")
 	gen := fs.Int("generate", 8, "number of tokens to generate")
 	if err := fs.Parse(cfg.Args); err != nil {
 		return 2
@@ -673,7 +799,11 @@ func cmdRun(cfg *Config, stdout, stderr io.Writer) int {
 
 	var tokens []int32
 	if *prompt != "" {
-		tokens = vocab.ChatPrompt(*system, *prompt)
+		if *rawPrompt {
+			tokens = vocab.Encode(*prompt)
+		} else {
+			tokens = vocab.ChatPrompt(*system, *prompt)
+		}
 	} else {
 		if tokens, err = parseTokens(*tokenList); err != nil {
 			fmt.Fprintln(stderr, "error:", err)
@@ -683,6 +813,9 @@ func cmdRun(cfg *Config, stdout, stderr io.Writer) int {
 	if len(tokens) == 0 {
 		fmt.Fprintln(stderr, "error: provide --tokens or --prompt")
 		return 2
+	}
+	if mc.Arch == "qwen4exp" {
+		return runQwen4Host(cfg, path, tokens, *gen, stdout, stderr)
 	}
 	fmt.Fprintf(stderr, "loading weights from %s (block_count=%d)...\n", path, mc.BlockCount)
 	t0 := time.Now()
@@ -735,6 +868,73 @@ func cmdRun(cfg *Config, stdout, stderr io.Writer) int {
 		pos++
 	}
 
+	fmt.Fprintf(stdout, "prompt_tokens: %v\n", tokens)
+	fmt.Fprintf(stdout, "generated_ids: %v\n", generated)
+	fmt.Fprintf(stdout, "decoded: %q\n", vocab.Decode(generated))
+	return 0
+}
+
+// runQwen4Host runs a Qwen4 model on the host forward path. The Vulkan
+// implementation for Qwen4's HC/MoE/PLE graph is added separately; until then
+// this keeps the real-model smoke test and correctness work CPU-only.
+func runQwen4Host(cfg *Config, path string, tokens []int32, gen int, stdout, stderr io.Writer) int {
+	if cfg.Backend == "vulkan" {
+		fmt.Fprintln(stderr, "warning: Qwen4 Vulkan forward is not wired yet; using the host path")
+	}
+	set, err := gguf.OpenSetPath(path)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	defer set.Close()
+	mc, err := modelcfg.FromGGUF(set)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	vocab, err := tokenizer.FromGGUF(set.Files[0])
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	fmt.Fprintf(stderr, "loading Qwen4 weights from %d shard(s) (%d tensors)...\n", len(set.Files), len(set.Tensors))
+	t0 := time.Now()
+	w, err := qwen4.LoadFromGGUF(set, mc)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	fmt.Fprintf(stderr, "weights loaded in %s\n", time.Since(t0).Round(time.Millisecond))
+	m := qwen4.NewModel(w)
+	st := qwen4.NewState(m.Cfg)
+	t1 := time.Now()
+	res, err := m.Forward(tokens, qwen4.ForwardOptions{State: st, LastTokenOnly: true})
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	fmt.Fprintf(stderr, "prompt %d tokens in %s\n", len(tokens), time.Since(t1).Round(time.Millisecond))
+	generated := make([]int32, 0, gen)
+	pos := len(tokens)
+	for i := 0; i < gen; i++ {
+		next := argmax(res.Logits)
+		if vocab.IsEOS(next) {
+			break
+		}
+		generated = append(generated, next)
+		step := time.Now()
+		res, err = m.Forward([]int32{next}, qwen4.ForwardOptions{
+			State:         st,
+			Positions:     []int32{int32(pos)},
+			LastTokenOnly: true,
+		})
+		if err != nil {
+			fmt.Fprintln(stderr, "error:", err)
+			return 1
+		}
+		fmt.Fprintf(stderr, "token %d: id=%d in %s\n", i, next, time.Since(step).Round(time.Millisecond))
+		pos++
+	}
 	fmt.Fprintf(stdout, "prompt_tokens: %v\n", tokens)
 	fmt.Fprintf(stdout, "generated_ids: %v\n", generated)
 	fmt.Fprintf(stdout, "decoded: %q\n", vocab.Decode(generated))
@@ -1588,19 +1788,23 @@ func cmdInspect(cfg *Config, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
-	g, err := gguf.Open(path)
+	g, err := gguf.OpenSetPath(path)
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
 	defer g.Close()
 
-	rep, err := modelcfg.NewReport(g)
+	rep, err := modelcfg.NewReportSet(g)
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "File: %s\n\n", path)
+	fmt.Fprintf(stdout, "File: %s\n", path)
+	if len(g.Files) > 1 {
+		fmt.Fprintf(stdout, "Shards: %d\n", len(g.Files))
+	}
+	fmt.Fprintln(stdout)
 	fmt.Fprint(stdout, rep.String())
 	if len(rep.Unsupported) > 0 {
 		return 3

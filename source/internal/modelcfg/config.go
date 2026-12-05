@@ -50,12 +50,51 @@ type Config struct {
 	SSMTimeStepRank int
 	SSMGroupCount   int
 
+	// Mixture-of-experts (qwen4exp).
+	ExpertCount             int
+	ExpertUsedCount         int
+	ExpertFeedForwardLength int
+	ExpertSharedFFLength    int
+	ExpertSharedUsed        bool
+	// Hyper-connections (qwen4exp): parallel residual streams.
+	HyperConnectionCount   int
+	HyperConnectionLowRank int
+	// Qwen Sparse Attention (qwen4exp).
+	IndexerHeadCount int
+	IndexerKeyLength int
+	IndexerTopK      int
+	CompressRatios   []int
+	// Per-layer n-gram embeddings (qwen4exp).
+	PLELayers           []int
+	PLENgramSize        int
+	PLEHeadsPerNgram    int
+	PLEConvKernel       int
+	PLEEmbeddingLength  int
+	PLEEOSTokenID       int
+	PLEImageTokenID     int
+	PLEHeadOffsets      []uint64
+	PLEHeadVocabSizes   []uint64
+	PLELayerMultipliers []uint64
+
 	LayerTypes []LayerType
 	MTPCount   int
 }
 
-// FromGGUF builds a Config from an open GGUF file.
-func FromGGUF(g *gguf.File) (*Config, error) {
+// Source is the metadata/tensor view shared by a single GGUF file and a
+// multi-shard Set.
+type Source interface {
+	Get(key string) (gguf.Value, bool)
+	Uint(key string) (uint64, bool)
+	Int(key string) (int64, bool)
+	Float(key string) (float64, bool)
+	Str(key string) (string, bool)
+	Strings(key string) ([]string, bool)
+	Tensor(name string) (*gguf.TensorInfo, bool)
+	TensorList() []*gguf.TensorInfo
+}
+
+// FromGGUF builds a Config from an open GGUF file or shard set.
+func FromGGUF(g Source) (*Config, error) {
 	arch, _ := g.Str("general.architecture")
 	if arch == "" {
 		return nil, fmt.Errorf("modelcfg: missing general.architecture")
@@ -89,6 +128,33 @@ func FromGGUF(g *gguf.File) (*Config, error) {
 	c.SSMStateSize = int(intMeta(g, key("ssm.state_size")))
 	c.SSMTimeStepRank = int(intMeta(g, key("ssm.time_step_rank")))
 	c.SSMGroupCount = int(intMeta(g, key("ssm.group_count")))
+
+	if arch == "qwen4exp" {
+		c.ExpertCount = int(intMeta(g, key("expert_count")))
+		c.ExpertUsedCount = int(intMeta(g, key("expert_used_count")))
+		c.ExpertFeedForwardLength = int(intMeta(g, key("expert_feed_forward_length")))
+		c.ExpertSharedFFLength = int(intMeta(g, key("expert_shared_feed_forward_length")))
+		c.HyperConnectionCount = int(intMeta(g, key("hyper_connection.count")))
+		c.HyperConnectionLowRank = int(intMeta(g, key("hyper_connection.low_rank")))
+		c.IndexerHeadCount = int(intMeta(g, key("attention.indexer.head_count")))
+		c.IndexerKeyLength = int(intMeta(g, key("attention.indexer.key_length")))
+		c.IndexerTopK = int(intMeta(g, key("attention.indexer.top_k")))
+		c.CompressRatios = intArray(g, key("attention.compress_ratios"))
+		c.PLELayers = intArray(g, key("ple.layers"))
+		c.PLENgramSize = int(intMeta(g, key("ple.ngram_size")))
+		c.PLEHeadsPerNgram = int(intMeta(g, key("ple.heads_per_ngram")))
+		c.PLEConvKernel = int(intMeta(g, key("ple.conv_kernel")))
+		c.PLEEmbeddingLength = int(intMeta(g, key("embedding_length_per_layer_input")))
+		c.PLEEOSTokenID = int(intMeta(g, key("ple.eos_token_id")))
+		c.PLEImageTokenID = int(intMeta(g, key("ple.image_token_id")))
+		c.PLEHeadOffsets = uint64Array(g, key("ple.head_offsets"))
+		c.PLEHeadVocabSizes = uint64Array(g, key("ple.head_vocab_sizes"))
+		c.PLELayerMultipliers = uint64Array(g, key("ple.layer_multipliers"))
+		c.ExpertSharedUsed = c.ExpertSharedFFLength > 0
+		if c.HyperConnectionCount == 0 {
+			c.HyperConnectionCount = 1
+		}
+	}
 
 	if secs, ok := g.Get(key("rope.dimension_sections")); ok && secs.Type == gguf.ValueTypeArray {
 		for _, v := range secs.Array {
@@ -128,7 +194,7 @@ func (c *Config) IsRecurrent(il int) bool {
 	return (il+1)%c.FullAttentionInterval != 0
 }
 
-func classifyLayers(g *gguf.File, c *Config) []LayerType {
+func classifyLayers(g Source, c *Config) []LayerType {
 	types := make([]LayerType, c.BlockCount)
 	// Prefer an explicit recurrent-layer array when present.
 	if v, ok := g.Get(c.Arch + ".attention.recurrent_layers"); ok && v.Type == gguf.ValueTypeArray {
@@ -155,14 +221,65 @@ func classifyLayers(g *gguf.File, c *Config) []LayerType {
 	return types
 }
 
-func intMeta(g *gguf.File, key string) int64 {
+func intMeta(g Source, key string) int64 {
 	if v, ok := g.Int(key); ok {
 		return v
 	}
 	return 0
 }
 
-func floatMeta(g *gguf.File, key string) float64 {
+func intArray(g Source, key string) []int {
+	v, ok := g.Get(key)
+	if !ok || v.Type != gguf.ValueTypeArray {
+		return nil
+	}
+	out := make([]int, 0, len(v.Array))
+	for _, e := range v.Array {
+		n, ok := e.AsInt()
+		if !ok {
+			continue
+		}
+		out = append(out, int(n))
+	}
+	return out
+}
+
+func uint64Array(g Source, key string) []uint64 {
+	v, ok := g.Get(key)
+	if !ok || v.Type != gguf.ValueTypeArray {
+		return nil
+	}
+	out := make([]uint64, 0, len(v.Array))
+	for _, e := range v.Array {
+		n, ok := e.AsUint()
+		if !ok {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+// IsMoE reports whether the trunk uses a sparse mixture-of-experts FFN.
+func (c *Config) IsMoE() bool { return c.ExpertCount > 0 }
+
+// HasHyperConnections reports whether the model uses parallel hyper-connection
+// residual streams.
+func (c *Config) HasHyperConnections() bool { return c.HyperConnectionCount > 1 }
+
+// HasPLE reports whether the model has per-layer n-gram embeddings.
+func (c *Config) HasPLE() bool { return len(c.PLELayers) > 0 }
+
+// CompressRatio returns the QSA compression ratio for layer il (0 = dense
+// attention / no indexer).
+func (c *Config) CompressRatio(il int) int {
+	if il < 0 || il >= len(c.CompressRatios) {
+		return 0
+	}
+	return c.CompressRatios[il]
+}
+
+func floatMeta(g Source, key string) float64 {
 	if v, ok := g.Float(key); ok {
 		return v
 	}
@@ -183,17 +300,33 @@ type Report struct {
 	TotalBytes  int64
 	Types       []TensorStat
 	Unsupported []string
+	Shards      int
+	Missing     []string
 }
 
 // NewReport builds an inspect report for an open GGUF file.
-func NewReport(g *gguf.File) (*Report, error) {
+func NewReport(g Source) (*Report, error) {
+	return newReport(g, 1)
+}
+
+// NewReportSet builds an inspect report for a multi-shard set.
+func NewReportSet(s *gguf.Set) (*Report, error) {
+	return newReport(s, len(s.Files))
+}
+
+func newReport(g Source, shards int) (*Report, error) {
 	c, err := FromGGUF(g)
 	if err != nil {
 		return nil, err
 	}
-	r := &Report{Config: c, TensorCount: len(g.Tensors)}
+	r := &Report{Config: c, TensorCount: len(g.TensorList()), Shards: shards}
+	if c.HasPLE() {
+		if _, ok := g.Tensor("per_layer_token_embd.weight"); !ok {
+			r.Missing = append(r.Missing, "per_layer_token_embd.weight (PLE n-gram table; download shard 2 or pass --ple)")
+		}
+	}
 	byType := map[quant.Type]*TensorStat{}
-	for _, t := range g.Tensors {
+	for _, t := range g.TensorList() {
 		sz, err := t.ByteSize()
 		if err != nil {
 			return nil, fmt.Errorf("modelcfg: tensor %s: %w", t.Name, err)
@@ -249,11 +382,34 @@ func (r *Report) Format(w *strings.Builder) {
 	bp("head_count", fmt.Sprintf("%d", c.HeadCount))
 	bp("head_count_kv", fmt.Sprintf("%d", c.HeadCountKV))
 	bp("key_length", fmt.Sprintf("%d", c.KeyLength))
+	bp("value_length", fmt.Sprintf("%d", c.ValueLength))
 	bp("context_length", fmt.Sprintf("%d", c.ContextLength))
 	bp("vocab_size", fmt.Sprintf("%d", c.VocabSize))
 	bp("rope_theta", fmt.Sprintf("%g", c.RopeTheta))
 	bp("rms_norm_eps", fmt.Sprintf("%g", c.RMSNormEps))
 	bp("full_attention_interval", fmt.Sprintf("%d", c.FullAttentionInterval))
+	if r.Shards > 1 {
+		bp("shards", fmt.Sprintf("%d", r.Shards))
+	}
+	if c.IsMoE() {
+		bp("expert_count", fmt.Sprintf("%d", c.ExpertCount))
+		bp("expert_used_count", fmt.Sprintf("%d", c.ExpertUsedCount))
+		bp("expert_feed_forward_length", fmt.Sprintf("%d", c.ExpertFeedForwardLength))
+		bp("expert_shared_feed_forward_length", fmt.Sprintf("%d", c.ExpertSharedFFLength))
+	}
+	if c.HasHyperConnections() {
+		bp("hyper_connection_count", fmt.Sprintf("%d", c.HyperConnectionCount))
+		bp("hyper_connection_low_rank", fmt.Sprintf("%d", c.HyperConnectionLowRank))
+	}
+	if c.IndexerHeadCount > 0 {
+		bp("indexer", fmt.Sprintf("%d heads x %d, top_k %d", c.IndexerHeadCount, c.IndexerKeyLength, c.IndexerTopK))
+	}
+	if c.HasPLE() {
+		bp("ple_layers", fmt.Sprintf("%v", c.PLELayers))
+		bp("ple_ngram_size", fmt.Sprintf("%d", c.PLENgramSize))
+		bp("ple_heads_per_ngram", fmt.Sprintf("%d", c.PLEHeadsPerNgram))
+		bp("ple_embedding_length", fmt.Sprintf("%d", c.PLEEmbeddingLength))
+	}
 	bp("ssm_conv_kernel", fmt.Sprintf("%d", c.SSMConvKernel))
 	bp("ssm_inner_size", fmt.Sprintf("%d", c.SSMInnerSize))
 	bp("ssm_state_size", fmt.Sprintf("%d", c.SSMStateSize))
@@ -283,6 +439,12 @@ func (r *Report) Format(w *strings.Builder) {
 	if len(r.Unsupported) > 0 {
 		fmt.Fprintf(w, "\nUnsupported tensor types (dequant not implemented):\n")
 		for _, u := range r.Unsupported {
+			fmt.Fprintf(w, "    %s\n", u)
+		}
+	}
+	if len(r.Missing) > 0 {
+		fmt.Fprintf(w, "\nMissing required tensors:\n")
+		for _, u := range r.Missing {
 			fmt.Fprintf(w, "    %s\n", u)
 		}
 	}

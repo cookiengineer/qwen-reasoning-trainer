@@ -2,6 +2,8 @@ package qwen38
 
 import (
 	"fmt"
+	"runtime"
+	"sync"
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/gguf"
@@ -31,6 +33,55 @@ func (w *Weight) In() int { return dimOr1(w.Dims, 0) }
 
 // Out returns the output dimension Dims[1].
 func (w *Weight) Out() int { return dimOr1(w.Dims, 1) }
+
+// ExpertCount returns Dims[2] for a stacked expert tensor, or 1.
+func (w *Weight) ExpertCount() int { return dimOr1(w.Dims, 2) }
+
+// RowRange returns a view of count output rows starting at start. The view
+// shares the underlying bytes with w; it is used for merged tensors such as
+// qwen4's *_down_inject and for per-expert slices.
+func (w *Weight) RowRange(start, count int) (*Weight, error) {
+	if start < 0 || count < 0 || start+count > w.Out() {
+		return nil, fmt.Errorf("qwen38: row range [%d,%d) outside [0,%d)", start, start+count, w.Out())
+	}
+	rowBytes, err := w.rowBytes()
+	if err != nil {
+		return nil, err
+	}
+	off := start * rowBytes
+	end := off + count*rowBytes
+	if end > len(w.Raw) {
+		return nil, fmt.Errorf("qwen38: row range bytes [%d,%d) outside %d", off, end, len(w.Raw))
+	}
+	return &Weight{
+		Typ:  w.Typ,
+		Dims: []int{w.In(), count},
+		Raw:  w.Raw[off:end],
+	}, nil
+}
+
+// Expert returns a [in,out] view of one expert in a [in,out,experts] tensor.
+// The view shares the underlying bytes with w.
+func (w *Weight) Expert(e int) (*Weight, error) {
+	nExp := w.ExpertCount()
+	if len(w.Dims) != 3 || e < 0 || e >= nExp {
+		return nil, fmt.Errorf("qwen38: expert %d outside [0,%d)", e, nExp)
+	}
+	k, n := w.In(), w.Out()
+	size, err := w.Typ.Size(int64(k) * int64(n))
+	if err != nil {
+		return nil, err
+	}
+	off := int64(e) * size
+	if off+size > int64(len(w.Raw)) {
+		return nil, fmt.Errorf("qwen38: expert %d bytes [%d,%d) outside %d", e, off, off+size, len(w.Raw))
+	}
+	return &Weight{
+		Typ:  w.Typ,
+		Dims: []int{k, n},
+		Raw:  w.Raw[off : off+size],
+	}, nil
+}
 
 // NumElements returns the product of the dimensions.
 func (w *Weight) NumElements() int {
@@ -147,6 +198,75 @@ func (w *Weight) MatMul(x *compute.Tensor) (*compute.Tensor, error) {
 	return out, nil
 }
 
+// MatMulParallel is MatMul with the output rows split across workers. Qwen4's
+// host path uses it for the many small expert and projection matrices, where a
+// single-threaded matmul dominates abliteration time.
+func (w *Weight) MatMulParallel(x *compute.Tensor) (*compute.Tensor, error) {
+	k := w.In()
+	n := w.Out()
+	m := x.Ne(1)
+	if x.Ne(0) != k {
+		return nil, compute.ErrShape
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers > n {
+		workers = n
+	}
+	if workers <= 1 || int64(n)*int64(k)*int64(m) < 1<<20 {
+		return w.MatMul(x)
+	}
+	rb, err := w.rowBytes()
+	if err != nil {
+		return nil, err
+	}
+	out := compute.NewF32(n, m)
+	block := (n + workers - 1) / workers
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	for n0 := 0; n0 < n; n0 += block {
+		n1 := n0 + block
+		if n1 > n {
+			n1 = n
+		}
+		wg.Add(1)
+		go func(n0, n1 int) {
+			defer wg.Done()
+			rows := n1 - n0
+			sub := make([]float32, rows*k)
+			for r := 0; r < rows; r++ {
+				row := w.Raw[(n0+r)*rb : (n0+r+1)*rb]
+				if err := quant.DequantTo(w.Typ, row, sub[r*k:(r+1)*k]); err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+					return
+				}
+			}
+			wsub := &compute.Tensor{Dims: []int{k, rows}, Type: quant.TypeF32, F32: sub}
+			blockOut, err := compute.MatMul(wsub, x)
+			if err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+				return
+			}
+			for t := 0; t < m; t++ {
+				copy(out.F32[n0+t*n:n1+t*n], blockOut.F32[t*rows:(t+1)*rows])
+			}
+		}(n0, n1)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return out, nil
+}
+
 // MatMulTranspose computes W^T * dY: w [K,N], dY [N,M] -> [K,M]. It is the
 // activation gradient of MatMul when the weight is frozen and used by the
 // training autograd. The weight is dequantized in row blocks so peak host
@@ -198,8 +318,14 @@ func (w *Weight) MatMulTranspose(dY *compute.Tensor) (*compute.Tensor, error) {
 	return out, nil
 }
 
+// LoadWeight reads a weight from a GGUF file or shard set without
+// dequantizing it.
+func LoadWeight(g gguf.TensorSource, name string) (*Weight, error) {
+	return loadWeightFromGGUF(g, name)
+}
+
 // loadWeightFromGGUF reads a weight without dequantizing it.
-func loadWeightFromGGUF(g *gguf.File, name string) (*Weight, error) {
+func loadWeightFromGGUF(g gguf.TensorSource, name string) (*Weight, error) {
 	ti, ok := g.Tensor(name)
 	if !ok {
 		return nil, fmt.Errorf("qwen38: missing tensor %q", name)
