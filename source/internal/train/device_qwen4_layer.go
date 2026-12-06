@@ -394,26 +394,27 @@ type paramRef struct {
 
 // DeviceQwen4Model assembles the trunk and final HC head.
 type DeviceQwen4Model struct {
-	be         compute.Backend
-	cfg        *qwen4.Config
-	w          *qwen4.Weights
-	layers     []*DeviceQwen4Layer
-	hcHead     *DeviceHCMix
-	mtp        *DeviceQwen4MTP
-	MTPWeight  float32
-	outW       compute.Buffer
-	ovOnce     sync.Once
-	ovIndex    *qwen4DeviceOverrideIndex
-	mergeBuf   []byte
-	paramArena []compute.Buffer
-	paramRefs  []paramRef
-	gradBanks  [][]compute.Buffer
-	gradViews  []map[*devLin][2]compute.Buffer
-	StageBank  int
-	StageGrads bool
-	Checkpoint bool
-	graphT     int
-	ChunkSize  int
+	be            compute.Backend
+	cfg           *qwen4.Config
+	w             *qwen4.Weights
+	layers        []*DeviceQwen4Layer
+	hcHead        *DeviceHCMix
+	mtp           *DeviceQwen4MTP
+	MTPWeight     float32
+	outW          compute.Buffer
+	ovOnce        sync.Once
+	ovIndex       *qwen4DeviceOverrideIndex
+	mergeBuf      []byte
+	paramArena    []compute.Buffer
+	paramRefs     []paramRef
+	gradBanks     [][]compute.Buffer
+	gradViews     []map[*devLin][2]compute.Buffer
+	StageBank     int
+	StageGrads    bool
+	Checkpoint    bool
+	graphT        int
+	ChunkSize     int
+	chunkResumeAt int
 }
 
 func NewDeviceQwen4Model(be compute.Backend, cfg *qwen4.Config, w *qwen4.Weights, T int, loCfg LoRAConfig, seed uint64) (*DeviceQwen4Model, error) {
@@ -1250,8 +1251,40 @@ func addMTPGrads(be compute.Backend, dst **qwen4MTPGrads, src *qwen4MTPGrads) er
 // forwardBackwardChunked runs one example as a sequence of graph-sized chunks,
 // carrying attention/GDN/PLE state and truncating prefix gradients.
 func (m *DeviceQwen4Model) forwardBackwardChunked(tokens, targets, positions []int32) (float32, []*qwen4LayerGrads, *qwen4MTPGrads, error) {
+	return m.forwardBackwardChunkedAt(tokens, targets, positions, 0)
+}
+
+// ForwardBackwardChunkedAt runs graph-sized chunks from token offset start to
+// the end of the example. start == 0 resets the chunk state; start > 0
+// continues from the current state (for example after LoadChunkState).
+func (m *DeviceQwen4Model) ForwardBackwardChunkedAt(tokens, targets, positions []int32, start int) (float32, []*qwen4LayerGrads, *qwen4MTPGrads, error) {
+	return m.forwardBackwardChunkedAt(tokens, targets, positions, start)
+}
+
+// ForwardBackwardChunkedRange runs chunks over [start,end). Both offsets must
+// be graph-chunk boundaries when they are not the end of the example. Loss and
+// gradients are weighted against the whole example's target count, so prefix
+// and suffix ranges can be accumulated into one full-example result.
+func (m *DeviceQwen4Model) ForwardBackwardChunkedRange(tokens, targets, positions []int32, start, end int) (float32, []*qwen4LayerGrads, *qwen4MTPGrads, error) {
+	return m.forwardBackwardChunkedRange(tokens, targets, positions, start, end)
+}
+
+func (m *DeviceQwen4Model) forwardBackwardChunkedAt(tokens, targets, positions []int32, start int) (float32, []*qwen4LayerGrads, *qwen4MTPGrads, error) {
+	return m.forwardBackwardChunkedRange(tokens, targets, positions, start, len(tokens))
+}
+
+func (m *DeviceQwen4Model) forwardBackwardChunkedRange(tokens, targets, positions []int32, start, end int) (float32, []*qwen4LayerGrads, *qwen4MTPGrads, error) {
+	if m.ChunkSize <= 0 {
+		return 0, nil, nil, fmt.Errorf("train: chunked training is disabled")
+	}
 	if len(tokens) == 0 || len(tokens) != len(targets) {
 		return 0, nil, nil, fmt.Errorf("train: invalid chunked example")
+	}
+	if start < 0 || end < start || end > len(tokens) {
+		return 0, nil, nil, fmt.Errorf("train: chunk range %d..%d out of bounds", start, end)
+	}
+	if (start > 0 && start%m.graphT != 0) || (end < len(tokens) && end%m.graphT != 0) {
+		return 0, nil, nil, fmt.Errorf("train: chunk range %d..%d is not on graph-chunk boundaries", start, end)
 	}
 	if len(positions) != len(tokens) {
 		if positions != nil {
@@ -1262,8 +1295,18 @@ func (m *DeviceQwen4Model) forwardBackwardChunked(tokens, targets, positions []i
 			positions[i] = int32(i)
 		}
 	}
-	if err := m.prepareChunked(len(tokens)); err != nil {
-		return 0, nil, nil, err
+	if start == 0 {
+		if err := m.prepareChunked(len(tokens)); err != nil {
+			return 0, nil, nil, err
+		}
+	} else {
+		cur, err := m.chunkSeqLen()
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		if cur != start {
+			return 0, nil, nil, fmt.Errorf("train: chunk state at %d, continuation starts at %d", cur, start)
+		}
 	}
 	size := m.graphT
 	total := countTargets(targets)
@@ -1277,12 +1320,12 @@ func (m *DeviceQwen4Model) forwardBackwardChunked(tokens, targets, positions []i
 	acc := make([]*qwen4LayerGrads, len(m.layers))
 	var mtpAcc *qwen4MTPGrads
 	var loss float32
-	for start := 0; start < len(tokens); start += size {
-		end := start + size
-		if end > len(tokens) {
-			end = len(tokens)
+	for pos := start; pos < end; pos += size {
+		stop := pos + size
+		if stop > end {
+			stop = end
 		}
-		ct, cg, cp, scale := chunkInputs(tokens, targets, positions, start, end, size, total)
+		ct, cg, cp, scale := chunkInputs(tokens, targets, positions, pos, stop, size, total)
 		l, lg, mg, err := m.forwardBackwardScaled(ct, cg, cp, scale)
 		if err != nil {
 			return 0, nil, nil, err
@@ -1297,6 +1340,7 @@ func (m *DeviceQwen4Model) forwardBackwardChunked(tokens, targets, positions []i
 			return 0, nil, nil, err
 		}
 	}
+	m.chunkResumeAt = 0
 	if savedStage {
 		for i := range acc {
 			if acc[i] != nil {
@@ -1317,7 +1361,7 @@ func (m *DeviceQwen4Model) forwardBackwardChunked(tokens, targets, positions []i
 // example is split into graph-sized chunks with truncated prefix gradients.
 func (m *DeviceQwen4Model) ForwardBackward(tokens []int32, targets []int32, positions []int32) (float32, []*qwen4LayerGrads, *qwen4MTPGrads, error) {
 	if m.ChunkSize > 0 {
-		return m.forwardBackwardChunked(tokens, targets, positions)
+		return m.forwardBackwardChunkedAt(tokens, targets, positions, m.chunkResumeAt)
 	}
 	return m.forwardBackwardScaled(tokens, targets, positions, 1)
 }

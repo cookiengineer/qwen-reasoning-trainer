@@ -2,6 +2,7 @@ package train
 
 import (
 	"math"
+	"path/filepath"
 	"testing"
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
@@ -402,5 +403,327 @@ func TestDeviceQwen4TrainerChunked(t *testing.T) {
 	}
 	if opt.StepCount() != 1 {
 		t.Fatalf("step count %d", opt.StepCount())
+	}
+}
+
+func chunkGradByName(m *DeviceQwen4Model, layerGrads []*qwen4LayerGrads, mtp *qwen4MTPGrads) map[string]adapterGrad {
+	out := map[string]adapterGrad{}
+	for i, lg := range layerGrads {
+		for _, g := range m.layers[i].adapterGrads(lg) {
+			if g.lin != nil {
+				out[g.lin.name] = g
+			}
+		}
+	}
+	if m.mtp != nil {
+		for _, g := range m.mtp.adapterGrads(mtp) {
+			if g.lin != nil {
+				out[g.lin.name] = g
+			}
+		}
+	}
+	return out
+}
+
+func compareChunkGradMaps(t *testing.T, be compute.Backend, want, got map[string]adapterGrad) {
+	t.Helper()
+	for name, a := range want {
+		b, ok := got[name]
+		if !ok || b.dA == nil || b.dB == nil {
+			t.Fatalf("missing gradient for %s", name)
+			continue
+		}
+		for _, pair := range [][2]compute.Buffer{{a.dA, b.dA}, {a.dB, b.dB}} {
+			x, err := be.Download(pair[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			y, err := be.Download(pair[1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range x.F32 {
+				if math.Abs(float64(x.F32[i]-y.F32[i])) > 1e-4*math.Max(1, math.Abs(float64(x.F32[i]))) {
+					t.Fatalf("%s grad [%d]: restored %g want %g", name, i, y.F32[i], x.F32[i])
+				}
+			}
+		}
+	}
+}
+
+func TestDeviceQwen4ChunkStateCheckpoint(t *testing.T) {
+	backends := []struct {
+		name string
+		open func() (compute.Backend, error)
+	}{
+		{"cpu", func() (compute.Backend, error) { return cpu.New(), nil }},
+		{"vulkan", func() (compute.Backend, error) { return vulkan.New() }},
+	}
+	const T, chunk, prefix = 12, 6, 6
+	tokens, targets, positions := qwen4ChunkExample(T)
+	for _, qsa := range []bool{false, true} {
+		for _, bc := range backends {
+			name := bc.name
+			if qsa {
+				name += "/qsa"
+			} else {
+				name += "/dense"
+			}
+			t.Run(name, func(t *testing.T) {
+				if qsa {
+					t.Setenv("QWEN4_QSA_DEVICE", "1")
+				} else {
+					t.Setenv("QWEN4_QSA_DEVICE", "")
+				}
+				be, err := bc.open()
+				if err != nil {
+					t.Skipf("%s unavailable: %v", bc.name, err)
+				}
+				defer be.Close()
+				cfg, w := tinyQwen4Weights(t)
+				lo := Qwen4LoRA()
+				lo.Rank = 16
+				lo.Alpha = 32
+				newModel := func() *DeviceQwen4Model {
+					m, err := NewDeviceQwen4Model(be, cfg, w, chunk, lo, 7)
+					if err != nil {
+						t.Fatal(err)
+					}
+					m.SetQSA(qsa)
+					if err := m.SetChunkSize(chunk); err != nil {
+						t.Fatal(err)
+					}
+					return m
+				}
+
+				// Reference: one uninterrupted chunked pass and its prefix/suffix
+				// split.
+				full := newModel()
+				defer full.Free()
+				fullLoss, fullGrads, fullMTP, err := full.ForwardBackward(tokens, targets, positions)
+				if err != nil {
+					t.Fatal(err)
+				}
+				preLoss, preGrads, preMTP, err := full.ForwardBackwardChunkedRange(tokens, targets, positions, 0, prefix)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sufLoss, sufGrads, sufMTP, err := full.ForwardBackwardChunkedRange(tokens, targets, positions, prefix, T)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if math.Abs(float64(preLoss+sufLoss-fullLoss)) > 5e-4*math.Max(1, math.Abs(float64(fullLoss))) {
+					t.Fatalf("prefix+suffix loss %g+%g != full %g", preLoss, sufLoss, fullLoss)
+				}
+				fullMap := chunkGradByName(full, fullGrads, fullMTP)
+
+				// Checkpoint the prefix, restore into a fresh model and continue.
+				src := newModel()
+				if _, _, _, err := src.ForwardBackwardChunkedRange(tokens, targets, positions, 0, prefix); err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(t.TempDir(), "chunk.state")
+				if err := src.SaveChunkState(path); err != nil {
+					t.Fatal(err)
+				}
+				src.Free()
+
+				dst := newModel()
+				defer dst.Free()
+				if err := dst.LoadChunkStateFor(path, T); err != nil {
+					t.Fatal(err)
+				}
+				resLoss, resGrads, resMTP, err := dst.ForwardBackwardChunkedRange(tokens, targets, positions, prefix, T)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if math.Abs(float64(resLoss-sufLoss)) > 5e-5*math.Max(1, math.Abs(float64(sufLoss))) {
+					t.Fatalf("restored suffix loss %g != uninterrupted %g", resLoss, sufLoss)
+				}
+				compareChunkGradMaps(t, be, chunkGradByName(full, sufGrads, sufMTP), chunkGradByName(dst, resGrads, resMTP))
+
+				// The resumed model's normal ForwardBackward entry point uses
+				// the saved offset automatically.
+				dst2 := newModel()
+				defer dst2.Free()
+				if err := dst2.LoadChunkStateFor(path, T); err != nil {
+					t.Fatal(err)
+				}
+				autoLoss, autoGrads, autoMTP, err := dst2.ForwardBackward(tokens, targets, positions)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if math.Abs(float64(autoLoss-sufLoss)) > 5e-5*math.Max(1, math.Abs(float64(sufLoss))) {
+					t.Fatalf("auto-resumed loss %g != %g", autoLoss, sufLoss)
+				}
+				compareChunkGradMaps(t, be, chunkGradByName(full, sufGrads, sufMTP), chunkGradByName(dst2, autoGrads, autoMTP))
+
+				// Prefix and suffix gradients, accumulated independently,
+				// reproduce the uninterrupted chunked gradient.
+				acc := make([]*qwen4LayerGrads, len(full.layers))
+				var accMTP *qwen4MTPGrads
+				for i := range preGrads {
+					if err := addLayerGrads(be, &acc[i], preGrads[i]); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := addMTPGrads(be, &accMTP, preMTP); err != nil {
+					t.Fatal(err)
+				}
+				for i := range sufGrads {
+					if err := addLayerGrads(be, &acc[i], sufGrads[i]); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := addMTPGrads(be, &accMTP, sufMTP); err != nil {
+					t.Fatal(err)
+				}
+				compareChunkGradMaps(t, be, fullMap, chunkGradByName(full, acc, accMTP))
+			})
+		}
+	}
+}
+
+func TestDeviceQwen4ChunkStateCheckpointMTP(t *testing.T) {
+	t.Setenv("QWEN4_QSA_DEVICE", "1")
+	backends := []struct {
+		name string
+		open func() (compute.Backend, error)
+	}{
+		{"cpu", func() (compute.Backend, error) { return cpu.New(), nil }},
+		{"vulkan", func() (compute.Backend, error) { return vulkan.New() }},
+	}
+	const T, chunk, prefix = 12, 6, 6
+	tokens, targets, positions := qwen4ChunkExample(T)
+	for _, bc := range backends {
+		t.Run(bc.name, func(t *testing.T) {
+			be, err := bc.open()
+			if err != nil {
+				t.Skipf("%s unavailable: %v", bc.name, err)
+			}
+			defer be.Close()
+			cfg, w := tinyQwen4MTPWeights(t)
+			lo := Qwen4LoRA()
+			lo.Rank = 16
+			lo.Alpha = 32
+			newModel := func() *DeviceQwen4Model {
+				m, err := NewDeviceQwen4Model(be, cfg, w, chunk, lo, 7)
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.SetQSA(true)
+				if err := m.SetChunkSize(chunk); err != nil {
+					t.Fatal(err)
+				}
+				return m
+			}
+			full := newModel()
+			defer full.Free()
+			if _, _, _, err := full.ForwardBackwardChunkedRange(tokens, targets, positions, 0, prefix); err != nil {
+				t.Fatal(err)
+			}
+			sufLoss, sufGrads, sufMTP, err := full.ForwardBackwardChunkedRange(tokens, targets, positions, prefix, T)
+			if err != nil {
+				t.Fatal(err)
+			}
+			src := newModel()
+			if _, _, _, err := src.ForwardBackwardChunkedRange(tokens, targets, positions, 0, prefix); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "chunk.state")
+			if err := src.SaveChunkState(path); err != nil {
+				t.Fatal(err)
+			}
+			src.Free()
+			dst := newModel()
+			defer dst.Free()
+			if err := dst.LoadChunkStateFor(path, T); err != nil {
+				t.Fatal(err)
+			}
+			gotLoss, gotGrads, gotMTP, err := dst.ForwardBackward(tokens, targets, positions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if math.Abs(float64(gotLoss-sufLoss)) > 5e-5*math.Max(1, math.Abs(float64(sufLoss))) {
+				t.Fatalf("MTP restored suffix loss %g != %g", gotLoss, sufLoss)
+			}
+			compareChunkGradMaps(t, be, chunkGradByName(full, sufGrads, sufMTP), chunkGradByName(dst, gotGrads, gotMTP))
+		})
+	}
+}
+
+func TestDeviceQwen4ChunkStatePartialGroup(t *testing.T) {
+	t.Setenv("QWEN4_QSA_DEVICE", "1")
+	backends := []struct {
+		name string
+		open func() (compute.Backend, error)
+	}{
+		{"cpu", func() (compute.Backend, error) { return cpu.New(), nil }},
+		{"vulkan", func() (compute.Backend, error) { return vulkan.New() }},
+	}
+	// graphT 7 with compression ratio 2 leaves a raw partial group at the
+	// prefix boundary; the suffix must complete that group exactly.
+	const T, chunk, prefix = 14, 7, 7
+	tokens, targets, positions := qwen4ChunkExample(T)
+	for _, bc := range backends {
+		t.Run(bc.name, func(t *testing.T) {
+			be, err := bc.open()
+			if err != nil {
+				t.Skipf("%s unavailable: %v", bc.name, err)
+			}
+			defer be.Close()
+			cfg, w := tinyQwen4Weights(t)
+			lo := Qwen4LoRA()
+			lo.Rank = 16
+			lo.Alpha = 32
+			newModel := func() *DeviceQwen4Model {
+				m, err := NewDeviceQwen4Model(be, cfg, w, chunk, lo, 7)
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.SetQSA(true)
+				if err := m.SetChunkSize(chunk); err != nil {
+					t.Fatal(err)
+				}
+				return m
+			}
+			full := newModel()
+			defer full.Free()
+			if _, _, _, err := full.ForwardBackwardChunkedRange(tokens, targets, positions, 0, prefix); err != nil {
+				t.Fatal(err)
+			}
+			sufLoss, sufGrads, sufMTP, err := full.ForwardBackwardChunkedRange(tokens, targets, positions, prefix, T)
+			if err != nil {
+				t.Fatal(err)
+			}
+			src := newModel()
+			if _, _, _, err := src.ForwardBackwardChunkedRange(tokens, targets, positions, 0, prefix); err != nil {
+				t.Fatal(err)
+			}
+			if src.layers[1].attn == nil || src.layers[1].attn.qsa == nil {
+				t.Fatal("test model has no QSA state")
+			}
+			if src.layers[1].attn.qsa.rawCount != 1 {
+				t.Fatalf("prefix raw count %d, want 1", src.layers[1].attn.qsa.rawCount)
+			}
+			path := filepath.Join(t.TempDir(), "chunk.state")
+			if err := src.SaveChunkState(path); err != nil {
+				t.Fatal(err)
+			}
+			src.Free()
+			dst := newModel()
+			defer dst.Free()
+			if err := dst.LoadChunkStateFor(path, T); err != nil {
+				t.Fatal(err)
+			}
+			gotLoss, gotGrads, gotMTP, err := dst.ForwardBackwardChunkedRange(tokens, targets, positions, prefix, T)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if math.Abs(float64(gotLoss-sufLoss)) > 5e-5*math.Max(1, math.Abs(float64(sufLoss))) {
+				t.Fatalf("partial-group restored loss %g != %g", gotLoss, sufLoss)
+			}
+			compareChunkGradMaps(t, be, chunkGradByName(full, sufGrads, sufMTP), chunkGradByName(dst, gotGrads, gotMTP))
+		})
 	}
 }

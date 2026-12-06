@@ -1,0 +1,560 @@
+package train
+
+import (
+	"bufio"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"os"
+	"unsafe"
+
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/fsutil"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen4"
+)
+
+// qwen4ChunkStateVersion is bumped whenever the chunk-state layout changes.
+const (
+	qwen4ChunkStateMagic   = "QWCHNK1\n"
+	qwen4ChunkStateVersion = 1
+
+	chunkKindNone = 0
+	chunkKindAttn = 1
+	chunkKindGDN  = 2
+)
+
+// chunkStateWriter serialises chunk state without building a host copy of the
+// whole model state. Every tensor is uploaded/downloaded one at a time.
+type chunkStateWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (s *chunkStateWriter) bytes(p []byte) {
+	if s.err != nil {
+		return
+	}
+	_, s.err = s.w.Write(p)
+}
+func (s *chunkStateWriter) u32(v uint32) {
+	var b [4]byte
+	binary.LittleEndian.PutUint32(b[:], v)
+	s.bytes(b[:])
+}
+func (s *chunkStateWriter) i32(v int32) { s.u32(uint32(v)) }
+func (s *chunkStateWriter) u64(v uint64) {
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], v)
+	s.bytes(b[:])
+}
+func (s *chunkStateWriter) f32s(v []float32) {
+	s.u64(uint64(len(v)))
+	if s.err != nil || len(v) == 0 {
+		return
+	}
+	s.bytes(f32Bytes(v))
+}
+
+type chunkStateReader struct {
+	r   io.Reader
+	err error
+}
+
+func (s *chunkStateReader) read(p []byte) {
+	if s.err != nil {
+		return
+	}
+	_, s.err = io.ReadFull(s.r, p)
+}
+func (s *chunkStateReader) u32() uint32 {
+	var b [4]byte
+	s.read(b[:])
+	return binary.LittleEndian.Uint32(b[:])
+}
+func (s *chunkStateReader) i32() int32 { return int32(s.u32()) }
+func (s *chunkStateReader) u64() uint64 {
+	var b [8]byte
+	s.read(b[:])
+	return binary.LittleEndian.Uint64(b[:])
+}
+func (s *chunkStateReader) f32s() []float32 {
+	n := s.u64()
+	if s.err != nil || n == 0 {
+		return nil
+	}
+	maxInt := uint64(^uint(0)>>1) / 4
+	if n > maxInt {
+		s.err = fmt.Errorf("train: chunk tensor too large (%d floats)", n)
+		return nil
+	}
+	raw := make([]byte, int(n)*4)
+	s.read(raw)
+	if s.err != nil {
+		return nil
+	}
+	out := make([]float32, int(n))
+	copy(unsafe.Slice((*byte)(unsafe.Pointer(&out[0])), len(raw)), raw)
+	return out
+}
+
+func chunkDownloadView(be compute.Backend, buf compute.Buffer, dims []int) ([]float32, error) {
+	if buf == nil || len(dims) == 0 {
+		return nil, nil
+	}
+	n := 1
+	for _, d := range dims {
+		n *= d
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	viewer, ok := be.(compute.WeightViewBackend)
+	if !ok {
+		return nil, fmt.Errorf("train: backend lacks weight views")
+	}
+	view, err := viewer.WeightView(buf, 0, dims)
+	if err != nil {
+		return nil, err
+	}
+	t, err := be.Download(view)
+	if err != nil {
+		return nil, err
+	}
+	return t.F32, nil
+}
+
+func chunkUploadView(be compute.Backend, buf compute.Buffer, dims []int, vals []float32) error {
+	if len(vals) == 0 {
+		return nil
+	}
+	n := 1
+	for _, d := range dims {
+		n *= d
+	}
+	if n != len(vals) {
+		return fmt.Errorf("train: chunk restore size mismatch %d != %d", len(vals), n)
+	}
+	viewer, ok := be.(compute.WeightViewBackend)
+	if !ok {
+		return fmt.Errorf("train: backend lacks weight views")
+	}
+	view, err := viewer.WeightView(buf, 0, dims)
+	if err != nil {
+		return err
+	}
+	return uploadInto(be, view, &compute.Tensor{Dims: dims, F32: vals})
+}
+
+// chunkSeqLen reports the common prefix length held by the attention caches.
+func (m *DeviceQwen4Model) chunkSeqLen() (int, error) {
+	if m.ChunkSize <= 0 {
+		return 0, fmt.Errorf("train: chunked training is disabled")
+	}
+	seq := -1
+	check := func(d *DeviceQwen4Attention) error {
+		if d == nil {
+			return nil
+		}
+		if !d.chunked || d.kCache == nil {
+			return fmt.Errorf("train: attention chunk state is not initialised")
+		}
+		if seq < 0 {
+			seq = d.kvLen
+		} else if seq != d.kvLen {
+			return fmt.Errorf("train: attention chunk lengths differ (%d != %d)", seq, d.kvLen)
+		}
+		return nil
+	}
+	for _, l := range m.layers {
+		if err := check(l.attn); err != nil {
+			return 0, err
+		}
+	}
+	if m.mtp != nil {
+		if err := check(m.mtp.attn); err != nil {
+			return 0, err
+		}
+	}
+	if seq < 0 {
+		return 0, fmt.Errorf("train: model has no attention chunk state")
+	}
+	return seq, nil
+}
+
+func saveChunkAttention(w *chunkStateWriter, d *DeviceQwen4Attention) {
+	hd, nKV := d.cfg.HeadDim, d.cfg.NHeadKV
+	w.u32(uint32(d.kvLen))
+	if d.kvLen > 0 {
+		k, err := chunkDownloadView(d.be, d.kCache, []int{hd, nKV, d.kvLen})
+		if err != nil {
+			w.err = err
+			return
+		}
+		w.f32s(k)
+		v, err := chunkDownloadView(d.be, d.vCache, []int{hd, nKV, d.kvLen})
+		if err != nil {
+			w.err = err
+			return
+		}
+		w.f32s(v)
+	} else {
+		w.f32s(nil)
+		w.f32s(nil)
+	}
+	qsa := d.qsa
+	has := d.hasQSA && qsa != nil && qsa.pooled != nil
+	if !has {
+		w.u32(0)
+		return
+	}
+	w.u32(1)
+	w.u32(uint32(qsa.nGroups))
+	w.u32(uint32(qsa.rawCount))
+	w.i32(qsa.groupPos)
+	idxDim := d.cfg.IndexerDim
+	pooled, err := chunkDownloadView(d.be, qsa.pooled, []int{idxDim, qsa.nGroups})
+	if err != nil {
+		w.err = err
+		return
+	}
+	w.f32s(pooled)
+	pos, err := chunkDownloadView(d.be, qsa.pooledPos, []int{qsa.nGroups})
+	if err != nil {
+		w.err = err
+		return
+	}
+	w.f32s(pos)
+	raw, err := chunkDownloadView(d.be, qsa.raw, []int{d.cfg.CompressRatio(d.il), idxDim})
+	if err != nil {
+		w.err = err
+		return
+	}
+	w.f32s(raw)
+}
+
+func saveChunkGDN(w *chunkStateWriter, d *DeviceQwen4GDN) {
+	if d.state == nil {
+		w.err = fmt.Errorf("train: GDN chunk state is not initialised")
+		return
+	}
+	st, err := d.be.Download(d.state)
+	if err != nil {
+		w.err = err
+		return
+	}
+	w.f32s(st.F32)
+	if d.convHist != nil {
+		cv, err := d.be.Download(d.convHist)
+		if err != nil {
+			w.err = err
+			return
+		}
+		w.f32s(cv.F32)
+	} else {
+		w.f32s(nil)
+	}
+}
+
+func saveChunkPLE(w *chunkStateWriter, d *DevicePLE) {
+	w.i32(d.prev[0])
+	w.i32(d.prev[1])
+	w.f32s(d.convHist)
+}
+
+// SaveChunkState streams the current chunk state to path. The state is only
+// meaningful at a graph-chunk boundary (all attention caches have the same
+// length), which is exactly where the chunked trainer checkpoints.
+func (m *DeviceQwen4Model) SaveChunkState(path string) error {
+	seq, err := m.chunkSeqLen()
+	if err != nil {
+		return err
+	}
+	aw, err := fsutil.Create(path)
+	if err != nil {
+		return err
+	}
+	w := &chunkStateWriter{w: aw}
+	w.bytes([]byte(qwen4ChunkStateMagic))
+	w.u32(qwen4ChunkStateVersion)
+	w.u32(uint32(seq))
+	w.u32(uint32(len(m.layers)))
+	hasMTP := 0
+	if m.mtp != nil {
+		hasMTP = 1
+	}
+	w.u32(uint32(hasMTP))
+	for _, l := range m.layers {
+		kind := chunkKindNone
+		switch {
+		case l.attn != nil:
+			kind = chunkKindAttn
+		case l.gdn != nil:
+			kind = chunkKindGDN
+		}
+		w.u32(uint32(kind))
+		switch kind {
+		case chunkKindAttn:
+			saveChunkAttention(w, l.attn)
+		case chunkKindGDN:
+			saveChunkGDN(w, l.gdn)
+		}
+		if l.ple != nil {
+			w.u32(1)
+			saveChunkPLE(w, l.ple)
+		} else {
+			w.u32(0)
+		}
+		if w.err != nil {
+			aw.Abort()
+			return w.err
+		}
+	}
+	if m.mtp != nil {
+		saveChunkAttention(w, m.mtp.attn)
+	}
+	if w.err != nil {
+		aw.Abort()
+		return w.err
+	}
+	return aw.Commit()
+}
+
+func loadChunkAttention(r *chunkStateReader, d *DeviceQwen4Attention, graphT, maxSeq int) error {
+	kvLen := int(r.u32())
+	k := r.f32s()
+	v := r.f32s()
+	hasQSA := r.u32() == 1
+	var nGroups, rawCount int
+	var groupPos int32
+	var pooled, pooledPos, raw []float32
+	if hasQSA {
+		nGroups = int(r.u32())
+		rawCount = int(r.u32())
+		groupPos = r.i32()
+		idxDim := d.cfg.IndexerDim
+		pooled = r.f32s()
+		if len(pooled) != idxDim*nGroups {
+			return fmt.Errorf("train: QSA pooled state size %d, want %d", len(pooled), idxDim*nGroups)
+		}
+		pooledPos = r.f32s()
+		if len(pooledPos) != nGroups {
+			return fmt.Errorf("train: QSA pooled position size %d, want %d", len(pooledPos), nGroups)
+		}
+		raw = r.f32s()
+		if len(raw) != idxDim*d.cfg.CompressRatio(d.il) {
+			return fmt.Errorf("train: QSA raw state size %d", len(raw))
+		}
+	}
+	if r.err != nil {
+		return r.err
+	}
+	hd, nKV := d.cfg.HeadDim, d.cfg.NHeadKV
+	if kvLen < 0 || len(k) != hd*nKV*kvLen || len(v) != hd*nKV*kvLen {
+		return fmt.Errorf("train: attention cache size %d/%d for kvLen %d", len(k), len(v), kvLen)
+	}
+	capacity := kvLen
+	if maxSeq > capacity {
+		capacity = maxSeq
+	}
+	if capacity <= 0 {
+		capacity = graphT
+	}
+	d.SetChunked(true)
+	if err := d.SetChunkCapacity(capacity); err != nil {
+		return err
+	}
+	if kvLen > 0 {
+		if err := chunkUploadView(d.be, d.kCache, []int{hd, nKV, kvLen}, k); err != nil {
+			return err
+		}
+		if err := chunkUploadView(d.be, d.vCache, []int{hd, nKV, kvLen}, v); err != nil {
+			return err
+		}
+	}
+	d.kvLen = kvLen
+	if !hasQSA {
+		if d.qsa != nil {
+			d.qsa.nGroups = 0
+			d.qsa.rawCount = 0
+			d.qsa.groupPos = 0
+		}
+		return nil
+	}
+	idxDim, nIdx := d.cfg.IndexerDim, d.cfg.IndexerNHead
+	rv := d.cfg.CompressRatio(d.il)
+	block := qwen4.QSABlockSize()
+	budget := d.cfg.IndexerTopK / rv
+	if budget <= 0 {
+		budget = 1
+	}
+	if err := d.ensureQSA(capacity, graphT, rv, block, budget, idxDim, nIdx, true); err != nil {
+		return err
+	}
+	if nGroups > d.qsa.capacity {
+		return fmt.Errorf("train: QSA group count %d exceeds capacity %d", nGroups, d.qsa.capacity)
+	}
+	if err := chunkUploadView(d.be, d.qsa.pooled, []int{idxDim, nGroups}, pooled); err != nil {
+		return err
+	}
+	if err := chunkUploadView(d.be, d.qsa.pooledPos, []int{nGroups}, pooledPos); err != nil {
+		return err
+	}
+	if err := chunkUploadView(d.be, d.qsa.raw, []int{rv, idxDim}, raw); err != nil {
+		return err
+	}
+	d.qsa.nGroups = nGroups
+	d.qsa.rawCount = rawCount
+	d.qsa.groupPos = groupPos
+	return nil
+}
+
+func loadChunkGDN(r *chunkStateReader, d *DeviceQwen4GDN) error {
+	state := r.f32s()
+	conv := r.f32s()
+	if r.err != nil {
+		return r.err
+	}
+	d.SetChunked(true)
+	if err := d.ensureChunkState(); err != nil {
+		return err
+	}
+	headVDim := d.cfg.HeadVDim()
+	nV := d.cfg.DtRank
+	if len(state) != headVDim*headVDim*nV {
+		return fmt.Errorf("train: GDN state size %d, want %d", len(state), headVDim*headVDim*nV)
+	}
+	if err := uploadInto(d.be, d.state, &compute.Tensor{Dims: []int{headVDim, headVDim, nV}, F32: state}); err != nil {
+		return err
+	}
+	dims := d.cfg.DConv - 1
+	if dims > 0 {
+		if len(conv) != dims*d.cfg.ConvDim() {
+			return fmt.Errorf("train: GDN conv state size %d, want %d", len(conv), dims*d.cfg.ConvDim())
+		}
+		if err := uploadInto(d.be, d.convHist, &compute.Tensor{Dims: []int{dims, d.cfg.ConvDim()}, F32: conv}); err != nil {
+			return err
+		}
+	} else if len(conv) != 0 {
+		return fmt.Errorf("train: unexpected GDN conv state %d", len(conv))
+	}
+	return nil
+}
+
+func loadChunkPLE(r *chunkStateReader, d *DevicePLE) error {
+	p0 := r.i32()
+	p1 := r.i32()
+	conv := r.f32s()
+	if r.err != nil {
+		return r.err
+	}
+	if len(conv) != d.hist*d.channels {
+		return fmt.Errorf("train: PLE conv state size %d, want %d", len(conv), d.hist*d.channels)
+	}
+	d.SetChunked(true)
+	d.prev[0], d.prev[1] = p0, p1
+	copy(d.convHist, conv)
+	return nil
+}
+
+// LoadChunkState restores a state saved by SaveChunkState. maxSeq optionally
+// reserves the full sequence length so the KV cache and QSA pool do not have to
+// grow (and reset) mid-continuation. Pass 0 to use the saved prefix length.
+func (m *DeviceQwen4Model) LoadChunkState(path string) error {
+	return m.LoadChunkStateFor(path, 0)
+}
+
+// LoadChunkStateFor restores chunk state and reserves capacity for maxSeq
+// tokens. The model must have chunked training enabled.
+func (m *DeviceQwen4Model) LoadChunkStateFor(path string, maxSeq int) error {
+	if m.ChunkSize <= 0 {
+		return fmt.Errorf("train: chunked training is disabled")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	br := bufio.NewReaderSize(f, 4<<20)
+	r := &chunkStateReader{r: br}
+	magic := make([]byte, len(qwen4ChunkStateMagic))
+	r.read(magic)
+	if r.err != nil {
+		return r.err
+	}
+	if string(magic) != qwen4ChunkStateMagic {
+		return fmt.Errorf("train: not a Qwen4 chunk state file")
+	}
+	version := r.u32()
+	seq := int(r.u32())
+	nLayers := int(r.u32())
+	hasMTP := r.u32() == 1
+	if r.err != nil {
+		return r.err
+	}
+	if version != qwen4ChunkStateVersion {
+		return fmt.Errorf("train: unknown chunk state version %d (want %d)", version, qwen4ChunkStateVersion)
+	}
+	if nLayers != len(m.layers) {
+		return fmt.Errorf("train: chunk state has %d layers, model has %d", nLayers, len(m.layers))
+	}
+	if maxSeq > 0 && maxSeq < seq {
+		return fmt.Errorf("train: chunk state prefix %d exceeds max sequence %d", seq, maxSeq)
+	}
+	for i, l := range m.layers {
+		kind := int(r.u32())
+		if r.err != nil {
+			return r.err
+		}
+		switch kind {
+		case chunkKindAttn:
+			if l.attn == nil {
+				return fmt.Errorf("train: chunk state layer %d is attention, model is not", i)
+			}
+			if err := loadChunkAttention(r, l.attn, m.graphT, maxSeq); err != nil {
+				return fmt.Errorf("train: layer %d attention state: %w", i, err)
+			}
+		case chunkKindGDN:
+			if l.gdn == nil {
+				return fmt.Errorf("train: chunk state layer %d is GDN, model is not", i)
+			}
+			if err := loadChunkGDN(r, l.gdn); err != nil {
+				return fmt.Errorf("train: layer %d GDN state: %w", i, err)
+			}
+		case chunkKindNone:
+			if l.attn != nil || l.gdn != nil {
+				return fmt.Errorf("train: chunk state layer %d is empty, model is not", i)
+			}
+		default:
+			return fmt.Errorf("train: unknown chunk layer kind %d", kind)
+		}
+		hasPLE := r.u32() == 1
+		if hasPLE {
+			if l.ple == nil {
+				return fmt.Errorf("train: chunk state layer %d has PLE state, model does not", i)
+			}
+			if err := loadChunkPLE(r, l.ple); err != nil {
+				return fmt.Errorf("train: layer %d PLE state: %w", i, err)
+			}
+		} else if l.ple != nil {
+			return fmt.Errorf("train: chunk state layer %d is missing PLE state", i)
+		}
+		if r.err != nil {
+			return r.err
+		}
+	}
+	if hasMTP {
+		if m.mtp == nil || m.mtp.attn == nil {
+			return fmt.Errorf("train: chunk state has MTP, model does not")
+		}
+		if err := loadChunkAttention(r, m.mtp.attn, m.graphT, maxSeq); err != nil {
+			return fmt.Errorf("train: MTP attention state: %w", err)
+		}
+	} else if m.mtp != nil {
+		return fmt.Errorf("train: model has MTP but chunk state does not")
+	}
+	if r.err != nil {
+		return r.err
+	}
+	m.chunkResumeAt = seq
+	return nil
+}

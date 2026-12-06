@@ -231,9 +231,18 @@ Phase 4 device chunking is complete for forward and backward attention:
   training; otherwise the CLI disables QSA and uses dense chunked attention
 - layer gradients are already unreferenced after a chunk (each layer backward
   frees DX), so chunk accumulation keeps only adapter gradients
+- `SaveChunkState`/`LoadChunkStateFor` stream the chunk state (attention KV,
+  QSA pooled/raw state, GDN state/conv, PLE n-gram/conv, MTP attention) to a
+  versioned file one tensor at a time
+- `LoadChunkStateFor` reserves full-sequence capacity so the KV/QSA state does
+  not have to grow mid-continuation; it sets a resume offset that the next
+  `ForwardBackward` uses automatically
+- `ForwardBackwardChunkedRange` processes `[start,end)` at graph-chunk
+  boundaries with the full example's loss denominator, so prefix/suffix chunks
+  can be accumulated into one result
 
-Next: device chunk snapshot/serialization, the parallel 1M top-k, device
-selection packing and the two-level hierarchy.
+Next: wire chunk-granular resume into the CLI trainer, the parallel 1M top-k,
+device selection packing and the two-level hierarchy.
 
 ### Target Design
 

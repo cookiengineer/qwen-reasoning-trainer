@@ -195,8 +195,16 @@ conv history). Gradients are accumulated across chunks and staged once per
 microstep; the loss is weighted by target count so it matches a full-sequence
 mean. This is truncated BPTT: prefix K/V, conv and recurrent-state gradients
 are cut at each boundary. Chunked mode disables activation checkpointing.
-Device chunk snapshot serialization, device-side selection packing and the
-parallel 1M top-k remain.
+
+Chunk state can be checkpointed with `SaveChunkState` and
+`LoadChunkStateFor`. The versioned file streams one tensor at a time: attention
+K/V, QSA pooled/raw state, GDN delta/conv state, PLE n-gram/conv state and the
+MTP attention cache. Pass the full sequence length to `LoadChunkStateFor` so
+the KV/QSA buffers are reserved and do not grow mid-continuation. The restored
+offset is used automatically by the next `ForwardBackward`, and
+`ForwardBackwardChunkedRange` can process individual `[start,end)` ranges at
+chunk boundaries while keeping the full-example loss denominator. Device-side
+selection packing and the parallel 1M top-k remain.
 
 ### MTP / speculative decoding
 
