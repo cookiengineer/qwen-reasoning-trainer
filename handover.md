@@ -9,6 +9,7 @@ Latest work: Remaining Items 1 and 3 are implemented and validated on the real
 Last verified commit:
 
 ```
+d02dd9e :sparkles: Add Qwen4 MTP training and adapters
 4be4860 :zap: Add quantized grouped MoE kernels for Qwen4
 a27c429 :sparkles: Add device QSA training attention path
 f525f82 :zap: Fix cached causal attention and batch speculative verification
