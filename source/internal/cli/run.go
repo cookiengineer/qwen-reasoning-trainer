@@ -1552,10 +1552,6 @@ func cmdStatus(cfg *Config, stdout, stderr io.Writer) int {
 }
 
 func cmdTrainQwen4(cfg *Config, path string, mc *modelcfg.Config, vocab *tokenizer.Vocab, datasets []string, steps, seqLen int, lr float64, rank int, alpha float64, accum, warmup int, maxGrad float64, seed int64, out, adapterOut string, valRatio float64, subagents bool, limit int, resume string, saveEvery int, evalCkpt string, deviceTrain bool, stdout, stderr io.Writer) int {
-	if evalCkpt != "" {
-		fmt.Fprintln(stderr, "error: --eval-checkpoint is not implemented for Qwen4; use --adapter-out and merge manually")
-		return 2
-	}
 	set, err := gguf.OpenSetPath(path)
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
@@ -1576,6 +1572,9 @@ func cmdTrainQwen4(cfg *Config, path string, mc *modelcfg.Config, vocab *tokeniz
 	lo := train.Qwen4LoRA()
 	lo.Rank = rank
 	lo.Alpha = float32(alpha)
+	if evalCkpt != "" {
+		return runQwen4EvalCheckpoint(set, w, cfgq, lo, evalCkpt, out, stdout, stderr)
+	}
 
 	d, err := dataset.OpenAll(datasets, dataset.WithSubagents(subagents))
 	if err != nil {
@@ -1631,8 +1630,21 @@ func cmdTrainQwen4(cfg *Config, path string, mc *modelcfg.Config, vocab *tokeniz
 				seed: seed, checkpoint: true, adapterOut: adapterOut, out: out,
 				resume: resume, saveEvery: saveEvery,
 			}
-			devData := padQwen4Examples(data, seqLen)
-			devVal := padQwen4Examples(valData, seqLen)
+			devT := seqLen
+			maxLen := 0
+			for _, ex := range append(append([]train.Example(nil), data...), valData...) {
+				if len(ex.Tokens) > maxLen {
+					maxLen = len(ex.Tokens)
+				}
+			}
+			if maxLen > 0 && maxLen < devT {
+				devT = maxLen
+			}
+			if devT < 2 {
+				devT = 2
+			}
+			devData := padQwen4Examples(data, devT)
+			devVal := padQwen4Examples(valData, devT)
 			return runQwen4DeviceTrain(cfg, set, w, cfgq, lo, devData, devVal, stdout, stderr, opts, be)
 		}
 	}
@@ -1690,6 +1702,41 @@ func cmdTrainQwen4(cfg *Config, path string, mc *modelcfg.Config, vocab *tokeniz
 		}
 		fmt.Fprintf(stdout, "wrote %s\n", out)
 	}
+	return 0
+}
+
+func runQwen4EvalCheckpoint(set *gguf.Set, w *qwen4.Weights, cfg *qwen4.Config, lo train.LoRAConfig, ckptPath, out string, stdout, stderr io.Writer) int {
+	tm := train.NewQwen4Model(cfg, w, lo, 0)
+	params := tm.Params()
+	step := 0
+	if ck, err := train.LoadDeviceCheckpoint(ckptPath); err == nil {
+		if len(ck.Params) != len(params) {
+			fmt.Fprintf(stderr, "error: checkpoint has %d adapter tensors, model expects %d (LoRA rank/targets must match the run)\n", len(ck.Params), len(params))
+			return 1
+		}
+		for i := range params {
+			if len(ck.Params[i].F32) != len(params[i].F32) {
+				fmt.Fprintf(stderr, "error: adapter tensor %d size mismatch\n", i)
+				return 1
+			}
+			copy(params[i].F32, ck.Params[i].F32)
+		}
+		step = ck.Step
+	} else if err := train.LoadCheckpoint(ckptPath, params); err != nil {
+		fmt.Fprintf(stderr, "error: %v (device checkpoint: %v)\n", err, err)
+		return 1
+	}
+	fmt.Fprintf(stderr, "checkpoint %s: step %d, %d adapter tensors\n", ckptPath, step, len(params))
+	if out == "" {
+		fmt.Fprintln(stderr, "no --out given; nothing written (pass --out <file.gguf> to merge for evaluation)")
+		return 0
+	}
+	t0 := time.Now()
+	if err := tm.WriteMerged(set, out); err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "wrote merged model: %s (%s)\n", out, time.Since(t0).Round(time.Second))
 	return 0
 }
 
@@ -1752,10 +1799,17 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 	trimBackendPool(be)
 	if o.checkpoint {
 		if sc, ok := be.(interface{ EnableScratch(uint64) error }); ok {
-			if err := sc.EnableScratch(4 << 30); err != nil {
+			scratch := uint64(3<<30) + uint64(T)*(16<<20)
+			if scratch < 4<<30 {
+				scratch = 4 << 30
+			}
+			if scratch > 12<<30 {
+				scratch = 12 << 30
+			}
+			if err := sc.EnableScratch(scratch); err != nil {
 				fmt.Fprintf(stderr, "warning: device scratch arena unavailable: %v\n", err)
 			} else if cfg.LogLevel != "quiet" {
-				fmt.Fprintln(stderr, "device scratch arena: 4.0 GiB")
+				fmt.Fprintf(stderr, "device scratch arena: %s (seq len %d)\n", humanBytes(int64(scratch)), T)
 			}
 		}
 	}

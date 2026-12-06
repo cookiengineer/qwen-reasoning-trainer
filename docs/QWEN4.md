@@ -120,9 +120,15 @@ A real 35B one-step device run now completes on `debby` in about 30 seconds of
 training (1m08s wall including model load and graph construction), with loss
 4.4027, a 755 MB adapter checkpoint, and 27.54 GiB peak device memory (seq len
 64, rank 2, one session). Adapter parameters, gradients and AdamW moments are
-staged in aligned arenas, and a 4 GiB scratch arena serves temporary float32
-buffers with a rewind at each checkpointed layer boundary. This removes the
-earlier RADV allocation/fence stalls.
+staged in aligned arenas, and a scratch arena (sized from the sequence length,
+4-12 GiB) serves temporary float32 buffers with a rewind at each checkpointed
+layer boundary. This removes the earlier RADV allocation/fence stalls.
+
+`--eval-checkpoint` is implemented for Qwen4: it loads either a device
+checkpoint or an adapter-only checkpoint, rebuilds the host adapter graph and
+streams a type-preserving merged GGUF. The device path also uses the longest
+example in the run (capped by `--seq-len`) instead of always padding to the
+full sequence length.
 
 Grouped expert GEMV/GEMM kernels are still the next throughput milestone. The
 device-resident QSA state for long-context training remains open as well.
