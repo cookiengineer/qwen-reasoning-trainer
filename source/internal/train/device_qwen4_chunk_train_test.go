@@ -363,3 +363,44 @@ func TestDeviceQwen4ModelChunkedMTP(t *testing.T) {
 		})
 	}
 }
+
+func TestDeviceQwen4TrainerChunked(t *testing.T) {
+	cfg, w := tinyQwen4Weights(t)
+	lo := Qwen4LoRA()
+	lo.Rank = 16
+	lo.Alpha = 32
+	const T, chunk = 12, 6
+	be := cpu.New()
+	m, err := NewDeviceQwen4Model(be, cfg, w, chunk, lo, 11)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Free()
+	m.SetQSA(false)
+	if err := m.SetChunkSize(chunk); err != nil {
+		t.Fatal(err)
+	}
+	opt, err := NewDeviceAdamW(be, DefaultAdamW(0.01), m.AdapterLins())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := make([]Example, 2)
+	for i := range data {
+		data[i] = Example{Tokens: make([]int32, T), LossMask: make([]bool, T)}
+		for j := 0; j < T; j++ {
+			data[i].Tokens[j] = int32((i+j)%7 + 1)
+			data[i].LossMask[j] = true
+		}
+	}
+	tr := &DeviceQwen4Trainer{Model: m, Opt: opt, Cfg: DeviceTrainerConfig{Steps: 1, Accum: 2, MaxGradNorm: 1}}
+	history, err := tr.Run(data, func(int) float32 { return 0.01 }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 1 || math.IsNaN(float64(history[0])) || math.IsInf(float64(history[0]), 0) {
+		t.Fatalf("chunked trainer loss history %v", history)
+	}
+	if opt.StepCount() != 1 {
+		t.Fatalf("step count %d", opt.StepCount())
+	}
+}
