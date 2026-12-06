@@ -47,6 +47,47 @@ func (d *DeviceMoE) initGrouped() error {
 	return nil
 }
 
+// syncGroupedAdapters downloads the packed expert-adapter arenas and refreshes
+// the host LoRA tensors. The grouped adapters stay pinned to these arenas (the
+// global consolidation skips them), so this is also what checkpointing and
+// overrides read.
+func (d *DeviceMoE) syncGroup(aArena, bArena compute.Buffer, lins []devLin, strideA, strideB int) error {
+	if aArena == nil || bArena == nil {
+		return nil
+	}
+	ta, err := d.be.Download(aArena)
+	if err != nil {
+		return err
+	}
+	tb, err := d.be.Download(bArena)
+	if err != nil {
+		return err
+	}
+	for e := range lins {
+		a, b := lins[e].lora.A, lins[e].lora.B
+		if len(a.F32) != strideA || len(b.F32) != strideB {
+			return fmt.Errorf("train: grouped adapter shape mismatch")
+		}
+		copy(a.F32, ta.F32[e*strideA:(e+1)*strideA])
+		copy(b.F32, tb.F32[e*strideB:(e+1)*strideB])
+	}
+	return nil
+}
+
+func (d *DeviceMoE) syncGroupedAdapters() error {
+	if !d.grouped {
+		return nil
+	}
+	r := d.loraRank()
+	if err := d.syncGroup(d.gateA, d.gateB, d.gateExps, d.n*r, d.ffExp*r); err != nil {
+		return err
+	}
+	if err := d.syncGroup(d.upA, d.upB, d.upExps, d.n*r, d.ffExp*r); err != nil {
+		return err
+	}
+	return d.syncGroup(d.downA, d.downB, d.downExps, d.ffExp*r, d.n*r)
+}
+
 // planTiles chooses the grouped column tile and its total tile count for the
 // current route. Small batches get narrow tiles so padding does not dominate;
 // large batches amortize the weight decode over wider tiles.
@@ -152,6 +193,7 @@ func (d *DeviceMoE) consolidateGroup(lins []devLin, K, N, R int, viewer compute.
 		d.be.Free(lins[e].b)
 		lins[e].a = av[e]
 		lins[e].b = bv[e]
+		lins[e].groupArena = true
 	}
 	*aOut, *bOut = a, b
 	return nil

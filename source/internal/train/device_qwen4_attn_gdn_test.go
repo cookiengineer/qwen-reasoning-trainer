@@ -14,7 +14,16 @@ import (
 
 func tinyQwen4Weights(t *testing.T) (*qwen4.Config, *qwen4.Weights) {
 	t.Helper()
-	buf := tinyQwen4GGUF(t)
+	return tinyQwen4WeightsFrom(t, tinyQwen4GGUF(t))
+}
+
+func tinyQwen4MTPWeights(t *testing.T) (*qwen4.Config, *qwen4.Weights) {
+	t.Helper()
+	return tinyQwen4WeightsFrom(t, tinyQwen4MTPGGUF(t))
+}
+
+func tinyQwen4WeightsFrom(t *testing.T, buf []byte) (*qwen4.Config, *qwen4.Weights) {
+	t.Helper()
 	g, err := gguf.ReadFrom(bytes.NewReader(buf), int64(len(buf)))
 	if err != nil {
 		t.Fatal(err)

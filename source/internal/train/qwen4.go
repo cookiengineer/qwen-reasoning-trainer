@@ -3,6 +3,8 @@ package train
 import (
 	"fmt"
 	"math"
+	"os"
+	"strconv"
 	"sync"
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/autograd"
@@ -12,6 +14,18 @@ import (
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen4"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/quant"
 )
+
+// defaultMTPWeight returns the auxiliary draft-head loss weight. It is 1 by
+// default; QWEN4_MTP_WEIGHT=0 gives a trunk-only baseline without changing the
+// adapter layout.
+func defaultMTPWeight() float32 {
+	if v := os.Getenv("QWEN4_MTP_WEIGHT"); v != "" {
+		if f, err := strconv.ParseFloat(v, 32); err == nil {
+			return float32(f)
+		}
+	}
+	return 1
+}
 
 // Qwen4LoRA is the Qwen4 adapter policy. Routed-expert adapters are enabled by
 // default, as required for the Qwen4 training path.
@@ -25,6 +39,7 @@ func Qwen4LoRA() LoRAConfig {
 			"attn_qkv_gate", "ssm_out",
 			"ffn_shexp_gate", "ffn_shexp_up", "ffn_shexp_down",
 			"ffn_exps_gate", "ffn_exps_up", "ffn_exps_down",
+			"nextn_eh_proj", "nextn_hc_head_down", "nextn_hc_head_up",
 		},
 	}
 }
@@ -57,25 +72,57 @@ type Qwen4Model struct {
 	Backend    compute.Backend
 	devWeights map[*qwen4.Weight]compute.Buffer
 	devMu      sync.Mutex
+
+	// MTPWeight scales the auxiliary MTP draft-head loss. NewQwen4Model sets it
+	// to 1; set it to 0 to train the trunk only.
+	MTPWeight float32
 }
 
 func NewQwen4Model(cfg *qwen4.Config, w *qwen4.Weights, loCfg LoRAConfig, seed uint64) *Qwen4Model {
-	m := &Qwen4Model{Cfg: cfg, W: w, LoCfg: loCfg, byW: map[*qwen4.Weight]*qwen4LoraEntry{}}
+	m := &Qwen4Model{Cfg: cfg, W: w, LoCfg: loCfg, byW: map[*qwen4.Weight]*qwen4LoraEntry{}, MTPWeight: defaultMTPWeight()}
+	add := func(w *qwen4.Weight, name, parent string, parentW *qwen4.Weight, expert int, expertW bool) {
+		if w == nil {
+			return
+		}
+		seed++
+		e := &qwen4LoraEntry{w: w, name: name, parent: parent, parentW: parentW, expert: expert, expertW: expertW,
+			l: NewLoRA(seed, w.In(), w.Out(), loCfg.Rank, loCfg.Alpha)}
+		m.entries = append(m.entries, e)
+		m.byW[w] = e
+		m.params = append(m.params, e.l.A, e.l.B)
+	}
 	for il := 0; il < cfg.NLayer; il++ {
 		lw := &w.Layers[il]
 		for _, tw := range qwen4TargetWeights(lw, cfg.IsRecurrent(il), loCfg.Targets, il) {
-			if tw.w == nil {
-				continue
-			}
-			seed++
-			e := &qwen4LoraEntry{w: tw.w, name: tw.name, parent: tw.parent, parentW: tw.parentW, expert: tw.expert, expertW: tw.expertW,
-				l: NewLoRA(seed, tw.w.In(), tw.w.Out(), loCfg.Rank, loCfg.Alpha)}
-			m.entries = append(m.entries, e)
-			m.byW[tw.w] = e
-			m.params = append(m.params, e.l.A, e.l.B)
+			add(tw.w, tw.name, tw.parent, tw.parentW, tw.expert, tw.expertW)
 		}
 	}
+	if w.MTP != nil {
+		il := cfg.MTPLayer
+		for _, tw := range qwen4TargetWeights(w.MTP, false, loCfg.Targets, il) {
+			add(tw.w, tw.name, tw.parent, tw.parentW, tw.expert, tw.expertW)
+		}
+		nextn := func(target, suffix string, weight *qwen4.Weight) {
+			if !hasLoRATarget(loCfg.Targets, target) {
+				return
+			}
+			name := fmt.Sprintf("blk.%d.%s.weight", il, suffix)
+			add(weight, name, name, weight, -1, false)
+		}
+		nextn("nextn_eh_proj", "nextn.eh_proj", w.MTPEhProj)
+		nextn("nextn_hc_head_down", "nextn.hc_head_down", w.MTPHCHeadDown)
+		nextn("nextn_hc_head_up", "nextn.hc_head_up", w.MTPHCHeadUp)
+	}
 	return m
+}
+
+func hasLoRATarget(targets []string, s string) bool {
+	for _, t := range targets {
+		if t == s {
+			return true
+		}
+	}
+	return false
 }
 
 type qwen4NamedWeight struct {
@@ -88,14 +135,7 @@ type qwen4NamedWeight struct {
 }
 
 func qwen4TargetWeights(lw *qwen4.LayerWeights, recurrent bool, targets []string, il int) []qwen4NamedWeight {
-	has := func(s string) bool {
-		for _, t := range targets {
-			if t == s {
-				return true
-			}
-		}
-		return false
-	}
+	has := func(s string) bool { return hasLoRATarget(targets, s) }
 	blk := func(s string) string { return fmt.Sprintf("blk.%d.%s.weight", il, s) }
 	var out []qwen4NamedWeight
 	add := func(name string, w *qwen4.Weight) {
@@ -278,7 +318,19 @@ func (m *Qwen4Model) mm(w *qwen4.Weight, x *autograd.Value) *autograd.Value {
 	return y
 }
 
+type qwen4Graph struct {
+	TrunkLogits *autograd.Value
+	MTPLogits   *autograd.Value
+	Loss        *autograd.Value
+	Leaves      []*autograd.Value
+}
+
 func (m *Qwen4Model) build(tokens []int32, targets []int, positions []int32) (*autograd.Value, *autograd.Value, []*autograd.Value) {
+	g := m.buildGraph(tokens, targets, positions)
+	return g.TrunkLogits, g.Loss, g.Leaves
+}
+
+func (m *Qwen4Model) buildGraph(tokens []int32, targets []int, positions []int32) qwen4Graph {
 	cfg := m.Cfg
 	leaves := make([]*autograd.Value, len(m.params))
 	for i, p := range m.params {
@@ -307,10 +359,51 @@ func (m *Qwen4Model) build(tokens []int32, targets []int, positions []int32) (*a
 		out = m.moe(lw, mixed)
 		x = autograd.VHCCombine(x, out, inject, cfg.HC)
 	}
-	mixed, _ := m.hcMix(x, m.W.OutputHCNorm, m.W.OutputHCDown, m.W.OutputHCUp, nil)
+	trunkX := x
+	mixed, _ := m.hcMix(trunkX, m.W.OutputHCNorm, m.W.OutputHCDown, m.W.OutputHCUp, nil)
 	logits := m.mm(m.W.Output, mixed)
 	loss := autograd.VCrossEntropy(logits, targets, -100)
-	return logits, loss, leaves
+	g := qwen4Graph{TrunkLogits: logits, Loss: loss, Leaves: leaves}
+	if m.W.MTP != nil && m.MTPWeight > 0 {
+		mtpLogits := m.mtp(trunkX, tokens, positions)
+		mtpLoss := autograd.VCrossEntropy(mtpLogits, targets, -100)
+		g.MTPLogits = mtpLogits
+		g.Loss = autograd.VAdd(loss, autograd.VScale(mtpLoss, m.MTPWeight))
+	}
+	return g
+}
+
+// mtp builds the trailing draft head. It consumes the pre-head trunk
+// hyper-connection residual and is shifted by one token: the previous hidden
+// for position t is the trunk residual at t-1 (the expanded embedding for t=0),
+// matching Model.ForwardMTP. The target sequence is the trunk's next-token
+// target, so the auxiliary loss is a second view of the same tokens.
+func (m *Qwen4Model) mtp(x *autograd.Value, tokens []int32, positions []int32) *autograd.Value {
+	cfg := m.Cfg
+	n, hc := cfg.NEmbd, cfg.HC
+	T := x.Data.Ne(2)
+	first := autograd.VExpandStreams(autograd.VGetRowsWeight(m.W.TokenEmbd, []int32{tokens[0]}), hc)
+	prev := autograd.VStreamShift(x, first, n, hc)
+	e := autograd.VRMSNorm(autograd.VGetRowsWeight(m.W.TokenEmbd, tokens), m.W.MTPEnorm, cfg.RmsEps)
+	hn := autograd.VReshape(
+		autograd.VRMSNorm(autograd.VReshape(prev, hc*n, T), m.W.MTPHnorm, cfg.RmsEps),
+		n, hc, T,
+	)
+	cat := autograd.VConcatEH(e, hn, n, hc)
+	flat := autograd.VReshape(cat, 2*n, hc*T)
+	cur := autograd.VReshape(m.mm(m.W.MTPEhProj, flat), n, hc, T)
+
+	lw := m.W.MTP
+	mixed, inject := m.hcMix(cur, lw.HCAttnNorm, lw.HCAttnDown, lw.HCAttnUp, lw.HCAttnInject)
+	out := m.fullAttn(lw, mixed, positions)
+	cur = autograd.VHCCombine(cur, out, inject, hc)
+
+	mixed, inject = m.hcMix(cur, lw.HCFfnNorm, lw.HCFfnDown, lw.HCFfnUp, lw.HCFfnInject)
+	out = m.moe(lw, mixed)
+	cur = autograd.VHCCombine(cur, out, inject, hc)
+
+	final, _ := m.hcMix(cur, m.W.MTPHCHeadNorm, m.W.MTPHCHeadDown, m.W.MTPHCHeadUp, nil)
+	return m.mm(m.W.Output, final)
 }
 
 func (m *Qwen4Model) hcMix(x *autograd.Value, normW []float32, down, up, inject *qwen4.Weight) (*autograd.Value, *autograd.Value) {
@@ -586,6 +679,25 @@ func (m *Qwen4Model) Logits(tokens []int32) *compute.Tensor {
 	}
 	logits, _, _ := m.build(tokens, targets, positions)
 	return logits.Data
+}
+
+// MTPLogits returns the draft-head logits [vocab,T] for a token sequence. It is
+// used by parity tests and returns nil when the model has no MTP block.
+func (m *Qwen4Model) MTPLogits(tokens []int32) *compute.Tensor {
+	T := len(tokens)
+	positions := make([]int32, T)
+	for i := range positions {
+		positions[i] = int32(i)
+	}
+	targets := make([]int, T)
+	for i := range targets {
+		targets[i] = -100
+	}
+	g := m.buildGraph(tokens, targets, positions)
+	if g.MTPLogits == nil {
+		return nil
+	}
+	return g.MTPLogits.Data
 }
 
 // ForwardBackward runs forward+backward for one example.

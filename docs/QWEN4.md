@@ -69,10 +69,7 @@ Tensor types in shard 1: `q5_K`, `q4_K`, `q6_K`, `iq4_xs`, `q8_0`, `f32`,
 
 Known gaps, in priority order:
 
-1. Qwen4 MTP training and adapters. MTP loading and speculative decoding are
-   implemented, but training graphs and the adapter policy do not include the
-   trailing `blk.40` block.
-2. Blockwise/chunked QSA and real 1M-context validation. The current device QSA
+1. Blockwise/chunked QSA and real 1M-context validation. The current device QSA
    selector is host-computed and per-query, and the host KV cache scales with
    context, so neither is yet suitable for 1M tokens on the 48 GB target.
 
@@ -186,11 +183,36 @@ rollback and incremental MTP carry-over are implemented. MTP acceptance is
 still data-dependent, so speculative decoding can be slower than plain
 decoding for some prompts.
 
+The trailing block is now trainable on both graph paths. The MTP input is the
+pre-head hyper-connection residual shifted by one token, fused with the token
+embedding, normalized, and projected through `nextn.eh_proj`. The host graph
+adds the MTP block and the `nextn.eh_proj` / `nextn.hc_head_down` /
+`nextn.hc_head_up` adapters to the normal LoRA policy; the device graph gets a
+matching MTP block with its own attention, MoE, packed expert arenas and adapter
+bank. `loss = trunkLoss + mtpWeight * mtpLoss`, with `mtpWeight` defaulting to
+1 and `QWEN4_MTP_WEIGHT=0` giving a trunk-only baseline.
+
+Real 35B with MTP enabled has 31,740 adapters. A one-step run produced a
+combined loss of 9.0793; five steps on the same example reduced it to 8.9106
+(19.7-20.3s/step, 29.05 GiB peak VRAM at seq 64). The base speculative path
+still produces the same greedy sequence as plain decoding
+(`" Au, derived from the Latin word 'aurum'..."` for the gold prompt).
+
+Grouped-expert adapters now stay pinned to their `DeviceMoE` arenas rather than
+being copied into the global adapter arenas, so the grouped LoRA kernels and
+the optimizer update the same storage. The Vulkan backend also caps a recorded
+batch at 32K descriptor sets, which keeps the per-adapter AdamW dispatch under
+the 65,536-set pool with the larger MTP adapter set.
+
 ## Verification
 
 - `make check` runs on the remote Vulkan target (`bash run-tests.sh debby check`).
 - Host forward tests cover incremental decode, prefix causality, hyper-connection
   causality, PLE causality, GatedDeltaNet and SSMConv causality.
+- MTP tests cover training-vs-inference forward parity, finite-difference
+  gradients on `nextn.eh_proj` and an MTP attention projection, host/device
+  parity for the full gradient set, one-example overfitting, checkpoint resume
+  and merged-override parity.
 - Real-model greedy completion was compared against a llama.cpp build:
   `"The chemical symbol for gold is"` produced `" Au, derived from"` identically.
 - The merged file and the abliterated test file both report the same 912-tensor

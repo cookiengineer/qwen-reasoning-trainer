@@ -261,6 +261,68 @@ func VStackColumns(cols []*Value, n, T int) *Value {
 	})
 }
 
+// VConcatEH builds the MTP fusion input: per hyper-connection stream, the
+// normalized token embedding followed by that stream's normalized hidden.
+// eNorm is [n,T], hNorm is [n,hc,T], and the result is [2n,hc,T].
+func VConcatEH(eNorm, hNorm *Value, n, hc int) *Value {
+	T := eNorm.Data.Ne(1)
+	width := 2 * n
+	out := compute.NewF32(width, hc, T)
+	for s := 0; s < hc; s++ {
+		for t := 0; t < T; t++ {
+			base := s*width + t*width*hc
+			copy(out.F32[base:base+n], eNorm.Data.F32[t*n:(t+1)*n])
+			hb := s * n
+			copy(out.F32[base+n:base+width], hNorm.Data.F32[hb+t*n*hc:hb+t*n*hc+n])
+		}
+	}
+	return newVal(out, []*Value{eNorm, hNorm}, func(g *compute.Tensor) {
+		de := compute.NewF32(eNorm.Data.Dims...)
+		dh := compute.NewF32(hNorm.Data.Dims...)
+		for s := 0; s < hc; s++ {
+			for t := 0; t < T; t++ {
+				base := s*width + t*width*hc
+				for d := 0; d < n; d++ {
+					de.F32[d+t*n] += g.F32[base+d]
+					dh.F32[d+s*n+t*n*hc] = g.F32[base+n+d]
+				}
+			}
+		}
+		eNorm.AddToGrad(de)
+		hNorm.AddToGrad(dh)
+	})
+}
+
+// VStreamShift shifts the hyper-connection residual by one token. The first
+// output column is `first` ([n,hc,1]); column t>0 is x[:,:,t-1]. It builds the
+// MTP previous-hidden input without changing the trunk graph layout.
+func VStreamShift(x, first *Value, n, hc int) *Value {
+	T := x.Data.Ne(2)
+	out := compute.NewF32(n, hc, T)
+	for s := 0; s < hc; s++ {
+		copy(out.F32[s*n:s*n+n], first.Data.F32[s*n:s*n+n])
+		for t := 1; t < T; t++ {
+			dst := s*n + t*n*hc
+			src := s*n + (t-1)*n*hc
+			copy(out.F32[dst:dst+n], x.Data.F32[src:src+n])
+		}
+	}
+	return newVal(out, []*Value{x, first}, func(g *compute.Tensor) {
+		dx := compute.NewF32(x.Data.Dims...)
+		df := compute.NewF32(first.Data.Dims...)
+		for s := 0; s < hc; s++ {
+			copy(df.F32[s*n:s*n+n], g.F32[s*n:s*n+n])
+			for t := 1; t < T; t++ {
+				dst := s*n + (t-1)*n*hc
+				src := s*n + t*n*hc
+				copy(dx.F32[dst:dst+n], g.F32[src:src+n])
+			}
+		}
+		x.AddToGrad(dx)
+		first.AddToGrad(df)
+	})
+}
+
 // VConstant returns a frozen Value for a small constant tensor.
 func VConstant(t *compute.Tensor) *Value { return Const(t) }
 

@@ -36,6 +36,11 @@ var shaderFS embed.FS
 // backward uses fifteen.
 const maxBindings = 16
 
+// descBatchLimit caps how many descriptor sets one recorded batch may use.
+// The optimizer emits one dispatch per adapter, so a large adapter set can
+// otherwise exhaust the 65,536-set descriptor pool before the next download.
+const descBatchLimit = 32768
+
 // Available reports whether a Vulkan loader can be opened.
 func Available() bool {
 	lib, err := purego.Dlopen("libvulkan.so.1", purego.RTLD_NOW|purego.RTLD_LOCAL)
@@ -594,6 +599,7 @@ type Backend struct {
 	mu        sync.Mutex
 	pipelines map[string]uintptr
 	closed    bool
+	batchSets int
 
 	// execMu serializes complete backend operation groups. The command buffer,
 	// fence, descriptor pool, recording state, allocator, and buffer pool are
@@ -1421,6 +1427,7 @@ func (b *Backend) beginBatch() error {
 	if res := vkCall(b.vk.ResetDescriptorPool, b.device, b.descPool, 0); res != vkSuccess {
 		return fmt.Errorf("vulkan: reset descriptor pool failed")
 	}
+	b.batchSets = 0
 	if res := vkCall(b.vk.ResetCommandBuffer, b.cmdBuffer, 0); res != vkSuccess {
 		return fmt.Errorf("vulkan: reset command buffer failed")
 	}
@@ -1499,8 +1506,20 @@ func (b *Backend) collectProfile() {
 	b.queryCount = 0
 }
 
+// maybeFlushBatch submits early when the current batch has consumed enough
+// descriptor sets that the pool could run out mid-batch.
+func (b *Backend) maybeFlushBatch() error {
+	if b.recording && b.batchSets >= descBatchLimit {
+		return b.flush()
+	}
+	return nil
+}
+
 // dispatch records a compute dispatch into the current batch.
 func (b *Backend) dispatch(name string, bindings []*buffer, push []byte, groups [3]uint32) error {
+	if err := b.maybeFlushBatch(); err != nil {
+		return err
+	}
 	if b.profile {
 		start := time.Now()
 		defer func() { b.stats.CPURecordNs += uint64(time.Since(start)) }()
@@ -1526,8 +1545,9 @@ func (b *Backend) dispatch(name string, bindings []*buffer, push []byte, groups 
 	}
 	var set uintptr
 	if res := vkCall(b.vk.AllocateDescriptorSets, b.device, uintptr(unsafe.Pointer(&dsai)), uintptr(unsafe.Pointer(&set))); res != vkSuccess {
-		return fmt.Errorf("vulkan: allocate descriptor set failed")
+		return fmt.Errorf("vulkan: allocate descriptor set failed (shader %s, batch %d)", name, b.batchSets)
 	}
+	b.batchSets++
 
 	// Only write the bindings this shader actually uses. The pipeline layout
 	// still has maxBindings slots, but unused descriptors may stay undefined
@@ -1584,6 +1604,9 @@ func (b *Backend) dispatch(name string, bindings []*buffer, push []byte, groups 
 // copyRows records a copy of a [rows,m] block into dst [outRows,m] starting at
 // row rowOffset.
 func (b *Backend) copyRows(dst, src *buffer, rows, m, outRows, rowOffset int) error {
+	if err := b.maybeFlushBatch(); err != nil {
+		return err
+	}
 	if err := b.beginBatch(); err != nil {
 		return err
 	}
@@ -1599,8 +1622,9 @@ func (b *Backend) copyRows(dst, src *buffer, rows, m, outRows, rowOffset int) er
 	}
 	var set uintptr
 	if res := vkCall(b.vk.AllocateDescriptorSets, b.device, uintptr(unsafe.Pointer(&dsai)), uintptr(unsafe.Pointer(&set))); res != vkSuccess {
-		return fmt.Errorf("vulkan: allocate descriptor set failed")
+		return fmt.Errorf("vulkan: allocate descriptor set failed (copy_rows, batch %d)", b.batchSets)
 	}
+	b.batchSets++
 	infos := [4]descriptorBufferInfo{
 		{buffer: src.buf, offset: src.offset, rng: src.size},
 		{buffer: dst.buf, offset: dst.offset, rng: dst.size},

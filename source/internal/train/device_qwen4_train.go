@@ -84,7 +84,7 @@ func (t *DeviceQwen4Trainer) Run(data []Example, sched func(step int) float32, o
 				positions[i] = int32(i)
 			}
 			t.Model.StageBank = a
-			loss, layerGrads, err := t.Model.ForwardBackward(tokens, targets, positions)
+			loss, layerGrads, mtpGrads, err := t.Model.ForwardBackward(tokens, targets, positions)
 			if err != nil {
 				return history, err
 			}
@@ -92,14 +92,20 @@ func (t *DeviceQwen4Trainer) Run(data []Example, sched func(step int) float32, o
 			used++
 			bank := map[*devLin]adapterGrad{}
 			var order []*devLin
-			for i, lg := range layerGrads {
-				for _, g := range t.Model.layers[i].adapterGrads(lg) {
+			add := func(gs []adapterGrad) {
+				for _, g := range gs {
 					if g.lin == nil || g.dA == nil || g.dB == nil {
 						continue
 					}
 					bank[g.lin] = g
 					order = append(order, g.lin)
 				}
+			}
+			for i, lg := range layerGrads {
+				add(t.Model.layers[i].adapterGrads(lg))
+			}
+			if t.Model.mtp != nil {
+				add(t.Model.mtp.adapterGrads(mtpGrads))
 			}
 			banks[a], orders[a] = bank, order
 		}

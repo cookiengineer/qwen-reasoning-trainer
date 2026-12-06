@@ -70,8 +70,16 @@ func AblateQwen4(w *qwen4.Weights, dirs [][]float64, p Params) (int, error) {
 		p.RowNormalization = "full"
 	}
 	changed := 0
-	for il := 0; il < w.Cfg.NLayer; il++ {
-		lw := &w.Layers[il]
+	for il := 0; il < w.Cfg.TotalLayers(); il++ {
+		var lw *qwen4.LayerWeights
+		if il < w.Cfg.NLayer {
+			lw = &w.Layers[il]
+		} else {
+			lw = w.MTP
+			if lw == nil {
+				continue
+			}
+		}
 		v := pickDirection(dirs, il, p)
 		if w.Cfg.IsRecurrent(il) {
 			if lw.SSMOut != nil {

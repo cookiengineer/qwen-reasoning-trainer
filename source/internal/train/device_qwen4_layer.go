@@ -398,6 +398,8 @@ type DeviceQwen4Model struct {
 	w          *qwen4.Weights
 	layers     []*DeviceQwen4Layer
 	hcHead     *DeviceHCMix
+	mtp        *DeviceQwen4MTP
+	MTPWeight  float32
 	outW       compute.Buffer
 	paramArena []compute.Buffer
 	paramRefs  []paramRef
@@ -409,7 +411,7 @@ type DeviceQwen4Model struct {
 }
 
 func NewDeviceQwen4Model(be compute.Backend, cfg *qwen4.Config, w *qwen4.Weights, T int, loCfg LoRAConfig, seed uint64) (*DeviceQwen4Model, error) {
-	m := &DeviceQwen4Model{be: be, cfg: cfg, w: w}
+	m := &DeviceQwen4Model{be: be, cfg: cfg, w: w, MTPWeight: defaultMTPWeight()}
 	var err error
 	if m.outW, err = be.UploadWeight(w.Output.Typ, w.Output.Raw, w.Output.Dims); err != nil {
 		return nil, err
@@ -431,6 +433,16 @@ func NewDeviceQwen4Model(be compute.Backend, cfg *qwen4.Config, w *qwen4.Weights
 	if m.hcHead, err = NewDeviceHCMix(be, cfg.NEmbd, cfg.HC, T, w.OutputHCNorm, w.OutputHCDown, w.OutputHCUp, nil); err != nil {
 		m.Free()
 		return nil, err
+	}
+	if w.MTP != nil {
+		if m.mtp, err = NewDeviceQwen4MTP(be, cfg, w, T, loCfg, seed+uint64(cfg.NLayer+1)*64); err != nil {
+			m.Free()
+			return nil, err
+		}
+		if err := be.Sync(); err != nil {
+			m.Free()
+			return nil, err
+		}
 	}
 	// Group the tens of thousands of tiny adapter parameter buffers into a few
 	// aligned arenas. This keeps the Vulkan heap compact and avoids the severe
@@ -609,6 +621,86 @@ func (m *DeviceQwen4Model) stageGrads(d *DeviceQwen4Layer, g *qwen4LayerGrads) e
 	return nil
 }
 
+// stageMTPGrads copies the MTP adapter gradients into the persistent bank.
+func (m *DeviceQwen4Model) stageMTPGrads(g *qwen4MTPGrads) error {
+	if g == nil || m.mtp == nil {
+		return nil
+	}
+	pair := func(lin *devLin, a, b *compute.Buffer) error {
+		if a == nil || b == nil || *a == nil || *b == nil {
+			return nil
+		}
+		if m.StageBank < 0 || m.StageBank >= len(m.gradViews) {
+			return fmt.Errorf("train: gradient stage bank %d out of range", m.StageBank)
+		}
+		views := m.gradViews[m.StageBank][lin]
+		if views[0] == nil {
+			return fmt.Errorf("train: missing gradient view")
+		}
+		if err := m.be.Copy(views[0], *a); err != nil {
+			return err
+		}
+		if err := m.be.Copy(views[1], *b); err != nil {
+			return err
+		}
+		m.be.Free(*a)
+		m.be.Free(*b)
+		*a, *b = views[0], views[1]
+		return nil
+	}
+	if g.Attn != nil {
+		a := m.mtp.attn
+		for _, e := range []struct {
+			l    *devLin
+			a, b *compute.Buffer
+		}{
+			{&a.q, &g.Attn.DQ[0], &g.Attn.DQ[1]},
+			{&a.k, &g.Attn.DK[0], &g.Attn.DK[1]},
+			{&a.v, &g.Attn.DV[0], &g.Attn.DV[1]},
+			{&a.o, &g.Attn.DO[0], &g.Attn.DO[1]},
+		} {
+			if err := pair(e.l, e.a, e.b); err != nil {
+				return err
+			}
+		}
+	}
+	if g.MoE != nil {
+		for _, e := range []struct {
+			l *devLin
+			g *Qwen4LinearGrad
+		}{
+			{&m.mtp.moe.sharedGate, &g.MoE.SharedGate},
+			{&m.mtp.moe.sharedUp, &g.MoE.SharedUp},
+			{&m.mtp.moe.sharedDown, &g.MoE.SharedDown},
+		} {
+			if err := pair(e.l, &e.g.DA, &e.g.DB); err != nil {
+				return err
+			}
+		}
+		for i := range g.MoE.GateExps {
+			if g.MoE.GateExps[i].DA == nil {
+				continue
+			}
+			if err := pair(&m.mtp.moe.gateExps[i], &g.MoE.GateExps[i].DA, &g.MoE.GateExps[i].DB); err != nil {
+				return err
+			}
+			if err := pair(&m.mtp.moe.upExps[i], &g.MoE.UpExps[i].DA, &g.MoE.UpExps[i].DB); err != nil {
+				return err
+			}
+			if err := pair(&m.mtp.moe.downExps[i], &g.MoE.DownExps[i].DA, &g.MoE.DownExps[i].DB); err != nil {
+				return err
+			}
+		}
+	}
+	if err := pair(&m.mtp.eh, &g.Eh[0], &g.Eh[1]); err != nil {
+		return err
+	}
+	if err := pair(&m.mtp.head.down, &g.HeadDown[0], &g.HeadDown[1]); err != nil {
+		return err
+	}
+	return pair(&m.mtp.head.up, &g.HeadUp[0], &g.HeadUp[1])
+}
+
 // consolidateAdapters replaces each adapter factor buffer with a shared view
 // into one of a few large arenas, copying the initialized values first.
 func (m *DeviceQwen4Model) consolidateAdapters() error {
@@ -669,6 +761,11 @@ func (m *DeviceQwen4Model) consolidateAdapters() error {
 		return nil
 	}
 	for _, l := range lins {
+		if l.groupArena {
+			// Routed-expert adapters stay in the DeviceMoE group arenas so the
+			// grouped kernels and the optimizer share the same storage.
+			continue
+		}
 		if err := replace(l, l.a, l.lora.A.Dims, &l.a, 0); err != nil {
 			return err
 		}
@@ -688,6 +785,9 @@ func (m *DeviceQwen4Model) Free() {
 	}
 	if m.hcHead != nil {
 		m.hcHead.Free()
+	}
+	if m.mtp != nil {
+		m.mtp.Free()
 	}
 	if m.be != nil && m.outW != nil {
 		m.be.Free(m.outW)
@@ -713,6 +813,8 @@ type qwen4ModelCtx struct {
 	x         *compute.Tensor
 	mixed     *compute.Tensor
 	hcInput   *compute.Tensor
+	mtpCtx    *qwen4MTPCtx
+	mtpLogits compute.Buffer
 	tokenIDs  []int32
 	positions []int32
 }
@@ -728,9 +830,12 @@ func (m *DeviceQwen4Model) SetQSA(on bool) {
 			l.attn.qsaEnabled = on
 		}
 	}
+	if m.mtp != nil && m.mtp.attn != nil {
+		m.mtp.attn.qsaEnabled = on
+	}
 }
 
-func (m *DeviceQwen4Model) forwardLogits(tokens []int32, positions []int32) (compute.Buffer, *qwen4ModelCtx, error) {
+func (m *DeviceQwen4Model) forwardLogits(tokens []int32, positions []int32, withMTP bool) (compute.Buffer, *qwen4ModelCtx, error) {
 	T := len(tokens)
 	emb, err := m.w.TokenEmbd.GetRows(tokens)
 	if err != nil {
@@ -769,6 +874,14 @@ func (m *DeviceQwen4Model) forwardLogits(tokens []int32, positions []int32) (com
 	}
 
 	ctx.hcInput = cur
+	if withMTP && m.mtp != nil && m.MTPWeight > 0 {
+		mtpLogits, mtpCtx, err := m.mtp.Forward(cur, tokens, positions, m.outW)
+		if err != nil {
+			return nil, nil, fmt.Errorf("mtp: %w", err)
+		}
+		ctx.mtpLogits = mtpLogits
+		ctx.mtpCtx = mtpCtx
+	}
 	mixed, _, err := m.hcHead.Forward(cur)
 	if err != nil {
 		return nil, nil, fmt.Errorf("hc head: %w", err)
@@ -789,27 +902,46 @@ func (m *DeviceQwen4Model) forwardLogits(tokens []int32, positions []int32) (com
 	return logits, ctx, nil
 }
 
-func (m *DeviceQwen4Model) backwardLogits(ctx *qwen4ModelCtx, dLogits compute.Buffer) ([]*qwen4LayerGrads, error) {
+func (m *DeviceQwen4Model) backwardLogits(ctx *qwen4ModelCtx, dLogits, dMTPLogits compute.Buffer) ([]*qwen4LayerGrads, *qwen4MTPGrads, error) {
+	var dTrunk *compute.Tensor
+	var mtpGrads *qwen4MTPGrads
+	if m.mtp != nil && ctx.mtpCtx != nil && dMTPLogits != nil {
+		var err error
+		dTrunk, mtpGrads, err = m.mtp.Backward(ctx.mtpCtx, dMTPLogits, ctx.positions, m.outW)
+		m.mtp.Release(ctx.mtpCtx)
+		ctx.mtpCtx = nil
+		if err != nil {
+			return nil, nil, fmt.Errorf("mtp backward: %w", err)
+		}
+		if m.StageGrads {
+			if err := m.stageMTPGrads(mtpGrads); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
 	dMixedB, err := m.be.MatMulWeightTranspose(m.outW, dLogits)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	dMixed, err := m.be.Download(dMixedB)
 	m.be.Free(dMixedB)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var dX *compute.Tensor
 	if m.Checkpoint {
 		if _, _, err := m.hcHead.Forward(ctx.hcInput); err != nil {
-			return nil, fmt.Errorf("hc head recompute: %w", err)
+			return nil, nil, fmt.Errorf("hc head recompute: %w", err)
 		}
 	}
 	dX, err = m.hcHead.Backward(dMixed, nil)
 	m.hcHead.release()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	if dTrunk != nil {
+		dX = addHost(dX, dTrunk)
 	}
 
 	grads := make([]*qwen4LayerGrads, len(m.layers))
@@ -819,84 +951,166 @@ func (m *DeviceQwen4Model) backwardLogits(ctx *qwen4ModelCtx, dLogits compute.Bu
 		if m.Checkpoint {
 			lc, _, err := m.layers[i].Forward(m.w.PLETable, ctx.xs[i], ctx.tokenIDs, ctx.positions)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if err := m.be.Sync(); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			dx, lg, err = m.layers[i].Backward(lc, dX, ctx.positions)
 			m.layers[i].Release(lc)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if err := m.be.Sync(); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			resetScratch(m.be)
 			ctx.xs[i] = nil
 		} else {
 			dx, lg, err = m.layers[i].Backward(ctx.layerCtx[i], dX, ctx.positions)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			m.layers[i].Release(ctx.layerCtx[i])
 			ctx.layerCtx[i] = nil
 		}
 		if m.StageGrads {
 			if err := m.stageGrads(m.layers[i], lg); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		grads[i] = lg
 		dX = dx
 	}
-	return grads, nil
+	return grads, mtpGrads, nil
 }
 
-// ForwardBackward runs one training example and returns the mean loss plus the
-// per-layer adapter gradients.
-func (m *DeviceQwen4Model) ForwardBackward(tokens []int32, targets []int32, positions []int32) (float32, []*qwen4LayerGrads, error) {
-	logits, ctx, err := m.forwardLogits(tokens, positions)
-	if err != nil {
-		return 0, nil, err
+func (m *DeviceQwen4Model) releaseCtx(ctx *qwen4ModelCtx) {
+	if ctx == nil {
+		return
 	}
+	for i, lc := range ctx.layerCtx {
+		if lc != nil {
+			m.layers[i].Release(lc)
+			ctx.layerCtx[i] = nil
+		}
+	}
+	if ctx.mtpCtx != nil {
+		if m.mtp != nil {
+			m.mtp.Release(ctx.mtpCtx)
+		}
+		ctx.mtpCtx = nil
+	}
+	if ctx.mtpLogits != nil {
+		m.be.Free(ctx.mtpLogits)
+		ctx.mtpLogits = nil
+	}
+}
+
+// ForwardBackward runs one training example and returns the combined trunk+MTP
+// loss and the adapter gradients.
+func (m *DeviceQwen4Model) ForwardBackward(tokens []int32, targets []int32, positions []int32) (float32, []*qwen4LayerGrads, *qwen4MTPGrads, error) {
+	withMTP := m.mtp != nil && m.MTPWeight > 0
+	logits, ctx, err := m.forwardLogits(tokens, positions, withMTP)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	defer m.releaseCtx(ctx)
 	lb, dl, err := m.be.CrossEntropy(logits, targets, -100)
 	m.be.Free(logits)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	lt, err := m.be.Download(lb)
 	m.be.Free(lb)
 	if err != nil {
 		m.be.Free(dl)
-		return 0, nil, err
+		return 0, nil, nil, err
+	}
+	total := lt.F32[0]
+	var dMTP compute.Buffer
+	if withMTP && ctx.mtpLogits != nil {
+		mb, ml, err := m.be.CrossEntropy(ctx.mtpLogits, targets, -100)
+		m.be.Free(ctx.mtpLogits)
+		ctx.mtpLogits = nil
+		if err != nil {
+			m.be.Free(dl)
+			return 0, nil, nil, err
+		}
+		mt, err := m.be.Download(mb)
+		m.be.Free(mb)
+		if err != nil {
+			m.be.Free(dl)
+			m.be.Free(ml)
+			return 0, nil, nil, err
+		}
+		total += m.MTPWeight * mt.F32[0]
+		dMTP, err = m.be.Scale(ml, m.MTPWeight)
+		m.be.Free(ml)
+		if err != nil {
+			m.be.Free(dl)
+			return 0, nil, nil, err
+		}
 	}
 	ctx.tokenIDs = tokens
 	ctx.positions = positions
-	grads, err := m.backwardLogits(ctx, dl)
+	grads, mtpGrads, err := m.backwardLogits(ctx, dl, dMTP)
 	m.be.Free(dl)
-	if err != nil {
-		return 0, nil, err
+	if dMTP != nil {
+		m.be.Free(dMTP)
 	}
-	return lt.F32[0], grads, nil
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	return total, grads, mtpGrads, nil
 }
 
-// Logits runs the device graph and returns the full [vocab,T] logits.
+// Logits runs the device graph and returns the full [vocab,T] trunk logits.
 func (m *DeviceQwen4Model) Logits(tokens []int32, positions []int32) (*compute.Tensor, error) {
-	logits, ctx, err := m.forwardLogits(tokens, positions)
+	logits, ctx, err := m.forwardLogits(tokens, positions, false)
 	if err != nil {
 		return nil, err
 	}
+	defer m.releaseCtx(ctx)
 	out, err := m.be.Download(logits)
 	m.be.Free(logits)
-	if ctx != nil {
-		for i, lc := range ctx.layerCtx {
-			if lc != nil {
-				m.layers[i].Release(lc)
-			}
-		}
-	}
 	return out, err
+}
+
+func (m *DeviceQwen4Model) evalExample(tokens []int32, targets []int32, positions []int32, withMTP bool) (float32, error) {
+	logits, ctx, err := m.forwardLogits(tokens, positions, withMTP)
+	if err != nil {
+		return 0, err
+	}
+	defer m.releaseCtx(ctx)
+	lb, dl, err := m.be.CrossEntropy(logits, targets, -100)
+	m.be.Free(logits)
+	m.be.Free(dl)
+	if err != nil {
+		return 0, err
+	}
+	lt, err := m.be.Download(lb)
+	m.be.Free(lb)
+	if err != nil {
+		return 0, err
+	}
+	total := lt.F32[0]
+	if withMTP && ctx.mtpLogits != nil {
+		mb, ml, err := m.be.CrossEntropy(ctx.mtpLogits, targets, -100)
+		m.be.Free(ctx.mtpLogits)
+		ctx.mtpLogits = nil
+		m.be.Free(ml)
+		if err != nil {
+			return 0, err
+		}
+		mt, err := m.be.Download(mb)
+		m.be.Free(mb)
+		if err != nil {
+			return 0, err
+		}
+		total += m.MTPWeight * mt.F32[0]
+	}
+	return total, nil
 }
 
 // EvalLoss returns the mean cross-entropy over data without updating params.
@@ -904,6 +1118,7 @@ func (m *DeviceQwen4Model) EvalLoss(data []Example) (float32, error) {
 	if len(data) == 0 {
 		return 0, nil
 	}
+	withMTP := m.mtp != nil && m.MTPWeight > 0
 	var sum float32
 	var n int
 	for _, ex := range data {
@@ -915,22 +1130,11 @@ func (m *DeviceQwen4Model) EvalLoss(data []Example) (float32, error) {
 		for i := range positions {
 			positions[i] = int32(i)
 		}
-		logits, _, err := m.forwardLogits(tokens, positions)
+		loss, err := m.evalExample(tokens, targets, positions, withMTP)
 		if err != nil {
 			return 0, err
 		}
-		lb, dl, err := m.be.CrossEntropy(logits, targets, -100)
-		m.be.Free(logits)
-		m.be.Free(dl)
-		if err != nil {
-			return 0, err
-		}
-		lt, err := m.be.Download(lb)
-		m.be.Free(lb)
-		if err != nil {
-			return 0, err
-		}
-		sum += lt.F32[0]
+		sum += loss
 		n++
 	}
 	return sum / float32(n), nil
@@ -983,6 +1187,9 @@ func (m *DeviceQwen4Model) AdapterLins() []*devLin {
 	for _, l := range m.layers {
 		out = append(out, l.devLins()...)
 	}
+	if m.mtp != nil {
+		out = append(out, m.mtp.devLins()...)
+	}
 	return out
 }
 
@@ -1027,6 +1234,25 @@ func (m *DeviceQwen4Model) SyncAdapters() error {
 				dst = ref.lin.lora.B
 			}
 			copy(dst.F32, t.F32[off:off+int64(n)])
+		}
+	}
+	for _, l := range m.layers {
+		if l.moe == nil || !l.moe.grouped {
+			continue
+		}
+		if err := l.moe.syncGroupedAdapters(); err != nil {
+			return err
+		}
+		for _, lin := range l.devLins() {
+			covered[lin] = true
+		}
+	}
+	if m.mtp != nil && m.mtp.moe.grouped {
+		if err := m.mtp.moe.syncGroupedAdapters(); err != nil {
+			return err
+		}
+		for _, lin := range m.mtp.devLins() {
+			covered[lin] = true
 		}
 	}
 	for _, l := range m.AdapterLins() {

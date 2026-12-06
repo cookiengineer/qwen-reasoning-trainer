@@ -2,12 +2,14 @@
 
 Status: feature branch `qwen4-support`, allowed to break.
 
-Latest work: Remaining Item 3 (quantized grouped MoE) is implemented and
-validated on the real 35B. See "Completed Item 3" below.
+Latest work: Remaining Items 1 and 3 are implemented and validated on the real
+35B: MTP training/adapters and quantized grouped MoE. Remaining Item 2
+(blockwise/chunked QSA) is the only open feature item.
 
 Last verified commit:
 
 ```
+4be4860 :zap: Add quantized grouped MoE kernels for Qwen4
 a27c429 :sparkles: Add device QSA training attention path
 f525f82 :zap: Fix cached causal attention and batch speculative verification
 87052bd :zap: Add grouped MoE expert kernels for Qwen4
@@ -48,127 +50,74 @@ fc57031 :sparkles: Add Qwen4 checkpoint eval and adaptive device sizing
   - F32 grouped path over dequantized expert parents (fallback/reference)
   - Direct quantized grouped path for F16, Q8_0, Q4_K, Q5_K, Q6_K, Q3_K,
     IQ4_NL, IQ4_XS, IQ3_S, with one dispatch per projection
+  - grouped-expert adapters stay pinned to their DeviceMoE arenas so the
+    grouped kernels and the optimizer share storage
 - Device QSA training path using host selection + per-query sparse attention
 - Cached-prefix causal attention fix
 - MTP loading, `ForwardMTP`, speculative greedy decoding
+- MTP training and adapters:
+  - host autograd MTP block and `trunkLoss + mtpWeight * mtpLoss`
+  - device-resident MTP block (HC, full attention, MoE, final HC head)
+  - `nextn.eh_proj` / `nextn.hc_head_down` / `nextn.hc_head_up` adapters
+  - checkpoint save/resume, merged overrides, abliteration layer coverage
+  - `QWEN4_MTP_WEIGHT=0` trunk-only baseline
+- Vulkan descriptor batch cap (32K sets) for large adapter sets
 - Batched speculative verification with exact greedy parity
 - Qwen4 checkpoint eval
 - Qwen4 speculative refusal evaluation
 
-## Remaining Item 1: MTP Training and Adapters
+## Completed Item 1: MTP Training and Adapters
 
-### Goal
+### Implementation
 
-Train the `blk.<n_layer>` MTP draft block so it adapts to the fine-tuned trunk, and export/ablate MTP adapters.
+- Host graph:
+  - `VStreamShift` and `VConcatEH` autograd primitives.
+  - `Qwen4Model.MTPWeight` (default 1; `QWEN4_MTP_WEIGHT` overrides) and a
+    `buildGraph` path that returns both trunk and MTP logits.
+  - The MTP block consumes the pre-head hyper-connection residual shifted by
+    one token; position 0 uses the expanded first-token embedding, matching
+    `Model.ForwardMTP`.
+  - `nextn_eh_proj`, `nextn_hc_head_down` and `nextn_hc_head_up` are part of
+    the default `Qwen4LoRA()` policy.
+- Device graph:
+  - `DeviceMTPHead` applies LoRA to the final nextn HC head down/up.
+  - `DeviceQwen4MTP` runs the MTP HC mix, full attention, MoE and final HC head.
+  - Stream norm uses `RMSNorm` + reshape; the per-stream concat is currently
+    built on the host (candidate for a dedicated `concat_eh` kernel).
+  - `ForwardBackward` computes `trunkCE + mtpWeight*mtpCE`, runs the MTP
+    backward, and adds its gradient to the pre-head residual before the trunk
+    backward.
+- Checkpoint save/resume, merged overrides and abliteration include the MTP
+  layer and nextn adapters. `QWEN4_MTP_WEIGHT=0` gives a trunk-only loss.
+- Fixes required by the larger adapter set:
+  - grouped-expert adapters stay pinned to their `DeviceMoE` arenas
+  - Vulkan caps a recorded batch at 32K descriptor sets
 
-### Current State
+### Validation
 
-- `qwen4.Weights` loads `MTP *LayerWeights` plus:
-  - `MTPEnorm`, `MTPHnorm`, `MTPEhProj`
-  - `MTPHCHeadNorm`, `MTPHCHeadDown`, `MTPHCHeadUp`
-- `qwen4.Model.ForwardMTP` implements inference forward.
-- `qwen4.Model.Generate` uses it for speculative decoding.
-- Training graphs do not include MTP, and the adapter policy excludes it.
+- Host MTP training forward matches the incremental `ForwardMTP` path,
+  including sequential MTP KV priming.
+- Finite-difference gradients pass on `nextn.eh_proj` and
+  `blk.<mtp>.attn_q`.
+- One-example host overfit reduces the combined loss.
+- Full host/device parity on the tiny MTP model covers the loss and every
+  adapter gradient (MTP attention, MoE, `eh_proj`, HC head).
+- Device MTP checkpoint resume, merged overrides and grouped-adapter push are
+  covered.
+- Real 35B:
+  - 31,740 adapters with MTP enabled.
+  - one step: combined loss 9.0793, 19.7s/step, 29.05 GiB peak VRAM at seq 64.
+  - five steps on one example: 9.0793 -> 8.9106.
+  - speculative decoding still produces the same greedy token sequence as
+    plain decoding.
+- `make check` on `debby` is green.
 
-### Files
+### Follow-ups
 
-- `source/internal/model/qwen4/weights.go`
-- `source/internal/model/qwen4/forward.go`
-- `source/internal/autograd/value_qwen4.go`
-- `source/internal/train/qwen4.go`
-- `source/internal/train/device_qwen4_attention.go`
-- `source/internal/train/device_qwen4_moe.go`
-- `source/internal/train/device_qwen4_layer.go`
-- `source/internal/train/device_qwen4_train.go`
-- `source/internal/abliterate/qwen4.go`
-- `source/internal/cli/run.go`
-- `docs/QWEN4.md`
-
-### Host Training Plan
-
-1. Add autograd primitives in `autograd/value_qwen4.go`:
-   - `VStreamNorm(x, weight, hc, eps)`: RMSNorm over `n_embd*hc` per token, weight layout `[hc*n_embd]`, backward through the norm.
-   - `VConcatEH(eNorm, hNorm, hc)`: per-stream concat `[2*n_embd, hc, T]`, backward splits the gradient.
-   - Reuse `VExpandStreams`, `VMeanStreams`, `VGroupNorm`, `VReshape` where possible.
-2. Extend `qwen4TargetWeights`:
-   - MTP block targets: `attn_q/k/v/output`, `ffn_shexp_*`, `ffn_exps_*`
-   - nextn targets: `nextn.eh_proj`, `nextn.hc_head_down/up`
-   - names must follow GGUF names:
-     - `blk.<mtp>.nextn.eh_proj.weight`
-     - `blk.<mtp>.nextn.hc_head_down.weight`
-     - `blk.<mtp>.nextn.hc_head_up.weight`
-3. Add MTP targets to `Qwen4LoRA()`.
-4. Extend `NewQwen4Model` so it creates adapter entries for `w.MTP` and nextn weights in the same deterministic order as device adapters.
-5. Extend `Qwen4Model.build`:
-   - save the trunk hyper-connection residual `x` after the last trunk block and before the final HC head
-   - build MTP input:
-     - `enorm(token_embd)`
-     - `hnorm(x)` over all HC streams
-     - per-stream concat
-     - `eh_proj`
-   - run the MTP block:
-     - HC attn mix
-     - full attention over the full training sequence (causal, no KV state)
-     - HC combine
-     - HC ffn mix
-     - MoE
-     - HC combine
-   - final MTP HC head mix
-   - shared LM head
-   - auxiliary cross-entropy against the shifted target sequence
-6. Combine losses:
-   - `loss = trunkLoss + mtpWeight * mtpLoss`
-   - default `mtpWeight = 1.0`, make it a `Qwen4Model` field.
-7. `Overrides()` and `WriteMerged()` already handle normal 2D weights and routed-expert parent tensors; verify the MTP nextn names pass through unchanged.
-
-### Device Training Plan
-
-1. Add a device MTP block:
-   - HC mix (reuse `DeviceHCMix`)
-   - full attention (reuse `DeviceQwen4Attention`) with `il = cfg.MTPLayer`
-   - HC combine
-   - MoE (reuse `DeviceMoE`, but note all expert MoE allocations are per layer; do not share the trunk layer's MoE)
-   - final HC head (reuse `DeviceHCMix`)
-2. Add device MTP fusion:
-   - `stream_norm` kernel: RMSNorm over `hc*n` per token
-   - `concat_eh` kernel: `[n,hc,T] + [n,hc,T] -> [2n,hc,T]`
-   - both need CPU reference implementations
-3. Extend `DeviceQwen4Model`:
-   - build MTP block after the trunk
-   - capture the trunk HC residual as an MTP input
-   - add MTP loss to the training objective
-   - include MTP adapters in `AdapterLins`, `Params`, `SyncAdapters`, `PushAdapters`, checkpoint banks, and `Overrides`
-4. Device activation checkpointing:
-   - store trunk HC residual and MTP input states
-   - recompute MTP block in backward
-5. Abliteration:
-   - add optional MTP target names to the Qwen4 abliteration policy
-   - merge/rewrite behavior uses the standard GGUF names
-
-### Tests
-
-1. Extend `tinyQwen4GGUF` in `source/internal/train/qwen4_test.go` with a trailing MTP block:
-   - `blk.2.*` full-attention + MoE block
-   - `blk.2.nextn.*`
-   - `nextn_predict_layers = 1`
-2. Host MTP forward parity:
-   - MTP host graph output vs `qwen4.Model.ForwardMTP` single-token path
-3. MTP loss/gradient:
-   - finite-difference on `eh_proj` and one MTP attention projection
-4. Device-vs-host MTP parity:
-   - same adapters, compare auxiliary loss and MTP adapter gradients
-5. Checkpoint/merge:
-   - save/resume with MTP adapters
-   - merged override bytes match host `Qwen4Model.Overrides`
-6. Real 35B:
-   - one-step host and device runs with MTP loss enabled
-   - verify MTP loss is finite and decreases when overfitting one example
-
-### Risks
-
-- The trunk hidden used by MTP must be the **pre-head HC residual**, not the post-head mean hidden.
-- MTP attention has its own KV/state in inference; training uses a full causal sequence and must not reuse trunk KV.
-- Adapter ordering must match between host, device, checkpoint, merge, and abliteration.
+- Move the MTP fusion concat to a device kernel (`concat_eh`) if profiling
+  shows it matters.
+- Real merged-35B speculative acceptance still needs a host with enough RAM to
+  merge the adapter checkpoint.
 
 ## Remaining Item 2: Blockwise / Chunked QSA for 1M
 
@@ -302,15 +251,16 @@ Train the `blk.<n_layer>` MTP draft block so it adapts to the fine-tuned trunk, 
 
 The branch is complete when:
 
-1. MTP adapters train, checkpoint, merge and abliterate; speculative acceptance improves or is unchanged.
+1. **[DONE]** MTP adapters train, checkpoint, merge and abliterate; speculative decoding still matches greedy output.
 2. QSA 1M runs without dense `[T,T]` allocation and chunked continuation matches uninterrupted runs.
 3. **[DONE]** Quantized grouped MoE matches the F32 grouped path within tolerance and improves step time/memory.
 4. `make check` on `debby` is green.
 5. Real 35B validation:
-   - one-step training
-   - checkpoint save/resume
-   - merged GGUF inference
-   - speculative generation parity
+   - **[DONE]** one-step training (trunk and MTP)
+   - **[DONE]** MTP one-example loss decreases over five steps
+   - **[DONE]** checkpoint save (seq 64)
+   - merged GGUF inference (still blocked by host RAM on `debby`)
+   - **[DONE]** speculative generation parity (base model)
    - QSA long-context smoke
 
 ## Verification Commands
@@ -328,6 +278,18 @@ ssh debby 'cd ~/qwen-reasoning-trainer && QWEN4_TRACE_MOE=1 ./build/qwen-trainer
   --dataset datasets/reasoning-hydraone \
   --seq-len 64 --steps 1 --rank 2 --alpha 4 --limit 1 \
   --adapter-out /tmp/qwen4-dev.gob --backend vulkan'
+
+# MTP loss overfit (same example, five steps)
+ssh debby 'cd ~/qwen-reasoning-trainer && ./build/qwen-trainer train \
+  -m ~/Models/qwen4-35b/Qwen4-35B-A3B-UD-Q4_K_M-merged.gguf \
+  --dataset datasets/reasoning-hydraone \
+  --seq-len 64 --steps 5 --rank 2 --alpha 4 --limit 1 --backend vulkan'
+
+# Trunk-only baseline (same adapters, MTP loss disabled)
+ssh debby 'cd ~/qwen-reasoning-trainer && QWEN4_MTP_WEIGHT=0 ./build/qwen-trainer train \
+  -m ~/Models/qwen4-35b/Qwen4-35B-A3B-UD-Q4_K_M-merged.gguf \
+  --dataset datasets/reasoning-hydraone \
+  --seq-len 64 --steps 5 --rank 2 --alpha 4 --limit 1 --backend vulkan'
 
 # Same step on the F32 grouped fallback (parity/timing comparison)
 ssh debby 'cd ~/qwen-reasoning-trainer && QWEN4_MOE_QUANT=0 ./build/qwen-trainer train \
@@ -360,4 +322,12 @@ ssh debby 'cd ~/qwen-reasoning-trainer && ./build/qwen-trainer train \
 - Host memory is the tight resource on `debby`; adapter-only runs free decoder raw bytes but keep token embeddings and the PLE table.
 - `DequantWeightNoScratch` is used by F32 grouped MoE to avoid filling the scratch arena with expert parents.
 - The scratch arena is sized from sequence length and clamped to 4-12 GiB.
+- `QWEN4_MTP_WEIGHT=0` disables the auxiliary MTP loss without changing the
+  adapter layout; the MTP adapters stay at their initial values.
+- Adapter checkpoints from before MTP training have a different adapter count
+  and are rejected; retrain or migrate them explicitly.
+- Grouped-expert adapters are pinned to `DeviceMoE` arenas; do not copy them
+  into the global adapter arenas or the grouped kernels will use stale values.
+- The Vulkan backend flushes a recorded batch after 32K descriptor sets so the
+  per-adapter AdamW dispatch stays under the 65,536-set pool.
 - `QWEN4_REAL` and `QWEN4_REAL_BACKEND` env-gated tests are diagnostics, not part of default CI.

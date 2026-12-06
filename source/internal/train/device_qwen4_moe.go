@@ -168,6 +168,7 @@ func (d *DeviceMoE) Free() {
 	d.be.Free(d.gateExpsBase)
 	d.be.Free(d.upExpsBase)
 	d.be.Free(d.downExpsBase)
+	freeBufs(d.be, &d.gateA, &d.gateB, &d.upA, &d.upB, &d.downA, &d.downB)
 	d.sharedGate.Free()
 	d.sharedUp.Free()
 	d.sharedDown.Free()
@@ -199,6 +200,7 @@ func (d *DeviceMoE) release() {
 	free(d.uSG)
 	free(d.uSU)
 	free(d.uSD)
+	freeBufs(d.be, &d.pairExp, &d.pairStarts, &d.pairCounts)
 	d.x, d.sg, d.su, d.siluG, d.sact, d.sd, d.sgate, d.sgateN = nil, nil, nil, nil, nil, nil, nil, nil
 	d.shared, d.out, d.uSG, d.uSU, d.uSD = nil, nil, nil, nil, nil
 }

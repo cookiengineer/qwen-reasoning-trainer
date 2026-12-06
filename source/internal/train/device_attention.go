@@ -25,6 +25,10 @@ type devLin struct {
 	parent     *qwen38.Weight
 	expert     int
 	expertW    bool
+	// groupArena marks routed-expert adapters packed into a DeviceMoE group
+	// arena. They stay pinned to that arena so the grouped LoRA kernels and the
+	// optimizer see the same storage.
+	groupArena bool
 }
 
 func newDevLin(be compute.Backend, w *qwen38.Weight, loCfg LoRAConfig, seed uint64) (devLin, error) {

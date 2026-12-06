@@ -14,6 +14,19 @@ import (
 
 func tinyQwen4GGUF(t *testing.T) []byte {
 	t.Helper()
+	return tinyQwen4GGUFWith(t, false)
+}
+
+// tinyQwen4MTPGGUF is the tiny model with a trailing MTP block and nextn
+// tensors. It is used by the MTP training tests so the trunk-only tests keep
+// their existing adapter layout.
+func tinyQwen4MTPGGUF(t *testing.T) []byte {
+	t.Helper()
+	return tinyQwen4GGUFWith(t, true)
+}
+
+func tinyQwen4GGUFWith(t *testing.T, withMTP bool) []byte {
+	t.Helper()
 	const (
 		nEmbd   = 8
 		nHead   = 2
@@ -36,6 +49,10 @@ func tinyQwen4GGUF(t *testing.T) []byte {
 	convDim := 2*(dState*nGroup) + dInner
 	valueDim := dInner
 	headVDim := dInner / dtRank
+	nBlocks := 2
+	if withMTP {
+		nBlocks = 3
+	}
 
 	seed := uint32(12345)
 	randF := func(n int) []float32 {
@@ -94,7 +111,7 @@ func tinyQwen4GGUF(t *testing.T) []byte {
 	add("output_hc_up.weight", hcLR, hc*nEmbd)
 	add("per_layer_token_embd.weight", nEmbd, 16)
 
-	for il := 0; il < 2; il++ {
+	for il := 0; il < nBlocks; il++ {
 		p := func(s string) string { return "blk." + string(rune('0'+il)) + "." + s }
 		norm(p("hc_attn_norm.weight"), hc*nEmbd)
 		norm(p("hc_ffn_norm.weight"), hc*nEmbd)
@@ -132,11 +149,22 @@ func tinyQwen4GGUF(t *testing.T) []byte {
 			add(p("attn_output.weight"), nHead*headDim, nEmbd)
 			norm(p("attn_q_norm.weight"), headDim)
 			norm(p("attn_k_norm.weight"), headDim)
-			add(p("indexer.q_proj.weight"), nEmbd, 1*2)
-			add(p("indexer.k_proj.weight"), nEmbd, 2)
-			norm(p("indexer.q_norm.weight"), 2)
-			norm(p("indexer.k_norm.weight"), 2)
+			if il == 1 {
+				add(p("indexer.q_proj.weight"), nEmbd, 1*2)
+				add(p("indexer.k_proj.weight"), nEmbd, 2)
+				norm(p("indexer.q_norm.weight"), 2)
+				norm(p("indexer.k_norm.weight"), 2)
+			}
 		}
+	}
+	if withMTP {
+		p := "blk.2.nextn."
+		norm(p+"enorm.weight", nEmbd)
+		norm(p+"hnorm.weight", hc*nEmbd)
+		add(p+"eh_proj.weight", 2*nEmbd, nEmbd)
+		norm(p+"hc_head_norm.weight", hc*nEmbd)
+		add(p+"hc_head_down.weight", hc*nEmbd, hcLR)
+		add(p+"hc_head_up.weight", hcLR, hc*nEmbd)
 	}
 
 	u64arr := func(vals ...uint64) gguf.Value {
@@ -164,9 +192,15 @@ func tinyQwen4GGUF(t *testing.T) []byte {
 	for i := range toks {
 		toks[i] = string(rune('a' + i))
 	}
+	compress := []uint32{0, 2}
+	recurrent := []bool{true, false}
+	if withMTP {
+		compress = append(compress, 0)
+		recurrent = append(recurrent, false)
+	}
 	kvs := []gguf.KV{
 		{Key: "general.architecture", Value: gguf.StringValue("qwen4exp")},
-		{Key: "qwen4exp.block_count", Value: gguf.Uint32Value(2)},
+		{Key: "qwen4exp.block_count", Value: gguf.Uint32Value(uint32(nBlocks))},
 		{Key: "qwen4exp.embedding_length", Value: gguf.Uint32Value(nEmbd)},
 		{Key: "qwen4exp.feed_forward_length", Value: gguf.Uint32Value(0)},
 		{Key: "qwen4exp.attention.head_count", Value: gguf.Uint32Value(nHead)},
@@ -192,8 +226,8 @@ func tinyQwen4GGUF(t *testing.T) []byte {
 		{Key: "qwen4exp.attention.indexer.head_count", Value: gguf.Uint32Value(1)},
 		{Key: "qwen4exp.attention.indexer.key_length", Value: gguf.Uint32Value(2)},
 		{Key: "qwen4exp.attention.indexer.top_k", Value: gguf.Uint32Value(4)},
-		{Key: "qwen4exp.attention.compress_ratios", Value: u32arr(0, 2)},
-		{Key: "qwen4exp.attention.recurrent_layers", Value: boolArr(true, false)},
+		{Key: "qwen4exp.attention.compress_ratios", Value: u32arr(compress...)},
+		{Key: "qwen4exp.attention.recurrent_layers", Value: boolArr(recurrent...)},
 		{Key: "qwen4exp.ple.layers", Value: u32arr(0)},
 		{Key: "qwen4exp.ple.ngram_size", Value: gguf.Uint32Value(2)},
 		{Key: "qwen4exp.ple.heads_per_ngram", Value: gguf.Uint32Value(1)},
@@ -205,6 +239,9 @@ func tinyQwen4GGUF(t *testing.T) []byte {
 		{Key: "qwen4exp.ple.head_vocab_sizes", Value: u64arr(16)},
 		{Key: "qwen4exp.ple.layer_multipliers", Value: u64arr(1, 1)},
 		{Key: "tokenizer.ggml.tokens", Value: gguf.StringArray(toks)},
+	}
+	if withMTP {
+		kvs = append(kvs, gguf.KV{Key: "qwen4exp.nextn_predict_layers", Value: gguf.Uint32Value(1)})
 	}
 	buf, err := gguf.Encode(kvs, tensors)
 	if err != nil {
