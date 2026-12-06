@@ -241,9 +241,15 @@ Phase 4 device chunking is complete for forward and backward attention:
 - `ForwardBackwardChunkedRange` processes `[start,end)` at graph-chunk
   boundaries with the full example's loss denominator, so prefix/suffix chunks
   can be accumulated into one result
+- `QWEN4_CHUNK_STREAM=1` enables the long-context streaming trainer: one
+  optimizer step per `accum` graph chunks, temporary chunk gradients merged
+  across chunks, and `<resume>.chunk` checkpoints storing state plus the next
+  example/offset
+- the CLI writes the device checkpoint first and the chunk checkpoint second;
+  resume ignores a chunk file whose step does not match the device checkpoint
 
-Next: wire chunk-granular resume into the CLI trainer, the parallel 1M top-k,
-device selection packing and the two-level hierarchy.
+Next: the parallel 1M top-k, device selection packing and the two-level
+hierarchy.
 
 ### Target Design
 

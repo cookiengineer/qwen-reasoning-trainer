@@ -15,13 +15,22 @@ import (
 
 // qwen4ChunkStateVersion is bumped whenever the chunk-state layout changes.
 const (
-	qwen4ChunkStateMagic   = "QWCHNK1\n"
-	qwen4ChunkStateVersion = 1
+	qwen4ChunkStateMagic      = "QWCHNK1\n"
+	qwen4ChunkStateVersion    = 1
+	qwen4ChunkTrainingMagic   = "QWCHKT1\n"
+	qwen4ChunkTrainingVersion = 1
 
 	chunkKindNone = 0
 	chunkKindAttn = 1
 	chunkKindGDN  = 2
 )
+
+// ChunkTrainMeta is the token position at a chunk-granular training checkpoint.
+type ChunkTrainMeta struct {
+	Step    int
+	Example int
+	Offset  int
+}
 
 // chunkStateWriter serialises chunk state without building a host copy of the
 // whole model state. Every tensor is uploaded/downloaded one at a time.
@@ -261,21 +270,13 @@ func saveChunkPLE(w *chunkStateWriter, d *DevicePLE) {
 	w.f32s(d.convHist)
 }
 
-// SaveChunkState streams the current chunk state to path. The state is only
-// meaningful at a graph-chunk boundary (all attention caches have the same
-// length), which is exactly where the chunked trainer checkpoints.
-func (m *DeviceQwen4Model) SaveChunkState(path string) error {
+// writeChunkStateBody writes the sequence length, layer table and all state
+// records. It is shared by plain state files and training checkpoints.
+func (m *DeviceQwen4Model) writeChunkStateBody(w *chunkStateWriter) error {
 	seq, err := m.chunkSeqLen()
 	if err != nil {
 		return err
 	}
-	aw, err := fsutil.Create(path)
-	if err != nil {
-		return err
-	}
-	w := &chunkStateWriter{w: aw}
-	w.bytes([]byte(qwen4ChunkStateMagic))
-	w.u32(qwen4ChunkStateVersion)
 	w.u32(uint32(seq))
 	w.u32(uint32(len(m.layers)))
 	hasMTP := 0
@@ -305,16 +306,50 @@ func (m *DeviceQwen4Model) SaveChunkState(path string) error {
 			w.u32(0)
 		}
 		if w.err != nil {
-			aw.Abort()
 			return w.err
 		}
 	}
 	if m.mtp != nil {
 		saveChunkAttention(w, m.mtp.attn)
 	}
-	if w.err != nil {
+	return w.err
+}
+
+// SaveChunkState streams the current chunk state to path. The state is only
+// meaningful at a graph-chunk boundary (all attention caches have the same
+// length), which is exactly where the chunked trainer checkpoints.
+func (m *DeviceQwen4Model) SaveChunkState(path string) error {
+	aw, err := fsutil.Create(path)
+	if err != nil {
+		return err
+	}
+	w := &chunkStateWriter{w: aw}
+	w.bytes([]byte(qwen4ChunkStateMagic))
+	w.u32(qwen4ChunkStateVersion)
+	if err := m.writeChunkStateBody(w); err != nil {
 		aw.Abort()
-		return w.err
+		return err
+	}
+	return aw.Commit()
+}
+
+// SaveChunkCheckpoint writes chunk state together with the stream-training
+// position. The paired device checkpoint (adapters and optimizer) supplies the
+// step counter; this file supplies the in-example resume offset.
+func (m *DeviceQwen4Model) SaveChunkCheckpoint(path string, meta ChunkTrainMeta) error {
+	aw, err := fsutil.Create(path)
+	if err != nil {
+		return err
+	}
+	w := &chunkStateWriter{w: aw}
+	w.bytes([]byte(qwen4ChunkTrainingMagic))
+	w.u32(qwen4ChunkTrainingVersion)
+	w.u32(uint32(meta.Step))
+	w.u32(uint32(meta.Example))
+	w.u32(uint32(meta.Offset))
+	if err := m.writeChunkStateBody(w); err != nil {
+		aw.Abort()
+		return err
 	}
 	return aw.Commit()
 }
@@ -456,6 +491,79 @@ func loadChunkPLE(r *chunkStateReader, d *DevicePLE) error {
 	return nil
 }
 
+// readChunkStateBody restores the sequence/ layer table written by
+// writeChunkStateBody and returns the saved prefix length.
+func (m *DeviceQwen4Model) readChunkStateBody(r *chunkStateReader, maxSeq int) (int, error) {
+	seq := int(r.u32())
+	nLayers := int(r.u32())
+	hasMTP := r.u32() == 1
+	if r.err != nil {
+		return 0, r.err
+	}
+	if nLayers != len(m.layers) {
+		return 0, fmt.Errorf("train: chunk state has %d layers, model has %d", nLayers, len(m.layers))
+	}
+	if maxSeq > 0 && maxSeq < seq {
+		return 0, fmt.Errorf("train: chunk state prefix %d exceeds max sequence %d", seq, maxSeq)
+	}
+	for i, l := range m.layers {
+		kind := int(r.u32())
+		if r.err != nil {
+			return 0, r.err
+		}
+		switch kind {
+		case chunkKindAttn:
+			if l.attn == nil {
+				return 0, fmt.Errorf("train: chunk state layer %d is attention, model is not", i)
+			}
+			if err := loadChunkAttention(r, l.attn, m.graphT, maxSeq); err != nil {
+				return 0, fmt.Errorf("train: layer %d attention state: %w", i, err)
+			}
+		case chunkKindGDN:
+			if l.gdn == nil {
+				return 0, fmt.Errorf("train: chunk state layer %d is GDN, model is not", i)
+			}
+			if err := loadChunkGDN(r, l.gdn); err != nil {
+				return 0, fmt.Errorf("train: layer %d GDN state: %w", i, err)
+			}
+		case chunkKindNone:
+			if l.attn != nil || l.gdn != nil {
+				return 0, fmt.Errorf("train: chunk state layer %d is empty, model is not", i)
+			}
+		default:
+			return 0, fmt.Errorf("train: unknown chunk layer kind %d", kind)
+		}
+		hasPLE := r.u32() == 1
+		if hasPLE {
+			if l.ple == nil {
+				return 0, fmt.Errorf("train: chunk state layer %d has PLE state, model does not", i)
+			}
+			if err := loadChunkPLE(r, l.ple); err != nil {
+				return 0, fmt.Errorf("train: layer %d PLE state: %w", i, err)
+			}
+		} else if l.ple != nil {
+			return 0, fmt.Errorf("train: chunk state layer %d is missing PLE state", i)
+		}
+		if r.err != nil {
+			return 0, r.err
+		}
+	}
+	if hasMTP {
+		if m.mtp == nil || m.mtp.attn == nil {
+			return 0, fmt.Errorf("train: chunk state has MTP, model does not")
+		}
+		if err := loadChunkAttention(r, m.mtp.attn, m.graphT, maxSeq); err != nil {
+			return 0, fmt.Errorf("train: MTP attention state: %w", err)
+		}
+	} else if m.mtp != nil {
+		return 0, fmt.Errorf("train: model has MTP but chunk state does not")
+	}
+	if r.err != nil {
+		return 0, r.err
+	}
+	return seq, nil
+}
+
 // LoadChunkState restores a state saved by SaveChunkState. maxSeq optionally
 // reserves the full sequence length so the KV cache and QSA pool do not have to
 // grow (and reset) mid-continuation. Pass 0 to use the saved prefix length.
@@ -464,14 +572,27 @@ func (m *DeviceQwen4Model) LoadChunkState(path string) error {
 }
 
 // LoadChunkStateFor restores chunk state and reserves capacity for maxSeq
-// tokens. The model must have chunked training enabled.
+// tokens. The saved prefix is also used as the automatic ForwardBackward resume
+// offset. The model must have chunked training enabled.
 func (m *DeviceQwen4Model) LoadChunkStateFor(path string, maxSeq int) error {
 	if m.ChunkSize <= 0 {
 		return fmt.Errorf("train: chunked training is disabled")
 	}
-	f, err := os.Open(path)
+	seq, err := m.loadChunkStateHeader(path, maxSeq)
 	if err != nil {
 		return err
+	}
+	m.chunkResumeAt = seq
+	return nil
+}
+
+func (m *DeviceQwen4Model) loadChunkStateHeader(path string, maxSeq int) (int, error) {
+	if m.ChunkSize <= 0 {
+		return 0, fmt.Errorf("train: chunked training is disabled")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
 	}
 	defer f.Close()
 	br := bufio.NewReaderSize(f, 4<<20)
@@ -479,82 +600,54 @@ func (m *DeviceQwen4Model) LoadChunkStateFor(path string, maxSeq int) error {
 	magic := make([]byte, len(qwen4ChunkStateMagic))
 	r.read(magic)
 	if r.err != nil {
-		return r.err
+		return 0, r.err
 	}
 	if string(magic) != qwen4ChunkStateMagic {
-		return fmt.Errorf("train: not a Qwen4 chunk state file")
+		return 0, fmt.Errorf("train: not a Qwen4 chunk state file")
 	}
 	version := r.u32()
-	seq := int(r.u32())
-	nLayers := int(r.u32())
-	hasMTP := r.u32() == 1
 	if r.err != nil {
-		return r.err
+		return 0, r.err
 	}
 	if version != qwen4ChunkStateVersion {
-		return fmt.Errorf("train: unknown chunk state version %d (want %d)", version, qwen4ChunkStateVersion)
+		return 0, fmt.Errorf("train: unknown chunk state version %d (want %d)", version, qwen4ChunkStateVersion)
 	}
-	if nLayers != len(m.layers) {
-		return fmt.Errorf("train: chunk state has %d layers, model has %d", nLayers, len(m.layers))
+	return m.readChunkStateBody(r, maxSeq)
+}
+
+// LoadChunkCheckpointFor restores a combined state/position checkpoint written
+// by SaveChunkCheckpoint. It does not install the automatic ForwardBackward
+// resume offset; long-context streaming uses the returned metadata explicitly.
+func (m *DeviceQwen4Model) LoadChunkCheckpointFor(path string, maxSeq int) (ChunkTrainMeta, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return ChunkTrainMeta{}, err
 	}
-	if maxSeq > 0 && maxSeq < seq {
-		return fmt.Errorf("train: chunk state prefix %d exceeds max sequence %d", seq, maxSeq)
+	defer f.Close()
+	br := bufio.NewReaderSize(f, 4<<20)
+	r := &chunkStateReader{r: br}
+	magic := make([]byte, len(qwen4ChunkTrainingMagic))
+	r.read(magic)
+	if r.err != nil {
+		return ChunkTrainMeta{}, r.err
 	}
-	for i, l := range m.layers {
-		kind := int(r.u32())
-		if r.err != nil {
-			return r.err
-		}
-		switch kind {
-		case chunkKindAttn:
-			if l.attn == nil {
-				return fmt.Errorf("train: chunk state layer %d is attention, model is not", i)
-			}
-			if err := loadChunkAttention(r, l.attn, m.graphT, maxSeq); err != nil {
-				return fmt.Errorf("train: layer %d attention state: %w", i, err)
-			}
-		case chunkKindGDN:
-			if l.gdn == nil {
-				return fmt.Errorf("train: chunk state layer %d is GDN, model is not", i)
-			}
-			if err := loadChunkGDN(r, l.gdn); err != nil {
-				return fmt.Errorf("train: layer %d GDN state: %w", i, err)
-			}
-		case chunkKindNone:
-			if l.attn != nil || l.gdn != nil {
-				return fmt.Errorf("train: chunk state layer %d is empty, model is not", i)
-			}
-		default:
-			return fmt.Errorf("train: unknown chunk layer kind %d", kind)
-		}
-		hasPLE := r.u32() == 1
-		if hasPLE {
-			if l.ple == nil {
-				return fmt.Errorf("train: chunk state layer %d has PLE state, model does not", i)
-			}
-			if err := loadChunkPLE(r, l.ple); err != nil {
-				return fmt.Errorf("train: layer %d PLE state: %w", i, err)
-			}
-		} else if l.ple != nil {
-			return fmt.Errorf("train: chunk state layer %d is missing PLE state", i)
-		}
-		if r.err != nil {
-			return r.err
-		}
+	if string(magic) != qwen4ChunkTrainingMagic {
+		return ChunkTrainMeta{}, fmt.Errorf("train: not a Qwen4 chunk training file")
 	}
-	if hasMTP {
-		if m.mtp == nil || m.mtp.attn == nil {
-			return fmt.Errorf("train: chunk state has MTP, model does not")
-		}
-		if err := loadChunkAttention(r, m.mtp.attn, m.graphT, maxSeq); err != nil {
-			return fmt.Errorf("train: MTP attention state: %w", err)
-		}
-	} else if m.mtp != nil {
-		return fmt.Errorf("train: model has MTP but chunk state does not")
+	version := r.u32()
+	meta := ChunkTrainMeta{
+		Step:    int(r.u32()),
+		Example: int(r.u32()),
+		Offset:  int(r.u32()),
 	}
 	if r.err != nil {
-		return r.err
+		return ChunkTrainMeta{}, r.err
 	}
-	m.chunkResumeAt = seq
-	return nil
+	if version != qwen4ChunkTrainingVersion {
+		return ChunkTrainMeta{}, fmt.Errorf("train: unknown chunk training version %d (want %d)", version, qwen4ChunkTrainingVersion)
+	}
+	if _, err := m.readChunkStateBody(r, maxSeq); err != nil {
+		return ChunkTrainMeta{}, err
+	}
+	return meta, nil
 }

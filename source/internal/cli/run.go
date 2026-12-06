@@ -1655,6 +1655,7 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 		return 1
 	}
 	graphT := T
+	stream := false
 	if v := os.Getenv("QWEN4_CHUNK"); v != "" {
 		n, perr := strconv.Atoi(v)
 		if perr != nil || n < 0 {
@@ -1681,7 +1682,11 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 			fmt.Fprintln(stderr, "error:", err)
 			return 1
 		}
+		stream = os.Getenv("QWEN4_CHUNK_STREAM") == "1"
 		fmt.Fprintf(stderr, "chunked training enabled: %d-token chunks over %d-token examples\n", graphT, T)
+		if stream {
+			fmt.Fprintf(stderr, "chunk stream mode: %d chunk(s) per optimizer step, resumable at chunk boundaries\n", o.accum)
+		}
 		if o.checkpoint {
 			fmt.Fprintln(stderr, "note: activation checkpointing is disabled in chunked training")
 		}
@@ -1755,9 +1760,32 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 		}
 	}
 
+	resumeExample, resumeOffset := -1, 0
+	if stream && o.resume != "" {
+		chunkPath := o.resume + ".chunk"
+		if _, statErr := os.Stat(chunkPath); statErr == nil {
+			meta, err := dm.LoadChunkCheckpointFor(chunkPath, T)
+			if err != nil {
+				fmt.Fprintln(stderr, "error: chunk resume:", err)
+				return 1
+			}
+			if meta.Step != startStep {
+				fmt.Fprintf(stderr, "note: ignoring chunk checkpoint at step %d (device checkpoint is step %d)\n", meta.Step, startStep)
+			} else if meta.Example < 0 || meta.Example >= len(data) {
+				fmt.Fprintf(stderr, "note: ignoring chunk checkpoint with example %d\n", meta.Example)
+			} else {
+				resumeExample, resumeOffset = meta.Example, meta.Offset
+				fmt.Fprintf(stderr, "resuming chunk state at example %d, offset %d\n", resumeExample, resumeOffset)
+			}
+		}
+	}
+
 	tr := &train.DeviceQwen4Trainer{
 		Model: dm, Opt: opt,
-		Cfg: train.DeviceTrainerConfig{Steps: o.steps, StartStep: startStep, Accum: o.accum, MaxGradNorm: float32(o.maxGrad)},
+		Cfg: train.DeviceTrainerConfig{
+			Steps: o.steps, StartStep: startStep, Accum: o.accum, MaxGradNorm: float32(o.maxGrad),
+			ChunkStream: stream, ResumeExample: resumeExample, ResumeOffset: resumeOffset,
+		},
 	}
 	sched := train.CosineSchedule(float32(o.lr), float32(o.lr)*0.1, o.warmup, o.steps)
 
@@ -1793,6 +1821,12 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 			if err := dm.SaveDeviceState(o.resume, opt); err != nil {
 				fmt.Fprintf(stderr, "warning: checkpoint save failed: %v\n", err)
 			} else {
+				if stream {
+					meta := train.ChunkTrainMeta{Step: step + 1, Example: tr.ChunkExample(), Offset: tr.ChunkOffset()}
+					if err := dm.SaveChunkCheckpoint(o.resume+".chunk", meta); err != nil {
+						fmt.Fprintf(stderr, "warning: chunk checkpoint save failed: %v\n", err)
+					}
+				}
 				st.CheckpointDone++
 				if cfg.LogLevel != "quiet" {
 					fmt.Fprintf(stderr, "checkpoint saved at step %d\n", step+1)

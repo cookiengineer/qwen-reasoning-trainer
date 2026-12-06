@@ -727,3 +727,136 @@ func TestDeviceQwen4ChunkStatePartialGroup(t *testing.T) {
 		})
 	}
 }
+
+func TestDeviceQwen4TrainerChunkStreamResume(t *testing.T) {
+	backends := []struct {
+		name string
+		open func() (compute.Backend, error)
+	}{
+		{"cpu", func() (compute.Backend, error) { return cpu.New(), nil }},
+		{"vulkan", func() (compute.Backend, error) { return vulkan.New() }},
+	}
+	const T, chunk = 18, 6
+	data := make([]Example, 2)
+	for e := range data {
+		data[e].Tokens = make([]int32, T)
+		data[e].LossMask = make([]bool, T)
+		for i := 0; i < T; i++ {
+			data[e].Tokens[i] = int32((e+i)%7 + 1)
+			data[e].LossMask[i] = true
+		}
+	}
+	sched := func(int) float32 { return 0.01 }
+	for _, bc := range backends {
+		t.Run(bc.name, func(t *testing.T) {
+			be, err := bc.open()
+			if err != nil {
+				t.Skipf("%s unavailable: %v", bc.name, err)
+			}
+			defer be.Close()
+			cfg, w := tinyQwen4Weights(t)
+			lo := Qwen4LoRA()
+			lo.Rank = 16
+			lo.Alpha = 32
+			newModel := func() *DeviceQwen4Model {
+				m, err := NewDeviceQwen4Model(be, cfg, w, chunk, lo, 13)
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.SetQSA(false)
+				if err := m.SetChunkSize(chunk); err != nil {
+					t.Fatal(err)
+				}
+				return m
+			}
+			newOpt := func(m *DeviceQwen4Model) *DeviceAdamW {
+				opt, err := NewDeviceAdamW(be, DefaultAdamW(0.01), m.AdapterLins())
+				if err != nil {
+					t.Fatal(err)
+				}
+				return opt
+			}
+
+			// Uninterrupted two-step run.
+			a := newModel()
+			trA := &DeviceQwen4Trainer{Model: a, Opt: newOpt(a), Cfg: DeviceTrainerConfig{Steps: 2, Accum: 2, ChunkStream: true}}
+			histA, err := trA.Run(data, sched, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(histA) != 2 {
+				t.Fatalf("uninterrupted history %v", histA)
+			}
+			a.SyncAdapters()
+			paramsA := a.Params()
+			a.Free()
+
+			// Run one step, then save device + chunk checkpoints.
+			b := newModel()
+			optB := newOpt(b)
+			path := filepath.Join(t.TempDir(), "train.ckpt")
+			trB := &DeviceQwen4Trainer{Model: b, Opt: optB, Cfg: DeviceTrainerConfig{Steps: 1, Accum: 2, ChunkStream: true}}
+			histB, err := trB.Run(data, sched, func(step int, loss float32) {
+				if err := b.SaveDeviceState(path, optB); err != nil {
+					t.Fatalf("save device: %v", err)
+				}
+				meta := ChunkTrainMeta{Step: step + 1, Example: trB.ChunkExample(), Offset: trB.ChunkOffset()}
+				if err := b.SaveChunkCheckpoint(path+".chunk", meta); err != nil {
+					t.Fatalf("save chunk: %v", err)
+				}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if math.Abs(float64(histA[0]-histB[0])) > 1e-4*math.Max(1, math.Abs(float64(histA[0]))) {
+				t.Fatalf("first step loss %g != %g", histB[0], histA[0])
+			}
+			b.Free()
+
+			// Resume from the saved chunk boundary and finish the second step.
+			c := newModel()
+			optC := newOpt(c)
+			start, err := c.LoadDeviceState(path, optC)
+			if err != nil {
+				t.Fatal(err)
+			}
+			meta, err := c.LoadChunkCheckpointFor(path+".chunk", T)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if meta.Step != start {
+				t.Fatalf("chunk step %d != device step %d", meta.Step, start)
+			}
+			trC := &DeviceQwen4Trainer{
+				Model: c, Opt: optC,
+				Cfg: DeviceTrainerConfig{
+					Steps: 2, StartStep: start, Accum: 2, ChunkStream: true,
+					ResumeExample: meta.Example, ResumeOffset: meta.Offset,
+				},
+			}
+			histC, err := trC.Run(data, sched, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(histC) != 1 {
+				t.Fatalf("resumed history %v", histC)
+			}
+			if math.Abs(float64(histA[1]-histC[0])) > 1e-4*math.Max(1, math.Abs(float64(histA[1]))) {
+				t.Fatalf("resumed loss %g != uninterrupted %g", histC[0], histA[1])
+			}
+			c.SyncAdapters()
+			paramsC := c.Params()
+			c.Free()
+			if len(paramsA) != len(paramsC) {
+				t.Fatalf("param count %d != %d", len(paramsC), len(paramsA))
+			}
+			for i := range paramsA {
+				for j := range paramsA[i].F32 {
+					if math.Abs(float64(paramsA[i].F32[j]-paramsC[i].F32[j])) > 1e-4*math.Max(1, math.Abs(float64(paramsA[i].F32[j]))) {
+						t.Fatalf("param %d [%d]: resumed %g != uninterrupted %g", i, j, paramsC[i].F32[j], paramsA[i].F32[j])
+					}
+				}
+			}
+		})
+	}
+}

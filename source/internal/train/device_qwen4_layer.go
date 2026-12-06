@@ -1266,14 +1266,21 @@ func (m *DeviceQwen4Model) ForwardBackwardChunkedAt(tokens, targets, positions [
 // gradients are weighted against the whole example's target count, so prefix
 // and suffix ranges can be accumulated into one full-example result.
 func (m *DeviceQwen4Model) ForwardBackwardChunkedRange(tokens, targets, positions []int32, start, end int) (float32, []*qwen4LayerGrads, *qwen4MTPGrads, error) {
-	return m.forwardBackwardChunkedRange(tokens, targets, positions, start, end)
+	return m.forwardBackwardChunkedRange(tokens, targets, positions, start, end, false)
 }
 
 func (m *DeviceQwen4Model) forwardBackwardChunkedAt(tokens, targets, positions []int32, start int) (float32, []*qwen4LayerGrads, *qwen4MTPGrads, error) {
-	return m.forwardBackwardChunkedRange(tokens, targets, positions, start, len(tokens))
+	return m.forwardBackwardChunkedRange(tokens, targets, positions, start, len(tokens), false)
 }
 
-func (m *DeviceQwen4Model) forwardBackwardChunkedRange(tokens, targets, positions []int32, start, end int) (float32, []*qwen4LayerGrads, *qwen4MTPGrads, error) {
+// ForwardBackwardChunkStep runs exactly one graph-sized (or final partial)
+// chunk with a chunk-local loss denominator. It is used by long-context
+// streaming training, where each chunk is a microstep.
+func (m *DeviceQwen4Model) ForwardBackwardChunkStep(tokens, targets, positions []int32, start, end int) (float32, []*qwen4LayerGrads, *qwen4MTPGrads, error) {
+	return m.forwardBackwardChunkedRange(tokens, targets, positions, start, end, true)
+}
+
+func (m *DeviceQwen4Model) forwardBackwardChunkedRange(tokens, targets, positions []int32, start, end int, chunkLocal bool) (float32, []*qwen4LayerGrads, *qwen4MTPGrads, error) {
 	if m.ChunkSize <= 0 {
 		return 0, nil, nil, fmt.Errorf("train: chunked training is disabled")
 	}
@@ -1285,6 +1292,9 @@ func (m *DeviceQwen4Model) forwardBackwardChunkedRange(tokens, targets, position
 	}
 	if (start > 0 && start%m.graphT != 0) || (end < len(tokens) && end%m.graphT != 0) {
 		return 0, nil, nil, fmt.Errorf("train: chunk range %d..%d is not on graph-chunk boundaries", start, end)
+	}
+	if chunkLocal && end-start > m.graphT {
+		return 0, nil, nil, fmt.Errorf("train: chunk step %d..%d exceeds graph size %d", start, end, m.graphT)
 	}
 	if len(positions) != len(tokens) {
 		if positions != nil {
@@ -1310,6 +1320,9 @@ func (m *DeviceQwen4Model) forwardBackwardChunkedRange(tokens, targets, position
 	}
 	size := m.graphT
 	total := countTargets(targets)
+	if chunkLocal {
+		total = countTargets(targets[start:end])
+	}
 	savedCP, savedStage := m.Checkpoint, m.StageGrads
 	m.Checkpoint = false // recompute would replay stateful blocks
 	m.StageGrads = false

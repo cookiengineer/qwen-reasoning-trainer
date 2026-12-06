@@ -203,7 +203,15 @@ MTP attention cache. Pass the full sequence length to `LoadChunkStateFor` so
 the KV/QSA buffers are reserved and do not grow mid-continuation. The restored
 offset is used automatically by the next `ForwardBackward`, and
 `ForwardBackwardChunkedRange` can process individual `[start,end)` ranges at
-chunk boundaries while keeping the full-example loss denominator. Device-side
+chunk boundaries while keeping the full-example loss denominator.
+
+`QWEN4_CHUNK_STREAM=1` selects the long-context streaming trainer. It processes
+graph-sized chunks as microsteps and performs one optimizer step per `accum`
+chunks, carrying chunk state across steps. With `--resume` and `--save-every`,
+each checkpoint also writes `<resume>.chunk` (state plus the next example and
+token offset); resuming restores both files and continues at the saved chunk
+boundary. The chunk file is written after the device checkpoint, so if the
+process dies between the two the older chunk file is ignored. Device-side
 selection packing and the parallel 1M top-k remain.
 
 ### MTP / speculative decoding

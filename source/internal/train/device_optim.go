@@ -328,6 +328,13 @@ type DeviceTrainerConfig struct {
 	Accum       int
 	MaxGradNorm float32
 	LogEvery    int
+
+	// Long-context streaming mode: Accum counts graph-sized chunks per
+	// optimizer step instead of examples. ResumeExample/ResumeOffset continue
+	// a partially processed example after loading a chunk checkpoint.
+	ChunkStream   bool
+	ResumeExample int
+	ResumeOffset  int
 }
 
 // DeviceTrainer drives a DeviceModel with a device-resident DeviceAdamW.
