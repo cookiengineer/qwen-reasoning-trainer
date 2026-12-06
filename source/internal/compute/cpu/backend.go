@@ -1245,3 +1245,30 @@ func (b *Backend) CrossEntropy(logits compute.Buffer, targets []int32, ignoreInd
 	loss.F32[0] = float32(total * inv)
 	return wrap(loss), wrap(dLogits), nil
 }
+
+// WeightView implements compute.WeightViewBackend.
+func (b *Backend) WeightView(w compute.Buffer, byteOffset int64, dims []int) (compute.Buffer, error) {
+	n := 1
+	for _, d := range dims {
+		n *= d
+	}
+	if wb, ok := w.(*weightBuffer); ok {
+		size, err := wb.typ.Size(int64(n))
+		if err != nil {
+			return nil, err
+		}
+		if byteOffset < 0 || byteOffset+size > int64(len(wb.raw)) {
+			return nil, compute.ErrShape
+		}
+		return &weightBuffer{typ: wb.typ, dims: append([]int(nil), dims...), raw: wb.raw[byteOffset : byteOffset+size]}, nil
+	}
+	t, err := tensor(w)
+	if err != nil {
+		return nil, err
+	}
+	if byteOffset < 0 || byteOffset%4 != 0 || byteOffset+int64(n)*4 > int64(len(t.F32))*4 {
+		return nil, compute.ErrShape
+	}
+	off := byteOffset / 4
+	return wrap(&compute.Tensor{Dims: append([]int(nil), dims...), Type: t.Type, F32: t.F32[off : off+int64(n)]}), nil
+}

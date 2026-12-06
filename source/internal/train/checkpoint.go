@@ -282,22 +282,27 @@ func (m *DeviceModel) PushAdapters() error {
 // memory.
 func (m *DeviceModel) SaveDeviceState(path string, opt *DeviceAdamW) error {
 	if err := m.SyncAdapters(); err != nil {
-		return err
+		return fmt.Errorf("sync adapters: %w", err)
 	}
 	params := m.Params()
 	st, err := newCheckpointStream(path, opt.StepCount(), len(params), 4*len(opt.order))
 	if err != nil {
 		return err
 	}
-	for _, t := range params {
+	for i, t := range params {
 		if err := st.WriteTensor(t); err != nil {
 			st.Abort()
-			return err
+			return fmt.Errorf("param %d: %w", i, err)
 		}
 	}
-	if err := opt.ForEachMoment(st.WriteTensor); err != nil {
+	if err := opt.ForEachMoment(func(t *compute.Tensor) error {
+		if err := st.WriteTensor(t); err != nil {
+			return fmt.Errorf("moment: %w", err)
+		}
+		return nil
+	}); err != nil {
 		st.Abort()
-		return err
+		return fmt.Errorf("moments: %w", err)
 	}
 	return st.Commit()
 }

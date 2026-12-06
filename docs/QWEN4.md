@@ -113,9 +113,16 @@ because the resident blocks preallocate fixed shapes. Use `--device=false` (or
 A real 35B one-step smoke completed with 30,940 adapters (all routed experts),
 loss 5.5218, and a 692 MB adapter checkpoint on the host graph. The device
 graph has an end-to-end parity test against the host graph on the tiny model,
-including every routed-expert adapter gradient. Remaining Qwen4 work is the
-device-resident QSA state for long-context training and MTP/speculative
-decoding.
+including every routed-expert adapter gradient, plus checkpoint-resume and
+merged-override parity tests.
+
+A single real 35B device layer forwards in ~0.2 s and backwards in ~0.5 s in
+isolation, but the current per-expert dispatch path degrades after roughly 27
+trunk layers in a full-model run: RADV spends minutes in allocation/fence
+syscalls even though the GPU is idle. Grouped expert GEMV/GEMM kernels and a
+device memory arena are the next performance milestone. The device-resident QSA
+state for long-context training and MTP/speculative decoding remain open as
+well.
 
 ## Verification
 

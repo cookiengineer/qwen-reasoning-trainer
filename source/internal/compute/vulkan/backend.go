@@ -414,6 +414,31 @@ func (b *Backend) MatMul(a, c compute.Buffer) (compute.Buffer, error) {
 	return out, nil
 }
 
+// WeightView implements compute.WeightViewBackend.
+func (b *Backend) WeightView(w compute.Buffer, byteOffset int64, dims []int) (compute.Buffer, error) {
+	src, err := asBuffer(w)
+	if err != nil {
+		return nil, err
+	}
+	n := 1
+	for _, d := range dims {
+		n *= d
+	}
+	size, err := src.typ.Size(int64(n))
+	if err != nil {
+		return nil, err
+	}
+	if byteOffset < 0 || byteOffset%256 != 0 || uint64(byteOffset)+uint64(size) > src.size {
+		return nil, compute.ErrShape
+	}
+	return &buffer{
+		b: b, buf: src.buf, mem: src.mem, mapped: src.mapped,
+		hostVisible: src.hostVisible, usage: src.usage, staging: src.staging,
+		scopeIdx: -1, size: uint64(size), offset: src.offset + uint64(byteOffset),
+		dims: append([]int(nil), dims...), typ: src.typ, shared: true,
+	}, nil
+}
+
 // MatMulTranspose implements compute.Backend.
 func (b *Backend) MatMulTranspose(w, x compute.Buffer) (compute.Buffer, error) {
 	wb, err := asBuffer(w)

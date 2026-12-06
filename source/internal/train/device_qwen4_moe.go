@@ -6,6 +6,7 @@ import (
 	"sort"
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen38"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen4"
 )
 
@@ -38,7 +39,10 @@ type DeviceMoE struct {
 
 	router, sharedInp                compute.Buffer
 	sharedGate, sharedUp, sharedDown devLin
-	gateExps, upExps, downExps       []devLin
+	// One uploaded parent per stacked expert tensor; per-expert base weights
+	// are shared views into these buffers.
+	gateExpsBase, upExpsBase, downExpsBase compute.Buffer
+	gateExps, upExps, downExps             []devLin
 
 	routes []moeRoute
 
@@ -77,22 +81,63 @@ func NewDeviceMoE(be compute.Backend, cfg *qwen4.Config, lw *qwen4.LayerWeights,
 	d.gateExps = make([]devLin, n)
 	d.upExps = make([]devLin, n)
 	d.downExps = make([]devLin, n)
+	if d.gateExpsBase, err = be.UploadWeight(lw.FfnGateExps.Typ, lw.FfnGateExps.Raw, lw.FfnGateExps.Dims); err != nil {
+		d.Free()
+		return nil, err
+	}
+	if d.upExpsBase, err = be.UploadWeight(lw.FfnUpExps.Typ, lw.FfnUpExps.Raw, lw.FfnUpExps.Dims); err != nil {
+		d.Free()
+		return nil, err
+	}
+	if d.downExpsBase, err = be.UploadWeight(lw.FfnDownExps.Typ, lw.FfnDownExps.Raw, lw.FfnDownExps.Dims); err != nil {
+		d.Free()
+		return nil, err
+	}
 	for e := 0; e < n; e++ {
 		base := seed + 4 + uint64(e)*3
-		if d.gateExps[e], err = newDevLin(be, lw.FfnGateExpsV[e], loCfg, base); err != nil {
+		g, err := expertView(be, d.gateExpsBase, lw.FfnGateExps, lw.FfnGateExpsV[e], e)
+		if err != nil {
 			d.Free()
 			return nil, err
 		}
-		if d.upExps[e], err = newDevLin(be, lw.FfnUpExpsV[e], loCfg, base+1); err != nil {
+		if d.gateExps[e], err = newDevLinBase(be, lw.FfnGateExpsV[e], g, loCfg, base); err != nil {
 			d.Free()
 			return nil, err
 		}
-		if d.downExps[e], err = newDevLin(be, lw.FfnDownExpsV[e], loCfg, base+2); err != nil {
+		u, err := expertView(be, d.upExpsBase, lw.FfnUpExps, lw.FfnUpExpsV[e], e)
+		if err != nil {
+			d.Free()
+			return nil, err
+		}
+		if d.upExps[e], err = newDevLinBase(be, lw.FfnUpExpsV[e], u, loCfg, base+1); err != nil {
+			d.Free()
+			return nil, err
+		}
+		dn, err := expertView(be, d.downExpsBase, lw.FfnDownExps, lw.FfnDownExpsV[e], e)
+		if err != nil {
+			d.Free()
+			return nil, err
+		}
+		if d.downExps[e], err = newDevLinBase(be, lw.FfnDownExpsV[e], dn, loCfg, base+2); err != nil {
 			d.Free()
 			return nil, err
 		}
 	}
 	return d, nil
+}
+
+// expertView returns a shared device view of expert e in parent, falling back
+// to a per-expert upload when the backend or alignment does not support views.
+func expertView(be compute.Backend, parentBase compute.Buffer, parent, view *qwen38.Weight, e int) (compute.Buffer, error) {
+	if vb, ok := be.(compute.WeightViewBackend); ok {
+		size, err := parent.Typ.Size(int64(parent.In()) * int64(parent.Out()))
+		if err == nil {
+			if b, err := vb.WeightView(parentBase, int64(e)*size, []int{view.In(), view.Out()}); err == nil {
+				return b, nil
+			}
+		}
+	}
+	return be.UploadWeight(view.Typ, view.Raw, view.Dims)
 }
 
 func (d *DeviceMoE) Free() {
@@ -101,6 +146,9 @@ func (d *DeviceMoE) Free() {
 	}
 	d.be.Free(d.router)
 	d.be.Free(d.sharedInp)
+	d.be.Free(d.gateExpsBase)
+	d.be.Free(d.upExpsBase)
+	d.be.Free(d.downExpsBase)
 	d.sharedGate.Free()
 	d.sharedUp.Free()
 	d.sharedDown.Free()
@@ -260,10 +308,13 @@ func (d *DeviceMoE) Forward(x *compute.Tensor) (*compute.Tensor, error) {
 		d.be.Free(uU)
 		d.be.Free(xg)
 		silu, err := d.be.Unary(compute.UnarySilu, g)
+		d.be.Free(g)
 		if err != nil {
 			return nil, err
 		}
 		act, err := d.be.Binary(compute.BinaryMul, silu, u)
+		d.be.Free(silu)
+		d.be.Free(u)
 		if err != nil {
 			return nil, err
 		}

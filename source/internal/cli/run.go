@@ -1571,6 +1571,7 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 		fmt.Fprintln(stderr, "error: Qwen4 device path requires examples with at least 2 tokens")
 		return 1
 	}
+	fmt.Fprintf(stderr, "building resident Qwen4 device graph (%d layers, seq len %d)...\n", qcfg.NLayer, T)
 	dm, err := train.NewDeviceQwen4Model(be, qcfg, w, T, loCfg, uint64(o.seed))
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
@@ -1578,14 +1579,17 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 	}
 	defer dm.Free()
 	dm.SetCheckpoint(o.checkpoint)
+	trimBackendPool(be)
 	if cfg.LogLevel != "quiet" {
 		logMemory(stderr, "device model resident")
 	}
+	fmt.Fprintln(stderr, "allocating device optimizer state...")
 	opt, err := train.NewDeviceAdamW(be, train.DefaultAdamW(float32(o.lr)), dm.AdapterLins())
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
+	trimBackendPool(be)
 
 	startStep := 0
 	if o.resume != "" {
@@ -2398,6 +2402,23 @@ func fileModelBytes(path string) uint64 {
 // fallback). cpu always returns nil. vulkan returns an error when Vulkan is
 // unavailable or the model does not fit. The caller owns a non-nil backend and
 // must Close it.
+// trimBackendPool releases cached one-off upload buffers when the backend
+// supports it, so the training loop can reuse the pool for its own shapes.
+func trimBackendPool(be compute.Backend) {
+	type poolTrimmer interface{ TrimPool() }
+	if err := be.Sync(); err != nil {
+		return
+	}
+	if t, ok := be.(poolTrimmer); ok {
+		t.TrimPool()
+	}
+	// Keep enough recycled activation buffers for a whole MoE batch so the
+	// training loop does not churn vkAllocateMemory/vkFreeMemory per expert.
+	if c, ok := be.(interface{ SetPoolCap(uint64) }); ok {
+		c.SetPoolCap(12 << 30)
+	}
+}
+
 func resolveBackend(needBytes uint64, cfg *Config, stderr io.Writer) (compute.Backend, error) {
 	if cfg.Backend == "cpu" {
 		if cfg.LogLevel != "quiet" {

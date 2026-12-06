@@ -1664,7 +1664,7 @@ func (b *Backend) writeBytes(x *buffer, src []byte) error {
 	}
 	b.stats.BytesUploaded += uint64(len(src))
 	if x.mapped != nil {
-		if x.offset+uint64(len(src)) > x.size {
+		if uint64(len(src)) > x.size {
 			return compute.ErrShape
 		}
 		dst := unsafe.Slice((*byte)(unsafe.Add(x.mapped, x.offset)), len(src))
@@ -1699,7 +1699,7 @@ func (b *Backend) writeBytes(x *buffer, src []byte) error {
 func (b *Backend) readBytes(x *buffer, n int) ([]byte, error) {
 	b.stats.BytesDownloaded += uint64(n)
 	if x.mapped != nil {
-		if x.offset+uint64(n) > x.size {
+		if uint64(n) > x.size {
 			return nil, compute.ErrShape
 		}
 		out := make([]byte, n)
@@ -1766,3 +1766,20 @@ func vkCall(fn uintptr, args ...uintptr) uintptr {
 	r, _, _ := purego.SyscallN(fn, args...)
 	return r
 }
+
+// TrimPool releases every buffer currently held by the recycle pool. Callers
+// must Sync first so no recording batch still references them. It is useful
+// after a large one-off upload phase that would otherwise fill the pool with
+// staging or weight-sized buffers the training loop cannot reuse.
+func (b *Backend) TrimPool() {
+	for _, list := range b.pool {
+		for _, x := range list {
+			b.freeBuffer(x)
+		}
+	}
+	b.pool = nil
+	b.poolBytes = 0
+}
+
+// SetPoolCap changes the recycle-pool byte cap.
+func (b *Backend) SetPoolCap(bytes uint64) { b.poolCapBytes = bytes }

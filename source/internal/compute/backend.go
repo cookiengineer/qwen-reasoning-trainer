@@ -284,6 +284,12 @@ type Qwen4MoEBackend interface {
 	BroadcastRow1Back(g Buffer, n, T int) (Buffer, error)
 }
 
+// WeightViewBackend exposes non-owning sub-buffer views of a weight buffer so
+// stacked expert tensors can be uploaded once and sliced on the device.
+type WeightViewBackend interface {
+	WeightView(w Buffer, byteOffset int64, dims []int) (Buffer, error)
+}
+
 // Qwen4SplitBackend splits the per-token merged projections used by Qwen4.
 type Qwen4SplitBackend interface {
 	SplitMergedRows(x Buffer, first, second, T int) (a, b Buffer, err error)

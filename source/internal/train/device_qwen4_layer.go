@@ -148,6 +148,7 @@ func (d *DeviceQwen4Layer) Release(c *qwen4LayerCtx) {
 	if c.gdn != nil && d.gdn != nil {
 		d.gdn.releaseCtx(c.gdn)
 	}
+	freeBufs(d.be, &c.mixerIn)
 	if d.hcA != nil {
 		d.hcA.release()
 	}
@@ -164,13 +165,13 @@ func (d *DeviceQwen4Layer) Release(c *qwen4LayerCtx) {
 }
 
 type qwen4LayerCtx struct {
-	x, x1, x2       *compute.Tensor
-	mixedA, mixedF  *compute.Tensor
-	injA, injF      *compute.Tensor
-	y, ffn          *compute.Tensor
-	attn            *qwen4AttentionCtx
-	gdn             *qwen4GDNCtx
-	attnOut, gdnOut compute.Buffer
+	x, x1, x2      *compute.Tensor
+	mixedA, mixedF *compute.Tensor
+	injA, injF     *compute.Tensor
+	y, ffn         *compute.Tensor
+	attn           *qwen4AttentionCtx
+	gdn            *qwen4GDNCtx
+	mixerIn        compute.Buffer
 }
 
 type qwen4LayerGrads struct {
@@ -225,6 +226,12 @@ func (d *DeviceQwen4Layer) Forward(table *qwen4.Weight, x *compute.Tensor, token
 		if err != nil {
 			return nil, nil, fmt.Errorf("layer %d ple gather: %w", d.il, err)
 		}
+		// The table is [ple_head_dim, ids]; multiple PLE heads per token are
+		// gathered as extra columns and flattened into [n_embd, T].
+		if len(emb.F32) != d.cfg.NEmbd*len(tokens) {
+			return nil, nil, fmt.Errorf("layer %d ple gather: got %d values for n_embd*T=%d", d.il, len(emb.F32), d.cfg.NEmbd*len(tokens))
+		}
+		emb.Dims = []int{d.cfg.NEmbd, len(tokens)}
 		cur, err = d.ple.Forward(cur, emb)
 		if err != nil {
 			return nil, nil, fmt.Errorf("layer %d ple: %w", d.il, err)
@@ -241,8 +248,8 @@ func (d *DeviceQwen4Layer) Forward(table *qwen4.Weight, x *compute.Tensor, token
 			return nil, nil, err
 		}
 		actx, err := d.attn.Forward(xb, positions)
-		d.be.Free(xb)
 		if err != nil {
+			d.be.Free(xb)
 			return nil, nil, fmt.Errorf("layer %d attention: %w", d.il, err)
 		}
 		y, err = d.be.Download(actx.o)
@@ -250,14 +257,15 @@ func (d *DeviceQwen4Layer) Forward(table *qwen4.Weight, x *compute.Tensor, token
 			return nil, nil, err
 		}
 		ctx.attn = actx
+		ctx.mixerIn = xb
 	} else {
 		xb, err := d.be.Upload(ctx.mixedA)
 		if err != nil {
 			return nil, nil, err
 		}
 		gctx, err := d.gdn.Forward(xb, positions)
-		d.be.Free(xb)
 		if err != nil {
+			d.be.Free(xb)
 			return nil, nil, fmt.Errorf("layer %d gdn: %w", d.il, err)
 		}
 		y, err = d.be.Download(gctx.y)
@@ -265,6 +273,7 @@ func (d *DeviceQwen4Layer) Forward(table *qwen4.Weight, x *compute.Tensor, token
 			return nil, nil, err
 		}
 		ctx.gdn = gctx
+		ctx.mixerIn = xb
 	}
 	ctx.y = y
 	ctx.x1 = combineHost(cur, y, ctx.injA, d.cfg.HC)
@@ -369,6 +378,12 @@ func NewDeviceQwen4Model(be compute.Backend, cfg *qwen4.Config, w *qwen4.Weights
 			return nil, err
 		}
 		m.layers = append(m.layers, l)
+		// Flush each layer's weight uploads so staging buffers and the copy
+		// command buffer do not grow across the whole model.
+		if err := be.Sync(); err != nil {
+			m.Free()
+			return nil, err
+		}
 	}
 	if m.hcHead, err = NewDeviceHCMix(be, cfg.NEmbd, cfg.HC, T, w.OutputHCNorm, w.OutputHCDown, w.OutputHCUp, nil); err != nil {
 		m.Free()

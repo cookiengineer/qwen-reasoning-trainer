@@ -32,6 +32,17 @@ func newDevLin(be compute.Backend, w *qwen38.Weight, loCfg LoRAConfig, seed uint
 	if err != nil {
 		return devLin{}, err
 	}
+	d, err := newDevLinBase(be, w, base, loCfg, seed)
+	if err != nil {
+		be.Free(base)
+		return devLin{}, err
+	}
+	return d, nil
+}
+
+// newDevLinBase builds a LoRA-wrapped linear layer around an already uploaded
+// base buffer. The base may be a shared view of a stacked expert tensor.
+func newDevLinBase(be compute.Backend, w *qwen38.Weight, base compute.Buffer, loCfg LoRAConfig, seed uint64) (devLin, error) {
 	l := NewLoRA(seed, w.In(), w.Out(), loCfg.Rank, loCfg.Alpha)
 	a, err := be.Upload(l.A)
 	if err != nil {

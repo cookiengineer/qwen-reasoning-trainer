@@ -17,34 +17,104 @@ type adamMoments struct {
 // device and applies fully-resident steps, so a training step never round-trips
 // the params or gradients through the host.
 type DeviceAdamW struct {
-	be    compute.Backend
-	cfg   AdamWConfig
-	t     int
-	m     map[*devLin]*adamMoments
-	order []*devLin
+	be     compute.Backend
+	cfg    AdamWConfig
+	t      int
+	m      map[*devLin]*adamMoments
+	order  []*devLin
+	arenas []compute.Buffer
 }
 
-// NewDeviceAdamW allocates zeroed moment buffers for every adapter.
+// NewDeviceAdamW allocates zeroed moment buffers for every adapter. Moments
+// are grouped into a small number of aligned arenas (one per distinct adapter
+// size) and handed out as shared views, so tens of thousands of tiny expert
+// adapters do not each allocate four separate device buffers.
 func NewDeviceAdamW(be compute.Backend, cfg AdamWConfig, lins []*devLin) (*DeviceAdamW, error) {
 	o := &DeviceAdamW{be: be, cfg: cfg, m: make(map[*devLin]*adamMoments, len(lins)), order: append([]*devLin(nil), lins...)}
+	nElems := func(dims []int) int {
+		n := 1
+		for _, d := range dims {
+			n *= d
+		}
+		return n
+	}
+	type bucket struct {
+		count  int
+		stride int
+	}
+	buckets := map[int]*bucket{}
 	for _, l := range lins {
-		mA, err := be.Upload(compute.NewF32(l.lora.A.Dims...))
+		for _, dims := range [][]int{l.lora.A.Dims, l.lora.B.Dims} {
+			n := nElems(dims)
+			b := buckets[n]
+			if b == nil {
+				bytes := (n*4 + 255) &^ 255
+				b = &bucket{stride: bytes / 4}
+				buckets[n] = b
+			}
+			b.count++
+		}
+	}
+	type arenaPair struct{ m, v compute.Buffer }
+	arenas := map[int]arenaPair{}
+	for n, b := range buckets {
+		zero := compute.NewF32(b.count * b.stride)
+		m, err := be.Upload(zero)
 		if err != nil {
 			return nil, err
 		}
-		vA, err := be.Upload(compute.NewF32(l.lora.A.Dims...))
+		v, err := be.Upload(zero)
 		if err != nil {
+			be.Free(m)
 			return nil, err
 		}
-		mB, err := be.Upload(compute.NewF32(l.lora.B.Dims...))
-		if err != nil {
-			return nil, err
+		arenas[n] = arenaPair{m: m, v: v}
+		o.arenas = append(o.arenas, m, v)
+	}
+	pos := map[int]int{}
+	viewer, canView := be.(compute.WeightViewBackend)
+	for _, l := range lins {
+		mom := &adamMoments{}
+		factors := []struct {
+			dims []int
+			m, v *compute.Buffer
+		}{
+			{l.lora.A.Dims, &mom.mA, &mom.vA},
+			{l.lora.B.Dims, &mom.mB, &mom.vB},
 		}
-		vB, err := be.Upload(compute.NewF32(l.lora.B.Dims...))
-		if err != nil {
-			return nil, err
+		for _, f := range factors {
+			n := nElems(f.dims)
+			b := buckets[n]
+			idx := pos[n]
+			pos[n] = idx + 1
+			assigned := false
+			if canView {
+				off := int64(idx * b.stride * 4)
+				mv, err := viewer.WeightView(arenas[n].m, off, f.dims)
+				if err == nil {
+					vv, verr := viewer.WeightView(arenas[n].v, off, f.dims)
+					if verr == nil {
+						*f.m, *f.v = mv, vv
+						assigned = true
+					} else {
+						be.Free(mv)
+					}
+				}
+			}
+			if !assigned {
+				mv, err := be.Upload(compute.NewF32(f.dims...))
+				if err != nil {
+					return nil, err
+				}
+				vv, err := be.Upload(compute.NewF32(f.dims...))
+				if err != nil {
+					be.Free(mv)
+					return nil, err
+				}
+				*f.m, *f.v = mv, vv
+			}
 		}
-		o.m[l] = &adamMoments{mA: mA, vA: vA, mB: mB, vB: vB}
+		o.m[l] = mom
 	}
 	return o, nil
 }
