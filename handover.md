@@ -12,6 +12,8 @@ Current state:
 Last verified commits:
 
 ```
+9bc831b :zap: Stream Qwen4 adapter merges and report MTP acceptance
+6a924ed :book: Refocus handover on QSA and merge memory
 92e09da :book: Update Qwen4 MTP status
 d02dd9e :sparkles: Add Qwen4 MTP training and adapters
 4be4860 :zap: Add quantized grouped MoE kernels for Qwen4
@@ -22,7 +24,7 @@ f525f82 :zap: Fix cached causal attention and batch speculative verification
 03c0a40 :zap: Stage Qwen4 gradients per accumulation microstep
 ```
 
-`make check` on `debby` is green at `d02dd9e` (`92e09da` is docs only).
+`make check` on `debby` is green at `9bc831b`.
 
 ## Working Rules
 
