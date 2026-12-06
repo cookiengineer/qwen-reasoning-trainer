@@ -12,6 +12,7 @@ Current state:
 Last verified commits:
 
 ```
+9a17867 :zap: Add device QSA selected-attention kernels
 a6c160c :zap: Add device QSA pooling and block selection kernels
 cb998ff :sparkles: Add blockwise QSA reference and chunked state
 9bc831b :zap: Stream Qwen4 adapter merges and report MTP acceptance
@@ -26,7 +27,7 @@ f525f82 :zap: Fix cached causal attention and batch speculative verification
 03c0a40 :zap: Stage Qwen4 gradients per accumulation microstep
 ```
 
-`make check` on `debby` is green at `a6c160c`.
+`make check` on `debby` is green at `9a17867`.
 
 ## Working Rules
 
