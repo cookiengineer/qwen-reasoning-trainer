@@ -92,6 +92,9 @@ func (d *DeviceQwen4Layer) devLins() []*devLin {
 	if d.attn != nil {
 		a := d.attn
 		out = append(out, &a.q, &a.k, &a.v, &a.o)
+		if a.hasIndexer {
+			out = append(out, &a.indexerQ, &a.indexerK)
+		}
 	} else if d.gdn != nil {
 		g := d.gdn
 		out = append(out, &g.qkvz, &g.out)

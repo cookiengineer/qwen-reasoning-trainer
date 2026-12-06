@@ -71,6 +71,11 @@ func TestDeviceQwen4ModelMatchesHost(t *testing.T) {
 		g := grad[l]
 		for which, name := range []string{"A", "B"} {
 			want := hostGrads[2*i+which]
+			if want == nil {
+				// The indexer adapters are not exercised by short-context
+				// dense attention, so the host graph leaves their grads unset.
+				continue
+			}
 			var got *compute.Tensor
 			var buf compute.Buffer
 			if which == 0 {

@@ -21,6 +21,7 @@ func Qwen4LoRA() LoRAConfig {
 		Alpha: 16,
 		Targets: []string{
 			"attn_q", "attn_k", "attn_v", "attn_output",
+			"indexer_q_proj", "indexer_k_proj",
 			"attn_qkv_gate", "ssm_out",
 			"ffn_shexp_gate", "ffn_shexp_up", "ffn_shexp_down",
 			"ffn_exps_gate", "ffn_exps_up", "ffn_exps_down",
@@ -110,6 +111,12 @@ func qwen4TargetWeights(lw *qwen4.LayerWeights, recurrent bool, targets []string
 		add("attn_k", lw.AttnK)
 		add("attn_v", lw.AttnV)
 		add("attn_output", lw.AttnOutput)
+		if has("indexer_q_proj") && lw.IndexerQProj != nil {
+			add("indexer.q_proj", lw.IndexerQProj)
+		}
+		if has("indexer_k_proj") && lw.IndexerKProj != nil {
+			add("indexer.k_proj", lw.IndexerKProj)
+		}
 	}
 	if has("ffn_shexp_gate") {
 		add("ffn_gate_shexp", lw.FfnGateShexp)

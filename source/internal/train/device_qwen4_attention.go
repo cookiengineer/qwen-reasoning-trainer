@@ -19,8 +19,10 @@ type DeviceQwen4Attention struct {
 	theta float64
 	nrot  int
 
-	qNormB, kNormB compute.Buffer
-	q, k, v, o     devLin
+	qNormB, kNormB     compute.Buffer
+	q, k, v, o         devLin
+	indexerQ, indexerK devLin
+	hasIndexer         bool
 }
 
 func NewDeviceQwen4Attention(be compute.Backend, cfg *qwen4.Config, lw *qwen4.LayerWeights, loCfg LoRAConfig, seed uint64) (*DeviceQwen4Attention, error) {
@@ -44,6 +46,15 @@ func NewDeviceQwen4Attention(be compute.Backend, cfg *qwen4.Config, lw *qwen4.La
 		{&d.v, lw.AttnV, seed + 3}, {&d.o, lw.AttnOutput, seed + 4},
 	} {
 		if *e.dst, err = newDevLin(be, e.w, loCfg, e.seed); err != nil {
+			return nil, err
+		}
+	}
+	if lw.IndexerQProj != nil && lw.IndexerKProj != nil {
+		d.hasIndexer = true
+		if d.indexerQ, err = newDevLin(be, lw.IndexerQProj, loCfg, seed+5); err != nil {
+			return nil, err
+		}
+		if d.indexerK, err = newDevLin(be, lw.IndexerKProj, loCfg, seed+6); err != nil {
 			return nil, err
 		}
 	}
@@ -228,5 +239,9 @@ func (d *DeviceQwen4Attention) Free() {
 	d.k.Free()
 	d.v.Free()
 	d.o.Free()
+	if d.hasIndexer {
+		d.indexerQ.Free()
+		d.indexerK.Free()
+	}
 	d.be = nil
 }

@@ -130,6 +130,11 @@ streams a type-preserving merged GGUF. The device path also uses the longest
 example in the run (capped by `--seq-len`) instead of always padding to the
 full sequence length.
 
+Indexer Q/K projections are now part of the adapter policy, so a future QSA
+training path can train them without changing the adapter layout. Short-context
+dense attention leaves their gradients unset; the device graph allocates the
+adapters but does not use them until QSA kernels land.
+
 Grouped expert GEMV/GEMM kernels are still the next throughput milestone. The
 device-resident QSA state for long-context training remains open as well.
 
