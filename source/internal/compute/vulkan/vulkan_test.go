@@ -2,6 +2,7 @@ package vulkan_test
 
 import (
 	"math"
+	"sort"
 	"strings"
 	"testing"
 
@@ -1482,6 +1483,110 @@ func TestVulkanScratchArena(t *testing.T) {
 	}
 	cy, _ := c.Unary(compute.UnarySilu, cx)
 	compare(t, "persistent", down(t, v, y), down(t, c, cy))
+}
+
+// TestVulkanQSAKernels exercises the pool, prepare-Q, block-score and top-k
+// kernels against the CPU reference.
+func TestVulkanQSAKernels(t *testing.T) {
+	c, v := newBackends(t)
+	cb := c.(compute.Qwen4QSABackend)
+	vb := v.(compute.Qwen4QSABackend)
+	const idxDim, nHead, seqLen, r, budget = 4, 2, 10, 2, 2
+	positions := make([]int32, seqLen)
+	for i := range positions {
+		positions[i] = int32(i)
+	}
+	kRaw := qsaRandV(seqLen*idxDim, 3)
+	qRaw := qsaRandV(seqLen*nHead*idxDim, 5)
+	norm := []float32{1, 1, 1, 1}
+	ngroups := seqLen / r
+
+	up := func(t *testing.T, b compute.Backend, dims []int, vals []float32) compute.Buffer {
+		buf, err := b.Upload(&compute.Tensor{Dims: dims, F32: vals})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return buf
+	}
+	for _, block := range []int{1, 4} {
+		qc := compute.Qwen4QSAConfig{
+			IdxDim: idxDim, NHead: nHead, R: r, NGroups: ngroups, SeqLen: seqLen,
+			BlockSize: block, Budget: budget, RotDims: 2, RopeTheta: 10000, Eps: 1e-6,
+		}
+		nBlocks := (seqLen + block - 1) / block
+		type side struct {
+			b        compute.Backend
+			qsa      compute.Qwen4QSABackend
+			kRaw     compute.Buffer
+			qRaw     compute.Buffer
+			norm     compute.Buffer
+			pooled   compute.Buffer
+			pooledPo compute.Buffer
+			qIdx     compute.Buffer
+			scores   compute.Buffer
+			groups   compute.Buffer
+			counts   compute.Buffer
+		}
+		mk := func(b compute.Backend, qsa compute.Qwen4QSABackend) side {
+			return side{
+				b: b, qsa: qsa,
+				kRaw:     up(t, b, []int{idxDim, seqLen}, kRaw),
+				qRaw:     up(t, b, []int{nHead * idxDim, seqLen}, qRaw),
+				norm:     up(t, b, []int{idxDim}, norm),
+				pooled:   up(t, b, []int{idxDim, ngroups}, make([]float32, idxDim*ngroups)),
+				pooledPo: up(t, b, []int{ngroups}, make([]float32, ngroups)),
+				qIdx:     up(t, b, []int{idxDim * nHead * seqLen}, make([]float32, idxDim*nHead*seqLen)),
+				scores:   up(t, b, []int{nBlocks * ngroups}, make([]float32, nBlocks*ngroups)),
+				groups:   up(t, b, []int{nBlocks * budget}, make([]float32, nBlocks*budget)),
+				counts:   up(t, b, []int{nBlocks}, make([]float32, nBlocks)),
+			}
+		}
+		cl, vl := mk(c, cb), mk(v, vb)
+		for _, s := range []*side{&cl, &vl} {
+			if err := s.qsa.QSAPool(s.kRaw, s.norm, s.pooled, s.pooledPo, positions, qc, 0); err != nil {
+				t.Fatalf("block %d pool: %v", block, err)
+			}
+			if err := s.qsa.QSAPrepareQ(s.qRaw, s.norm, s.qIdx, positions, qc); err != nil {
+				t.Fatalf("block %d prepare: %v", block, err)
+			}
+			if err := s.qsa.QSAScore(s.qIdx, s.pooled, s.scores, positions, qc); err != nil {
+				t.Fatalf("block %d score: %v", block, err)
+			}
+			if err := s.qsa.QSATopK(s.scores, s.groups, s.counts, qc); err != nil {
+				t.Fatalf("block %d topk: %v", block, err)
+			}
+		}
+		compare(t, "pooled", down(t, v, vl.pooled), down(t, c, cl.pooled))
+		compare(t, "pooledPos", down(t, v, vl.pooledPo), down(t, c, cl.pooledPo))
+		compare(t, "qIdx", down(t, v, vl.qIdx), down(t, c, cl.qIdx))
+		compare(t, "scores", down(t, v, vl.scores), down(t, c, cl.scores))
+		cg, vg := down(t, c, cl.groups), down(t, v, vl.groups)
+		cc, vc := down(t, c, cl.counts), down(t, v, vl.counts)
+		for b := 0; b < nBlocks; b++ {
+			if int(cc[b]) != int(vc[b]) {
+				t.Fatalf("block %d count %g != %g", b, vc[b], cc[b])
+			}
+			cn := int(cc[b])
+			a := append([]float32(nil), cg[b*budget:b*budget+cn]...)
+			bb := append([]float32(nil), vg[b*budget:b*budget+cn]...)
+			sort.Slice(a, func(i, j int) bool { return a[i] < a[j] })
+			sort.Slice(bb, func(i, j int) bool { return bb[i] < bb[j] })
+			for i := range a {
+				if a[i] != bb[i] {
+					t.Fatalf("block %d group set: cpu %v vulkan %v", b, a, bb)
+				}
+			}
+		}
+	}
+}
+
+func qsaRandV(n int, seed uint32) []float32 {
+	out := make([]float32, n)
+	for i := range out {
+		seed = seed*1664525 + 1013904223
+		out[i] = float32(seed>>9)/float32(1<<23) - 0.5
+	}
+	return out
 }
 
 func moeQuantTiles(counts []float32, tileCols int) int {

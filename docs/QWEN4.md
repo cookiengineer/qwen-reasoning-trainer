@@ -162,9 +162,15 @@ host QSA forward and the QSA input gradient passes finite differences.
 Inference and training now share a chunk-persistent `QSAState`, a
 `PrepareIndexerQ` helper, and a blockwise selector reference. Block size 1 is
 exactly the per-query path; larger blocks choose one group set per query block
-and keep each query's causal tail. `QWEN4_QSA_BLOCK` is the bring-up switch
-(default 1). Chunked state and chunked attention parity are covered by the
-reference tests; device kernels and 1M scaling remain the next step.
+and keep each query's causal tail.
+
+The device backend has `qsa_pool`, `qsa_prepare_q`, `qsa_score` and `qsa_topk`
+kernels plus a CPU reference. `QWEN4_QSA_DEVICE=1` selects the resident path;
+the host selector remains the default/fallback. `QWEN4_QSA_BLOCK` sets the
+block size (default 1). The current top-k kernel is correctness-first (one
+thread per block), and long runs need a raised block size so the
+`[nBlocks,NGroups]` score buffer fits; the parallel 1M top-k and gather/
+attention/backward kernels are the next phase.
 
 ### MTP / speculative decoding
 

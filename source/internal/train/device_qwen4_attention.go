@@ -19,14 +19,16 @@ type DeviceQwen4Attention struct {
 	theta float64
 	nrot  int
 
-	qNormB, kNormB     compute.Buffer
-	q, k, v, o         devLin
-	indexerQ, indexerK devLin
-	hasIndexer         bool
-	hasQSA             bool
-	qsaEnabled         bool
-	il                 int
-	lw                 *qwen4.LayerWeights
+	qNormB, kNormB               compute.Buffer
+	indexerQNormB, indexerKNormB compute.Buffer
+	q, k, v, o                   devLin
+	indexerQ, indexerK           devLin
+	hasIndexer                   bool
+	hasQSA                       bool
+	qsaEnabled                   bool
+	qsa                          *devQSAState
+	il                           int
+	lw                           *qwen4.LayerWeights
 }
 
 func NewDeviceQwen4Attention(be compute.Backend, cfg *qwen4.Config, lw *qwen4.LayerWeights, il int, loCfg LoRAConfig, seed uint64) (*DeviceQwen4Attention, error) {
@@ -61,6 +63,14 @@ func NewDeviceQwen4Attention(be compute.Backend, cfg *qwen4.Config, lw *qwen4.La
 			return nil, err
 		}
 		if d.indexerK, err = newDevLin(be, lw.IndexerKProj, loCfg, seed+6); err != nil {
+			return nil, err
+		}
+		if d.indexerQNormB, err = uploadVec(be, lw.IndexerQNorm); err != nil {
+			d.Free()
+			return nil, err
+		}
+		if d.indexerKNormB, err = uploadVec(be, lw.IndexerKNorm); err != nil {
+			d.Free()
 			return nil, err
 		}
 	}
@@ -252,7 +262,7 @@ func (d *DeviceQwen4Attention) Free() {
 	if d == nil || d.be == nil {
 		return
 	}
-	freeBufs(d.be, &d.qNormB, &d.kNormB)
+	freeBufs(d.be, &d.qNormB, &d.kNormB, &d.indexerQNormB, &d.indexerKNormB)
 	d.q.Free()
 	d.k.Free()
 	d.v.Free()
@@ -261,5 +271,6 @@ func (d *DeviceQwen4Attention) Free() {
 		d.indexerQ.Free()
 		d.indexerK.Free()
 	}
+	d.qsa.release(d.be)
 	d.be = nil
 }

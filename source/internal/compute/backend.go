@@ -359,3 +359,38 @@ func Qwen4MoEQuantSupported(t quant.Type) bool {
 	}
 	return false
 }
+
+// Qwen4QSAConfig describes one QSA pooling/selection step. NGroups is the
+// number of complete pooled groups available to the selector; SeqLen is the
+// number of keys in the current chunk.
+type Qwen4QSAConfig struct {
+	IdxDim    int
+	NHead     int
+	R         int
+	NGroups   int
+	SeqLen    int
+	BlockSize int
+	Budget    int
+	RotDims   int
+	RopeTheta float64
+	Eps       float32
+}
+
+// Qwen4QSABackend implements the device side of Qwen4 sparse-attention
+// selection. The CPU backend provides the reference for every method.
+type Qwen4QSABackend interface {
+	// QSAPool pools SeqLen/R complete groups from kRaw [IdxDim,SeqLen] into
+	// pooled [IdxDim,NGroups] at baseGroup. pooledPos receives the first
+	// position of each group.
+	QSAPool(kRaw, kNorm, pooled, pooledPos Buffer, positions []int32, cfg Qwen4QSAConfig, baseGroup int) error
+	// QSAPrepareQ rearranges qRaw [NHead*IdxDim,SeqLen] into qIdx
+	// [IdxDim,NHead,SeqLen], applies RMSNorm and RoPE.
+	QSAPrepareQ(qRaw, qNorm, qIdx Buffer, positions []int32, cfg Qwen4QSAConfig) error
+	// QSAScore writes block scores [nBlocks,NGroups]. Each block uses its first
+	// query as the summary; groups at or beyond the block's causal cutoff are
+	// -Inf.
+	QSAScore(qIdx, pooled, scores Buffer, positions []int32, cfg Qwen4QSAConfig) error
+	// QSATopK writes up to Budget group indices per block into groups
+	// [nBlocks,Budget] and the selected counts into counts [nBlocks].
+	QSATopK(scores, groups, counts Buffer, cfg Qwen4QSAConfig) error
+}

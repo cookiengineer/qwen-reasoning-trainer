@@ -274,36 +274,49 @@ func TestDeviceQwen4GroupedAdapterPush(t *testing.T) {
 }
 
 func TestDeviceQwen4QSAForwardMatchesHost(t *testing.T) {
-	cfg, w := tinyQwen4Weights(t)
-	lo := Qwen4LoRA()
-	lo.Rank = 2
-	lo.Alpha = 4
-	const T = 6
-	tokens := []int32{1, 2, 3, 4, 5, 6}
-	positions := make([]int32, T)
-	for i := range positions {
-		positions[i] = int32(i)
-	}
-	host := qwen4.NewModel(w)
-	hr, err := host.Forward(tokens, qwen4.ForwardOptions{LastTokenOnly: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	be := cpu.New()
-	dev, err := NewDeviceQwen4Model(be, cfg, w, T, lo, 9)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dev.Free()
-	dev.SetQSA(true)
-	dl, err := dev.Logits(tokens, positions)
-	if err != nil {
-		t.Fatal(err)
-	}
-	off := (T - 1) * cfg.NVocab
-	for i := 0; i < cfg.NVocab; i++ {
-		if math.Abs(float64(dl.F32[off+i]-hr.Logits.F32[i])) > 1e-4 {
-			t.Fatalf("logit %d: device %g host %g", i, dl.F32[off+i], hr.Logits.F32[i])
-		}
+	for _, tc := range []struct {
+		name string
+		env  string
+	}{
+		{name: "host-selector"},
+		{name: "device-selector", env: "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.env != "" {
+				t.Setenv("QWEN4_QSA_DEVICE", tc.env)
+			}
+			cfg, w := tinyQwen4Weights(t)
+			lo := Qwen4LoRA()
+			lo.Rank = 2
+			lo.Alpha = 4
+			const T = 6
+			tokens := []int32{1, 2, 3, 4, 5, 6}
+			positions := make([]int32, T)
+			for i := range positions {
+				positions[i] = int32(i)
+			}
+			host := qwen4.NewModel(w)
+			hr, err := host.Forward(tokens, qwen4.ForwardOptions{LastTokenOnly: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			be := cpu.New()
+			dev, err := NewDeviceQwen4Model(be, cfg, w, T, lo, 9)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dev.Free()
+			dev.SetQSA(true)
+			dl, err := dev.Logits(tokens, positions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			off := (T - 1) * cfg.NVocab
+			for i := 0; i < cfg.NVocab; i++ {
+				if math.Abs(float64(dl.F32[off+i]-hr.Logits.F32[i])) > 1e-4 {
+					t.Fatalf("logit %d: device %g host %g", i, dl.F32[off+i], hr.Logits.F32[i])
+				}
+			}
+		})
 	}
 }

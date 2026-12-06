@@ -10,6 +10,13 @@ import (
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
 )
 
+// QSADeviceEnabled reports whether the device pool/score/top-k path should be
+// used. It is off by default during bring-up; the host selector remains the
+// fallback.
+func QSADeviceEnabled() bool {
+	return os.Getenv("QWEN4_QSA_DEVICE") == "1"
+}
+
 // QSABlockSize returns the blockwise query-block size. The default 1 selects
 // the per-query reference; QWEN4_QSA_BLOCK is a bring-up switch for the
 // blockwise path.
@@ -191,15 +198,18 @@ func qsaOrder(scores []float32, order []int, n int) {
 	})
 }
 
-// qsaSelection expands the selected groups and appends the causal tail up to p.
-// nComplete is the number of complete groups visible to the block summary.
-func qsaSelection(state *QSAState, order []int, keep, nComplete, p, localWindow int) []int32 {
-	r := state.R
-	sel := make([]int32, 0, keep*r+r+localWindow)
-	for k := 0; k < keep; k++ {
-		g := order[k]
+// QSASelectionFromGroups expands a block's selected groups to token indices
+// and appends the causal tail up to p. The local window, when non-zero, adds
+// the most recent tokens up to p without duplicating the group/tail entries.
+func QSASelectionFromGroups(r int, groups []int32, nComplete, p, localWindow int) []int32 {
+	if r <= 0 || p < 0 {
+		return nil
+	}
+	sel := make([]int32, 0, len(groups)*r+r+localWindow)
+	for _, g := range groups {
+		base := int(g) * r
 		for j := 0; j < r; j++ {
-			sel = append(sel, int32(g*r+j))
+			sel = append(sel, int32(base+j))
 		}
 	}
 	for idx := nComplete * r; idx < p; idx++ {
@@ -223,6 +233,16 @@ func qsaSelection(state *QSAState, order []int, keep, nComplete, p, localWindow 
 		}
 	}
 	return sel
+}
+
+// qsaSelection expands the selected groups and appends the causal tail up to p.
+// nComplete is the number of complete groups visible to the block summary.
+func qsaSelection(state *QSAState, order []int, keep, nComplete, p, localWindow int) []int32 {
+	groups := make([]int32, keep)
+	for k := 0; k < keep; k++ {
+		groups[k] = int32(order[k])
+	}
+	return QSASelectionFromGroups(state.R, groups, nComplete, p, localWindow)
 }
 
 // QSASelectPerQuery is the reference selector: every query chooses its own
@@ -292,6 +312,44 @@ func QSASelectBlockwise(cfg *Config, lw *LayerWeights, state *QSAState, qIdx *co
 		for i := b0; i < b1; i++ {
 			out[i] = qsaSelection(state, order, keep, nComplete, int(positions[i]), localWindow)
 		}
+	}
+	return out, nil
+}
+
+// QSASelectBlockGroups returns the selected group indices for each query
+// block. It is the direct reference for the device qsa_topk output.
+func QSASelectBlockGroups(cfg *Config, lw *LayerWeights, state *QSAState, qIdx *compute.Tensor, positions []int32, blockSize int) ([][]int32, error) {
+	if state == nil || state.IdxDim <= 0 || state.R <= 0 {
+		return nil, fmt.Errorf("qwen4: invalid QSA state")
+	}
+	if blockSize < 1 {
+		blockSize = 1
+	}
+	T := len(positions)
+	nGroups := state.Groups()
+	budget := qsaBudget(cfg, state.R)
+	scores := make([]float32, nGroups)
+	order := make([]int, nGroups)
+	nBlocks := (T + blockSize - 1) / blockSize
+	out := make([][]int32, nBlocks)
+	for b := 0; b < nBlocks; b++ {
+		b0 := b * blockSize
+		p0 := int(positions[b0])
+		nComplete := p0 / state.R
+		if nComplete > nGroups {
+			nComplete = nGroups
+		}
+		qsaScoreGroups(cfg, state, qIdx, b0, nComplete, scores)
+		qsaOrder(scores, order, nComplete)
+		keep := budget
+		if keep > nComplete {
+			keep = nComplete
+		}
+		groups := make([]int32, keep)
+		for k := 0; k < keep; k++ {
+			groups[k] = int32(order[k])
+		}
+		out[b] = groups
 	}
 	return out, nil
 }

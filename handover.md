@@ -154,7 +154,23 @@ Phase 1 (CPU reference) is complete:
   chunked attention versus single pass
 - `QWEN4_QSA_BLOCK` bring-up switch (default 1 = per-query)
 
-Next: phase 2, device QSA state plus `qsa_pool`, `qsa_score` and `qsa_topk`.
+Phase 2 (device pool/selection) is complete:
+
+- `compute.Qwen4QSABackend` with `QSAPool`, `QSAPrepareQ`, `QSAScore`,
+  `QSATopK`
+- CPU reference plus Vulkan `qsa_pool`, `qsa_prepare_q`, `qsa_score`,
+  `qsa_topk` kernels
+- resident QSA state in `DeviceQwen4Attention`; `QWEN4_QSA_DEVICE=1` enables
+  the device selector (host selector remains the default/fallback)
+- device selection matches the host per-query path on the tiny model
+- Vulkan pool/prepare/score/top-k parity with CPU for block sizes 1 and 4
+- score buffer is [nBlocks,NGroups]; a 64M-element guard requires
+  `QWEN4_QSA_BLOCK` for long sequences
+- the top-k kernel is correctness-first (one thread per block), not the final
+  1M parallel reduction
+
+Next: phase 3, device gather/attention/backward/scatter plus chunked state;
+phase 5 replaces the single-thread top-k and adds the two-level hierarchy.
 
 ### Target Design
 
@@ -202,7 +218,9 @@ Next: phase 2, device QSA state plus `qsa_pool`, `qsa_score` and `qsa_topk`.
 
 1. **[DONE]** CPU reference blockwise selector and chunked state; tests vs
    per-query at B=1 and causality.
-2. Device state buffers plus `qsa_pool`, `qsa_score`, `qsa_topk`; small-T parity.
+2. **[DONE, bring-up]** Device state buffers plus `qsa_pool`, `qsa_prepare_q`,
+   `qsa_score`, `qsa_topk`; small-T parity. The top-k is single-thread per
+   block and will be replaced in phase 5.
 3. `qsa_gather`, `qsa_attn`, `qsa_attn_back`, `qsa_scatter`; gradient checks.
 4. Chunked integration, checkpoint state, multi-chunk continuation parity.
 5. Scaling checks at 8k, 32k, 128k, then the 1M acceptance run.
@@ -292,6 +310,11 @@ ssh debby 'cd ~/qwen-reasoning-trainer && ./build/qwen-trainer run \
 - `QWEN4_MOE_QUANT=0` forces the F32 grouped fallback.
 - `QWEN4_MTP_WEIGHT=0` disables the auxiliary MTP loss without changing the
   adapter layout.
+- `QWEN4_QSA_DEVICE=1` uses the resident QSA pool/prepare/score/top-k path;
+  the host per-query selector is the default fallback.
+- `QWEN4_QSA_BLOCK` sets the blockwise query-block size (default 1). Long
+  device-QSA runs must raise it so the [nBlocks,NGroups] score buffer fits; the
+  current 64M-element guard errors otherwise.
 - `QWEN4_MOE_QUANT` and `QWEN4_TRACE_MOE` are debugging aids.
 - Grouped-expert adapters are pinned to `DeviceMoE` arenas; do not copy them
   into the global adapter arenas or the grouped kernels will use stale values.
