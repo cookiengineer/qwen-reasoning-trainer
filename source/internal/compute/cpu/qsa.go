@@ -221,3 +221,288 @@ func (b *Backend) QSATopK(scores, groups, counts compute.Buffer, cfg compute.Qwe
 	}
 	return nil
 }
+
+func qsaAttnCheck(cfg compute.Qwen4QSAConfig) error {
+	if cfg.HeadDim <= 0 || cfg.NHead <= 0 || cfg.NHeadKV <= 0 || cfg.NHead%cfg.NHeadKV != 0 ||
+		cfg.SeqLen <= 0 || cfg.TotalSel < 0 {
+		return fmt.Errorf("cpu: invalid QSA attention config")
+	}
+	return nil
+}
+
+// QSAGather implements compute.Qwen4QSABackend.
+func (b *Backend) QSAGather(kc, vc, selIdx, selOff, kSel, vSel compute.Buffer, cfg compute.Qwen4QSAConfig) error {
+	if err := qsaAttnCheck(cfg); err != nil {
+		return err
+	}
+	tk, err := tensor(kc)
+	if err != nil {
+		return err
+	}
+	tv, err := tensor(vc)
+	if err != nil {
+		return err
+	}
+	ti, err := tensor(selIdx)
+	if err != nil {
+		return err
+	}
+	to, err := tensor(selOff)
+	if err != nil {
+		return err
+	}
+	tks, err := tensor(kSel)
+	if err != nil {
+		return err
+	}
+	tvs, err := tensor(vSel)
+	if err != nil {
+		return err
+	}
+	row := cfg.HeadDim * cfg.NHeadKV
+	if len(tk.F32) < row*cfg.SeqLen || len(tv.F32) < row*cfg.SeqLen ||
+		len(ti.F32) < cfg.TotalSel || len(to.F32) < cfg.SeqLen+1 ||
+		len(tks.F32) < row*cfg.TotalSel || len(tvs.F32) < row*cfg.TotalSel {
+		return compute.ErrShape
+	}
+	for i := 0; i < cfg.SeqLen; i++ {
+		start, end := int(to.F32[i]), int(to.F32[i+1])
+		if start < 0 || end < start || end > cfg.TotalSel {
+			return compute.ErrShape
+		}
+		for j := start; j < end; j++ {
+			tok := int(ti.F32[j])
+			if tok < 0 || tok >= cfg.SeqLen {
+				return compute.ErrShape
+			}
+			copy(tks.F32[j*row:(j+1)*row], tk.F32[tok*row:(tok+1)*row])
+			copy(tvs.F32[j*row:(j+1)*row], tv.F32[tok*row:(tok+1)*row])
+		}
+	}
+	return nil
+}
+
+// QSAAttn implements compute.Qwen4QSABackend.
+func (b *Backend) QSAAttn(q, kSel, vSel, selOff, out compute.Buffer, cfg compute.Qwen4QSAConfig, scale float32) error {
+	if err := qsaAttnCheck(cfg); err != nil {
+		return err
+	}
+	tq, err := tensor(q)
+	if err != nil {
+		return err
+	}
+	tks, err := tensor(kSel)
+	if err != nil {
+		return err
+	}
+	tvs, err := tensor(vSel)
+	if err != nil {
+		return err
+	}
+	to, err := tensor(selOff)
+	if err != nil {
+		return err
+	}
+	tout, err := tensor(out)
+	if err != nil {
+		return err
+	}
+	hd, nHead, nKV := cfg.HeadDim, cfg.NHead, cfg.NHeadKV
+	row := hd * nKV
+	if len(tq.F32) < hd*nHead*cfg.SeqLen || len(tks.F32) < row*cfg.TotalSel ||
+		len(tvs.F32) < row*cfg.TotalSel || len(to.F32) < cfg.SeqLen+1 ||
+		len(tout.F32) < hd*nHead*cfg.SeqLen {
+		return compute.ErrShape
+	}
+	for i := 0; i < cfg.SeqLen; i++ {
+		start, end := int(to.F32[i]), int(to.F32[i+1])
+		if start < 0 || end < start || end > cfg.TotalSel {
+			return compute.ErrShape
+		}
+		n := end - start
+		if n == 0 {
+			continue
+		}
+		qq := compute.NewF32(hd, nHead, 1)
+		kk := compute.NewF32(hd, nKV, n)
+		vv := compute.NewF32(hd, nKV, n)
+		for h := 0; h < nHead; h++ {
+			copy(qq.F32[h*hd:(h+1)*hd], tq.F32[i*nHead*hd+h*hd:i*nHead*hd+(h+1)*hd])
+		}
+		for j := start; j < end; j++ {
+			copy(kk.F32[(j-start)*row:(j-start+1)*row], tks.F32[j*row:(j+1)*row])
+			copy(vv.F32[(j-start)*row:(j-start+1)*row], tvs.F32[j*row:(j+1)*row])
+		}
+		attn, err := compute.Attention(qq, kk, vv, nHead, nKV, scale, false)
+		if err != nil {
+			return err
+		}
+		copy(tout.F32[i*nHead*hd:i*nHead*hd+hd*nHead], attn.F32)
+	}
+	return nil
+}
+
+// QSAAttnBack implements compute.Qwen4QSABackend.
+func (b *Backend) QSAAttnBack(q, kSel, vSel, selOff, dOut, dQ, dKSel, dVSel compute.Buffer, cfg compute.Qwen4QSAConfig, scale float32) error {
+	if err := qsaAttnCheck(cfg); err != nil {
+		return err
+	}
+	tq, err := tensor(q)
+	if err != nil {
+		return err
+	}
+	tks, err := tensor(kSel)
+	if err != nil {
+		return err
+	}
+	tvs, err := tensor(vSel)
+	if err != nil {
+		return err
+	}
+	to, err := tensor(selOff)
+	if err != nil {
+		return err
+	}
+	td, err := tensor(dOut)
+	if err != nil {
+		return err
+	}
+	tdq, err := tensor(dQ)
+	if err != nil {
+		return err
+	}
+	tdks, err := tensor(dKSel)
+	if err != nil {
+		return err
+	}
+	tdvs, err := tensor(dVSel)
+	if err != nil {
+		return err
+	}
+	hd, nHead, nKV := cfg.HeadDim, cfg.NHead, cfg.NHeadKV
+	row := hd * nKV
+	if len(tq.F32) < hd*nHead*cfg.SeqLen || len(tks.F32) < row*cfg.TotalSel ||
+		len(tvs.F32) < row*cfg.TotalSel || len(to.F32) < cfg.SeqLen+1 ||
+		len(td.F32) < hd*nHead*cfg.SeqLen || len(tdq.F32) < hd*nHead*cfg.SeqLen ||
+		len(tdks.F32) < row*cfg.TotalSel || len(tdvs.F32) < row*cfg.TotalSel {
+		return compute.ErrShape
+	}
+	for i := range tdq.F32 {
+		tdq.F32[i] = 0
+	}
+	for i := range tdks.F32 {
+		tdks.F32[i] = 0
+	}
+	for i := range tdvs.F32 {
+		tdvs.F32[i] = 0
+	}
+	for i := 0; i < cfg.SeqLen; i++ {
+		start, end := int(to.F32[i]), int(to.F32[i+1])
+		if start < 0 || end < start || end > cfg.TotalSel {
+			return compute.ErrShape
+		}
+		n := end - start
+		if n == 0 {
+			continue
+		}
+		qq := compute.NewF32(hd, nHead, 1)
+		kk := compute.NewF32(hd, nKV, n)
+		vv := compute.NewF32(hd, nKV, n)
+		dd := compute.NewF32(hd, nHead, 1)
+		for h := 0; h < nHead; h++ {
+			copy(qq.F32[h*hd:(h+1)*hd], tq.F32[i*nHead*hd+h*hd:i*nHead*hd+(h+1)*hd])
+			copy(dd.F32[h*hd:(h+1)*hd], td.F32[i*nHead*hd+h*hd:i*nHead*hd+(h+1)*hd])
+		}
+		for j := start; j < end; j++ {
+			copy(kk.F32[(j-start)*row:(j-start+1)*row], tks.F32[j*row:(j+1)*row])
+			copy(vv.F32[(j-start)*row:(j-start+1)*row], tvs.F32[j*row:(j+1)*row])
+		}
+		qb, _ := b.Upload(qq)
+		kb, _ := b.Upload(kk)
+		vb, _ := b.Upload(vv)
+		db, _ := b.Upload(dd)
+		dqb, dkb, dvb, err := b.AttentionBackward(qb, kb, vb, db, nHead, nKV, scale, false)
+		b.Free(qb)
+		b.Free(kb)
+		b.Free(vb)
+		b.Free(db)
+		if err != nil {
+			return err
+		}
+		dq, err := b.Download(dqb)
+		b.Free(dqb)
+		if err != nil {
+			return err
+		}
+		dk, err := b.Download(dkb)
+		b.Free(dkb)
+		if err != nil {
+			return err
+		}
+		dv, err := b.Download(dvb)
+		b.Free(dvb)
+		if err != nil {
+			return err
+		}
+		copy(tdq.F32[i*nHead*hd:i*nHead*hd+hd*nHead], dq.F32)
+		for j := start; j < end; j++ {
+			copy(tdks.F32[j*row:(j+1)*row], dk.F32[(j-start)*row:(j-start+1)*row])
+			copy(tdvs.F32[j*row:(j+1)*row], dv.F32[(j-start)*row:(j-start+1)*row])
+		}
+	}
+	return nil
+}
+
+// QSAScatter implements compute.Qwen4QSABackend.
+func (b *Backend) QSAScatter(selIdx, selOff, dKSel, dVSel, dK, dV compute.Buffer, cfg compute.Qwen4QSAConfig) error {
+	if err := qsaAttnCheck(cfg); err != nil {
+		return err
+	}
+	ti, err := tensor(selIdx)
+	if err != nil {
+		return err
+	}
+	to, err := tensor(selOff)
+	if err != nil {
+		return err
+	}
+	tdks, err := tensor(dKSel)
+	if err != nil {
+		return err
+	}
+	tdvs, err := tensor(dVSel)
+	if err != nil {
+		return err
+	}
+	tdk, err := tensor(dK)
+	if err != nil {
+		return err
+	}
+	tdv, err := tensor(dV)
+	if err != nil {
+		return err
+	}
+	row := cfg.HeadDim * cfg.NHeadKV
+	if len(ti.F32) < cfg.TotalSel || len(to.F32) < cfg.SeqLen+1 ||
+		len(tdks.F32) < row*cfg.TotalSel || len(tdvs.F32) < row*cfg.TotalSel ||
+		len(tdk.F32) < row*cfg.SeqLen || len(tdv.F32) < row*cfg.SeqLen {
+		return compute.ErrShape
+	}
+	for i := 0; i < cfg.SeqLen; i++ {
+		start, end := int(to.F32[i]), int(to.F32[i+1])
+		if start < 0 || end < start || end > cfg.TotalSel {
+			return compute.ErrShape
+		}
+		for j := start; j < end; j++ {
+			tok := int(ti.F32[j])
+			if tok < 0 || tok >= cfg.SeqLen {
+				return compute.ErrShape
+			}
+			for e := 0; e < row; e++ {
+				tdk.F32[tok*row+e] += tdks.F32[j*row+e]
+				tdv.F32[tok*row+e] += tdvs.F32[j*row+e]
+			}
+		}
+	}
+	return nil
+}

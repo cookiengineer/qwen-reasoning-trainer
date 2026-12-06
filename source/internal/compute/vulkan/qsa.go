@@ -181,3 +181,199 @@ func (b *Backend) QSATopK(scores, groups, counts compute.Buffer, cfg compute.Qwe
 		push(uint32(cfg.NGroups), uint32(cfg.Budget), uint32(nBlocks), uint32(0)),
 		[3]uint32{uint32(nBlocks), 1, 1})
 }
+
+func qsaAttnCheck(cfg compute.Qwen4QSAConfig) error {
+	if cfg.HeadDim <= 0 || cfg.NHead <= 0 || cfg.NHeadKV <= 0 || cfg.NHead%cfg.NHeadKV != 0 ||
+		cfg.SeqLen <= 0 || cfg.TotalSel < 0 || cfg.MaxSel < 0 || cfg.MaxSel > 2304 {
+		return fmt.Errorf("vulkan: invalid QSA attention config")
+	}
+	return nil
+}
+
+// QSAGather implements compute.Qwen4QSABackend.
+func (b *Backend) QSAGather(kc, vc, selIdx, selOff, kSel, vSel compute.Buffer, cfg compute.Qwen4QSAConfig) error {
+	if err := qsaAttnCheck(cfg); err != nil {
+		return err
+	}
+	kb, err := asBuffer(kc)
+	if err != nil {
+		return err
+	}
+	vb, err := asBuffer(vc)
+	if err != nil {
+		return err
+	}
+	ib, err := asBuffer(selIdx)
+	if err != nil {
+		return err
+	}
+	ob, err := asBuffer(selOff)
+	if err != nil {
+		return err
+	}
+	ksb, err := asBuffer(kSel)
+	if err != nil {
+		return err
+	}
+	vsb, err := asBuffer(vSel)
+	if err != nil {
+		return err
+	}
+	row := cfg.HeadDim * cfg.NHeadKV
+	if kb.NumElements() < row*cfg.SeqLen || vb.NumElements() < row*cfg.SeqLen ||
+		ib.NumElements() < cfg.TotalSel || ob.NumElements() < cfg.SeqLen+1 ||
+		ksb.NumElements() < row*cfg.TotalSel || vsb.NumElements() < row*cfg.TotalSel {
+		return compute.ErrShape
+	}
+	if uint32(cfg.SeqLen) > maxWorkGroups {
+		return fmt.Errorf("vulkan: QSA gather dispatch too large")
+	}
+	return b.dispatch("qsa_gather", []*buffer{kb, vb, ib, ob, ksb, vsb},
+		push(uint32(cfg.HeadDim), uint32(cfg.NHeadKV), uint32(cfg.SeqLen), uint32(cfg.TotalSel), uint32(0), uint32(0), uint32(0), uint32(0)),
+		[3]uint32{uint32(cfg.SeqLen), 1, 1})
+}
+
+// QSAAttn implements compute.Qwen4QSABackend.
+func (b *Backend) QSAAttn(q, kSel, vSel, selOff, out compute.Buffer, cfg compute.Qwen4QSAConfig, scale float32) error {
+	if err := qsaAttnCheck(cfg); err != nil {
+		return err
+	}
+	qb, err := asBuffer(q)
+	if err != nil {
+		return err
+	}
+	ksb, err := asBuffer(kSel)
+	if err != nil {
+		return err
+	}
+	vsb, err := asBuffer(vSel)
+	if err != nil {
+		return err
+	}
+	ob, err := asBuffer(selOff)
+	if err != nil {
+		return err
+	}
+	outb, err := asBuffer(out)
+	if err != nil {
+		return err
+	}
+	hd, nHead, nKV := cfg.HeadDim, cfg.NHead, cfg.NHeadKV
+	row := hd * nKV
+	if qb.NumElements() < hd*nHead*cfg.SeqLen || ksb.NumElements() < row*cfg.TotalSel ||
+		vsb.NumElements() < row*cfg.TotalSel || ob.NumElements() < cfg.SeqLen+1 ||
+		outb.NumElements() < hd*nHead*cfg.SeqLen {
+		return compute.ErrShape
+	}
+	total := uint32(cfg.SeqLen * nHead)
+	if total > maxWorkGroups {
+		return fmt.Errorf("vulkan: QSA attention dispatch too large")
+	}
+	return b.dispatch("qsa_attn", []*buffer{qb, ksb, vsb, ob, outb},
+		push(uint32(hd), uint32(nHead), uint32(nKV), uint32(cfg.SeqLen), uint32(cfg.TotalSel), scale, uint32(0), uint32(0)),
+		[3]uint32{total, 1, 1})
+}
+
+// QSAAttnBack implements compute.Qwen4QSABackend.
+func (b *Backend) QSAAttnBack(q, kSel, vSel, selOff, dOut, dQ, dKSel, dVSel compute.Buffer, cfg compute.Qwen4QSAConfig, scale float32) error {
+	if err := qsaAttnCheck(cfg); err != nil {
+		return err
+	}
+	qb, err := asBuffer(q)
+	if err != nil {
+		return err
+	}
+	ksb, err := asBuffer(kSel)
+	if err != nil {
+		return err
+	}
+	vsb, err := asBuffer(vSel)
+	if err != nil {
+		return err
+	}
+	ob, err := asBuffer(selOff)
+	if err != nil {
+		return err
+	}
+	db, err := asBuffer(dOut)
+	if err != nil {
+		return err
+	}
+	dqb, err := asBuffer(dQ)
+	if err != nil {
+		return err
+	}
+	dksb, err := asBuffer(dKSel)
+	if err != nil {
+		return err
+	}
+	dvsb, err := asBuffer(dVSel)
+	if err != nil {
+		return err
+	}
+	hd, nHead, nKV := cfg.HeadDim, cfg.NHead, cfg.NHeadKV
+	row := hd * nKV
+	if qb.NumElements() < hd*nHead*cfg.SeqLen || ksb.NumElements() < row*cfg.TotalSel ||
+		vsb.NumElements() < row*cfg.TotalSel || ob.NumElements() < cfg.SeqLen+1 ||
+		db.NumElements() < hd*nHead*cfg.SeqLen || dqb.NumElements() < hd*nHead*cfg.SeqLen ||
+		dksb.NumElements() < row*cfg.TotalSel || dvsb.NumElements() < row*cfg.TotalSel {
+		return compute.ErrShape
+	}
+	zero, err := b.newZeroF32Buffer(dksb.NumElements())
+	if err != nil {
+		return err
+	}
+	defer b.Free(zero)
+	if err := b.Copy(dksb, zero); err != nil {
+		return err
+	}
+	if err := b.Copy(dvsb, zero); err != nil {
+		return err
+	}
+	if uint32(cfg.SeqLen) > maxWorkGroups {
+		return fmt.Errorf("vulkan: QSA attention backward dispatch too large")
+	}
+	return b.dispatch("qsa_attn_back", []*buffer{qb, ksb, vsb, ob, db, dqb, dksb, dvsb},
+		push(uint32(hd), uint32(nHead), uint32(nKV), uint32(cfg.SeqLen), uint32(cfg.TotalSel), scale, uint32(0), uint32(0)),
+		[3]uint32{uint32(cfg.SeqLen), 1, 1})
+}
+
+// QSAScatter implements compute.Qwen4QSABackend.
+func (b *Backend) QSAScatter(selIdx, selOff, dKSel, dVSel, dK, dV compute.Buffer, cfg compute.Qwen4QSAConfig) error {
+	if err := qsaAttnCheck(cfg); err != nil {
+		return err
+	}
+	if !b.caps.Float32Atomics {
+		return fmt.Errorf("vulkan: QSA scatter needs VK_EXT_shader_atomic_float")
+	}
+	ib, err := asBuffer(selIdx)
+	if err != nil {
+		return err
+	}
+	dksb, err := asBuffer(dKSel)
+	if err != nil {
+		return err
+	}
+	dvsb, err := asBuffer(dVSel)
+	if err != nil {
+		return err
+	}
+	dkb, err := asBuffer(dK)
+	if err != nil {
+		return err
+	}
+	dvb, err := asBuffer(dV)
+	if err != nil {
+		return err
+	}
+	row := cfg.HeadDim * cfg.NHeadKV
+	if ib.NumElements() < cfg.TotalSel || dksb.NumElements() < row*cfg.TotalSel ||
+		dvsb.NumElements() < row*cfg.TotalSel || dkb.NumElements() < row*cfg.SeqLen ||
+		dvb.NumElements() < row*cfg.SeqLen {
+		return compute.ErrShape
+	}
+	total := uint32(cfg.TotalSel * row)
+	return b.dispatch1D("qsa_scatter", []*buffer{ib, dksb, dvsb, dkb, dvb}, total, func(base uint32) []byte {
+		return push(uint32(cfg.HeadDim), uint32(cfg.NHeadKV), uint32(cfg.TotalSel), base)
+	})
+}

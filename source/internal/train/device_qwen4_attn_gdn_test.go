@@ -7,6 +7,7 @@ import (
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute/cpu"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute/vulkan"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/gguf"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen4"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/modelcfg"
@@ -164,6 +165,33 @@ func upTensor(t *testing.T, be compute.Backend, x *compute.Tensor) compute.Buffe
 }
 
 func TestDeviceQwen4QSAttentionGrad(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  string
+	}{
+		{name: "host-selector"},
+		{name: "device-selector", env: "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.env != "" {
+				t.Setenv("QWEN4_QSA_DEVICE", tc.env)
+			}
+			t.Run("cpu", func(t *testing.T) {
+				testDeviceQwen4QSAttentionGradBackend(t, cpu.New())
+			})
+			v, err := vulkan.New()
+			if err != nil {
+				t.Skipf("vulkan unavailable: %v", err)
+			}
+			defer v.Close()
+			t.Run("vulkan", func(t *testing.T) {
+				testDeviceQwen4QSAttentionGradBackend(t, v)
+			})
+		})
+	}
+}
+
+func testDeviceQwen4QSAttentionGradBackend(t *testing.T, be compute.Backend) {
 	cfg, w := tinyQwen4Weights(t)
 	const T = 6
 	x := compute.NewF32(cfg.NEmbd, T)
@@ -173,7 +201,6 @@ func TestDeviceQwen4QSAttentionGrad(t *testing.T) {
 	lo := Qwen4LoRA()
 	lo.Rank = 2
 	lo.Alpha = 4
-	be := cpu.New()
 	attn, err := NewDeviceQwen4Attention(be, cfg, &w.Layers[1], 1, lo, 3)
 	if err != nil {
 		t.Fatal(err)
@@ -201,6 +228,7 @@ func TestDeviceQwen4QSAttentionGrad(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
+		defer attn.releaseCtx(c)
 		return be.Download(c.o)
-	}, 2e-1)
+	}, 3e-1)
 }

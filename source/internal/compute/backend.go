@@ -374,6 +374,12 @@ type Qwen4QSAConfig struct {
 	RotDims   int
 	RopeTheta float64
 	Eps       float32
+
+	// Selected-attention geometry.
+	HeadDim  int
+	NHeadKV  int
+	TotalSel int
+	MaxSel   int
 }
 
 // Qwen4QSABackend implements the device side of Qwen4 sparse-attention
@@ -393,4 +399,16 @@ type Qwen4QSABackend interface {
 	// QSATopK writes up to Budget group indices per block into groups
 	// [nBlocks,Budget] and the selected counts into counts [nBlocks].
 	QSATopK(scores, groups, counts Buffer, cfg Qwen4QSAConfig) error
+
+	// QSAGather copies kc/vc [HeadDim,NHeadKV,SeqLen] into the compact
+	// kSel/vSel [HeadDim,NHeadKV,TotalSel] using selIdx/selOff.
+	QSAGather(kc, vc, selIdx, selOff, kSel, vSel Buffer, cfg Qwen4QSAConfig) error
+	// QSAAttn runs selected attention. q/out are [HeadDim,NHead,SeqLen].
+	QSAAttn(q, kSel, vSel, selOff, out Buffer, cfg Qwen4QSAConfig, scale float32) error
+	// QSAAttnBack writes dQ [HeadDim,NHead,SeqLen] and the per-selected-slot
+	// gradients dKSel/dVSel [HeadDim,NHeadKV,TotalSel].
+	QSAAttnBack(q, kSel, vSel, selOff, dOut, dQ, dKSel, dVSel Buffer, cfg Qwen4QSAConfig, scale float32) error
+	// QSAScatter adds dKSel/dVSel into dK/dV [HeadDim,NHeadKV,SeqLen] at the
+	// selected token positions. dK/dV must be zeroed by the caller.
+	QSAScatter(selIdx, selOff, dKSel, dVSel, dK, dV Buffer, cfg Qwen4QSAConfig) error
 }

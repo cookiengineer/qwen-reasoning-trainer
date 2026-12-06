@@ -1751,3 +1751,90 @@ func TestVulkanGroupedMoE(t *testing.T) {
 		compare(t, tc.name, down(t, v, vo), down(t, c, co))
 	}
 }
+
+func TestVulkanQSASelectedAttention(t *testing.T) {
+	c, v := newBackends(t)
+	cb := c.(compute.Qwen4QSABackend)
+	vb := v.(compute.Qwen4QSABackend)
+	const hd, nHead, nKV, T = 4, 2, 1, 10
+	sel := make([][]int32, T)
+	selIdx := make([]float32, 0)
+	selOff := make([]float32, T+1)
+	for i := 0; i < T; i++ {
+		start := i - 3
+		if start < 0 {
+			start = 0
+		}
+		for j := start; j <= i; j++ {
+			sel[i] = append(sel[i], int32(j))
+			selIdx = append(selIdx, float32(j))
+		}
+		selOff[i+1] = float32(len(selIdx))
+	}
+	total := len(selIdx)
+	q := qsaRandV(hd*nHead*T, 61)
+	kc := qsaRandV(hd*nKV*T, 63)
+	vc := qsaRandV(hd*nKV*T, 65)
+	dOut := qsaRandV(hd*nHead*T, 67)
+	cfg := compute.Qwen4QSAConfig{HeadDim: hd, NHead: nHead, NHeadKV: nKV, SeqLen: T, TotalSel: total, MaxSel: 4}
+	up := func(t *testing.T, b compute.Backend, dims []int, vals []float32) compute.Buffer {
+		buf, err := b.Upload(&compute.Tensor{Dims: dims, F32: vals})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return buf
+	}
+	type side struct {
+		b                   compute.Backend
+		q, kc, vc, dOut     compute.Buffer
+		idx, off            compute.Buffer
+		kSel, vSel, out, dq compute.Buffer
+		dks, dvs, dk, dv    compute.Buffer
+	}
+	mk := func(b compute.Backend) side {
+		return side{
+			b: b,
+			q: up(t, b, []int{hd, nHead, T}, q), kc: up(t, b, []int{hd, nKV, T}, kc),
+			vc: up(t, b, []int{hd, nKV, T}, vc), dOut: up(t, b, []int{hd, nHead, T}, dOut),
+			idx: up(t, b, []int{total}, selIdx), off: up(t, b, []int{T + 1}, selOff),
+			kSel: up(t, b, []int{hd, nKV, total}, make([]float32, hd*nKV*total)),
+			vSel: up(t, b, []int{hd, nKV, total}, make([]float32, hd*nKV*total)),
+			out:  up(t, b, []int{hd, nHead, T}, make([]float32, hd*nHead*T)),
+			dq:   up(t, b, []int{hd, nHead, T}, make([]float32, hd*nHead*T)),
+			dks:  up(t, b, []int{hd, nKV, total}, make([]float32, hd*nKV*total)),
+			dvs:  up(t, b, []int{hd, nKV, total}, make([]float32, hd*nKV*total)),
+			dk:   up(t, b, []int{hd, nKV, T}, make([]float32, hd*nKV*T)),
+			dv:   up(t, b, []int{hd, nKV, T}, make([]float32, hd*nKV*T)),
+		}
+	}
+	run := func(t *testing.T, s side, qsa compute.Qwen4QSABackend) {
+		if err := qsa.QSAGather(s.kc, s.vc, s.idx, s.off, s.kSel, s.vSel, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if err := qsa.QSAAttn(s.q, s.kSel, s.vSel, s.off, s.out, cfg, 0.5); err != nil {
+			t.Fatal(err)
+		}
+		if err := qsa.QSAAttnBack(s.q, s.kSel, s.vSel, s.off, s.dOut, s.dq, s.dks, s.dvs, cfg, 0.5); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cl, vl := mk(c), mk(v)
+	run(t, cl, cb)
+	run(t, vl, vb)
+	compare(t, "gather-k", down(t, v, vl.kSel), down(t, c, cl.kSel))
+	compare(t, "gather-v", down(t, v, vl.vSel), down(t, c, cl.vSel))
+	compare(t, "attn", down(t, v, vl.out), down(t, c, cl.out))
+	compare(t, "attn-dq", down(t, v, vl.dq), down(t, c, cl.dq))
+	compare(t, "attn-dks", down(t, v, vl.dks), down(t, c, cl.dks))
+	compare(t, "attn-dvs", down(t, v, vl.dvs), down(t, c, cl.dvs))
+	if v.Capabilities().Float32Atomics {
+		if err := cb.QSAScatter(cl.idx, cl.off, cl.dks, cl.dvs, cl.dk, cl.dv, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if err := vb.QSAScatter(vl.idx, vl.off, vl.dks, vl.dvs, vl.dk, vl.dv, cfg); err != nil {
+			t.Fatal(err)
+		}
+		compare(t, "scatter-k", down(t, v, vl.dk), down(t, c, cl.dk))
+		compare(t, "scatter-v", down(t, v, vl.dv), down(t, c, cl.dv))
+	}
+}

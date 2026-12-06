@@ -164,13 +164,15 @@ Inference and training now share a chunk-persistent `QSAState`, a
 exactly the per-query path; larger blocks choose one group set per query block
 and keep each query's causal tail.
 
-The device backend has `qsa_pool`, `qsa_prepare_q`, `qsa_score` and `qsa_topk`
-kernels plus a CPU reference. `QWEN4_QSA_DEVICE=1` selects the resident path;
-the host selector remains the default/fallback. `QWEN4_QSA_BLOCK` sets the
-block size (default 1). The current top-k kernel is correctness-first (one
-thread per block), and long runs need a raised block size so the
-`[nBlocks,NGroups]` score buffer fits; the parallel 1M top-k and gather/
-attention/backward kernels are the next phase.
+The device backend has `qsa_pool`, `qsa_prepare_q`, `qsa_score`, `qsa_topk`,
+`qsa_gather`, `qsa_attn`, `qsa_attn_back` and `qsa_scatter` kernels plus a CPU
+reference. `QWEN4_QSA_DEVICE=1` selects the resident path; the host selector
+remains the default/fallback. `QWEN4_QSA_BLOCK` sets the block size (default
+1). The current top-k kernel is correctness-first (one thread per block), the
+selected attention handles up to 2304 keys per query, and long runs need a
+raised block size so the `[nBlocks,NGroups]` score buffer fits. The host still
+packs the selection into the compact gather buffer; device-side packing,
+chunked state and the parallel 1M top-k remain.
 
 ### MTP / speculative decoding
 

@@ -1,0 +1,41 @@
+#version 450
+// Gather the selected K/V tokens into a compact buffer. One workgroup per
+// query; selOff[query]..selOff[query+1] is the query's segment.
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly  buffer KC     { float kc[];     };
+layout(binding = 1) readonly  buffer VC     { float vc[];     };
+layout(binding = 2) readonly  buffer SelIdx { float selIdx[]; };
+layout(binding = 3) readonly  buffer SelOff { float selOff[]; };
+layout(binding = 4) writeonly buffer KSel   { float kSel[];   };
+layout(binding = 5) writeonly buffer VSel   { float vSel[];   };
+
+layout(push_constant) uniform P {
+    uint hd;
+    uint nKV;
+    uint seqLen;
+    uint totalSel;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    uint pad3;
+} p;
+
+void main() {
+    uint i = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    if (i >= p.seqLen) {
+        return;
+    }
+    uint start = uint(selOff[i]);
+    uint end = uint(selOff[i+1]);
+    uint row = p.hd * p.nKV;
+    for (uint j = start; j < end; j++) {
+        uint tok = uint(selIdx[j]);
+        for (uint e = lane; e < row; e += 64u) {
+            kSel[j * row + e] = kc[tok * row + e];
+            vSel[j * row + e] = vc[tok * row + e];
+        }
+    }
+}

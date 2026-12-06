@@ -1,0 +1,32 @@
+#version 450
+// Scatter-add the per-slot K/V gradients back into the full dK/dV buffers.
+
+#extension GL_EXT_shader_atomic_float : require
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly buffer SelIdx { float selIdx[]; };
+layout(binding = 1) readonly buffer DKSel  { float dkSel[];  };
+layout(binding = 2) readonly buffer DVSel  { float dvSel[];  };
+layout(binding = 3)          buffer DK     { float dk[];     };
+layout(binding = 4)          buffer DV     { float dv[];     };
+
+layout(push_constant) uniform P {
+    uint hd;
+    uint nKV;
+    uint totalSel;
+    uint base;
+} p;
+
+void main() {
+    uint row = p.hd * p.nKV;
+    uint i = gl_GlobalInvocationID.x + p.base;
+    if (i >= p.totalSel * row) {
+        return;
+    }
+    uint slot = i / row;
+    uint e = i % row;
+    uint tok = uint(selIdx[slot]);
+    atomicAdd(dk[tok * row + e], dkSel[slot * row + e]);
+    atomicAdd(dv[tok * row + e], dvSel[slot * row + e]);
+}

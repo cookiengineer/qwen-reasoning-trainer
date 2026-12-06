@@ -1,0 +1,75 @@
+#version 450
+// Selected attention: one workgroup per (query,head). The query only attends
+// to its compact K/V segment [selOff[i],selOff[i+1]).
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly  buffer Q      { float q[];      };
+layout(binding = 1) readonly  buffer KSel   { float kSel[];   };
+layout(binding = 2) readonly  buffer VSel   { float vSel[];   };
+layout(binding = 3) readonly  buffer SelOff { float selOff[]; };
+layout(binding = 4) writeonly buffer Out    { float outv[];   };
+
+layout(push_constant) uniform P {
+    uint  hd;
+    uint  nHead;
+    uint  nKV;
+    uint  seqLen;
+    uint  totalSel;
+    float scale;
+    uint  pad0;
+    uint  pad1;
+} p;
+
+#define MAXSEL 2304
+shared float prob[MAXSEL];
+shared float red[64];
+
+void main() {
+    uint idx = gl_WorkGroupID.x;
+    uint i = idx / p.nHead;
+    uint h = idx % p.nHead;
+    uint lane = gl_LocalInvocationID.x;
+    if (i >= p.seqLen) {
+        return;
+    }
+    uint start = uint(selOff[i]);
+    uint end = uint(selOff[i+1]);
+    uint n = end - start;
+    if (n == 0u || n > MAXSEL) {
+        return;
+    }
+    uint kv = h / (p.nHead / p.nKV);
+    uint row = p.hd * p.nKV;
+    for (uint j = lane; j < n; j += 64u) {
+        float dot = 0.0;
+        for (uint d = 0u; d < p.hd; d++) {
+            dot += q[(i * p.nHead + h) * p.hd + d] * kSel[(start + j) * row + kv * p.hd + d];
+        }
+        prob[j] = dot * p.scale;
+    }
+    barrier();
+    if (lane == 0u) {
+        float mx = -3.0e38;
+        for (uint j = 0u; j < n; j++) {
+            if (prob[j] > mx) {
+                mx = prob[j];
+            }
+        }
+        float sum = 0.0;
+        for (uint j = 0u; j < n; j++) {
+            prob[j] = exp(prob[j] - mx);
+            sum += prob[j];
+        }
+        red[0] = sum;
+    }
+    barrier();
+    float inv = 1.0 / red[0];
+    for (uint d = lane; d < p.hd; d += 64u) {
+        float acc = 0.0;
+        for (uint j = 0u; j < n; j++) {
+            acc += prob[j] * vSel[(start + j) * row + kv * p.hd + d];
+        }
+        outv[(i * p.nHead + h) * p.hd + d] = acc * inv;
+    }
+}

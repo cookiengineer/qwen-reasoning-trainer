@@ -27,6 +27,7 @@ type DeviceQwen4Attention struct {
 	hasQSA                       bool
 	qsaEnabled                   bool
 	qsa                          *devQSAState
+	qsaSeqLen                    int
 	il                           int
 	lw                           *qwen4.LayerWeights
 }
@@ -81,6 +82,9 @@ type qwen4AttentionCtx struct {
 	x, qg, qPre, kPre, vn, gateSig, qR, kR, attn0, attn, attnFlat, o compute.Buffer
 	uQ, uK, uV, uO                                                   compute.Buffer
 	qsaSel                                                           [][]int32
+	qsaSelIdx, qsaSelOff, qsaKSel, qsaVSel                           compute.Buffer
+	qsaTotal, qsaMaxSel                                              int
+	qsaDevice                                                        bool
 }
 
 type qwen4AttentionGrads struct {
@@ -255,6 +259,7 @@ func (d *DeviceQwen4Attention) releaseCtx(c *qwen4AttentionCtx) {
 	}
 	freeBufs(d.be, &c.qg, &c.uQ, &c.qPre, &c.kPre, &c.vn, &c.gateSig,
 		&c.qR, &c.kR, &c.attn0, &c.attn, &c.attnFlat, &c.o, &c.uK, &c.uV, &c.uO)
+	freeBufs(d.be, &c.qsaSelIdx, &c.qsaSelOff, &c.qsaKSel, &c.qsaVSel)
 }
 
 // Free releases the attention weights and adapters.

@@ -142,3 +142,110 @@ func TestQSAKernelsMatchReference(t *testing.T) {
 		}
 	}
 }
+
+func TestQSASelectedAttention(t *testing.T) {
+	const hd, nHead, nKV, T = 4, 2, 1, 5
+	sel := [][]int32{{0}, {0, 1}, {1, 2, 3}, {0, 3}, {2, 4}}
+	var selIdx []float32
+	selOff := make([]float32, T+1)
+	for i := range sel {
+		selIdx = append(selIdx, float32Slice(sel[i])...)
+		selOff[i+1] = float32(len(selIdx))
+	}
+	total := len(selIdx)
+	q := &compute.Tensor{Dims: []int{hd, nHead, T}, F32: qsaTestRand(hd*nHead*T, 51)}
+	kc := &compute.Tensor{Dims: []int{hd, nKV, T}, F32: qsaTestRand(hd*nKV*T, 53)}
+	vc := &compute.Tensor{Dims: []int{hd, nKV, T}, F32: qsaTestRand(hd*nKV*T, 55)}
+	cfg := compute.Qwen4QSAConfig{HeadDim: hd, NHead: nHead, NHeadKV: nKV, SeqLen: T, TotalSel: total, MaxSel: total}
+	be := New()
+	up := func(tn *compute.Tensor) compute.Buffer {
+		b, err := be.Upload(tn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	qb, kcb, vcb := up(q), up(kc), up(vc)
+	idxB, _ := be.Upload(&compute.Tensor{Dims: []int{total}, F32: selIdx})
+	offB, _ := be.Upload(&compute.Tensor{Dims: []int{T + 1}, F32: selOff})
+	kSelB, _ := be.Upload(compute.NewF32(hd, nKV, total))
+	vSelB, _ := be.Upload(compute.NewF32(hd, nKV, total))
+	if err := be.QSAGather(kcb, vcb, idxB, offB, kSelB, vSelB, cfg); err != nil {
+		t.Fatal(err)
+	}
+	outB, _ := be.Upload(compute.NewF32(hd, nHead, T))
+	if err := be.QSAAttn(qb, kSelB, vSelB, offB, outB, cfg, 0.5); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := be.Download(outB)
+	want, err := qwen4.AttentionSelected(q, kc, vc, sel, nHead, nKV, hd, 0.5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range out.F32 {
+		if math.Abs(float64(out.F32[i]-want.F32[i])) > 1e-5 {
+			t.Fatalf("attn[%d]: %g != %g", i, out.F32[i], want.F32[i])
+		}
+	}
+
+	dOut := &compute.Tensor{Dims: []int{hd, nHead, T}, F32: qsaTestRand(hd*nHead*T, 57)}
+	dOutB := up(dOut)
+	dQB, _ := be.Upload(compute.NewF32(hd, nHead, T))
+	dKSelB, _ := be.Upload(compute.NewF32(hd, nKV, total))
+	dVSelB, _ := be.Upload(compute.NewF32(hd, nKV, total))
+	if err := be.QSAAttnBack(qb, kSelB, vSelB, offB, dOutB, dQB, dKSelB, dVSelB, cfg, 0.5); err != nil {
+		t.Fatal(err)
+	}
+	dKB, _ := be.Upload(compute.NewF32(hd, nKV, T))
+	dVB, _ := be.Upload(compute.NewF32(hd, nKV, T))
+	if err := be.QSAScatter(idxB, offB, dKSelB, dVSelB, dKB, dVB, cfg); err != nil {
+		t.Fatal(err)
+	}
+	dQ, _ := be.Download(dQB)
+	dK, _ := be.Download(dKB)
+	dV, _ := be.Download(dVB)
+
+	obj := func(qv, kv, vv []float32) float64 {
+		qt := &compute.Tensor{Dims: q.Dims, F32: qv}
+		kt := &compute.Tensor{Dims: kc.Dims, F32: kv}
+		vt := &compute.Tensor{Dims: vc.Dims, F32: vv}
+		o, err := qwen4.AttentionSelected(qt, kt, vt, sel, nHead, nKV, hd, 0.5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sum float64
+		for i, v := range o.F32 {
+			sum += float64(v) * float64(dOut.F32[i])
+		}
+		return sum
+	}
+	eps := float32(1e-3)
+	check := func(name string, idx int, analytic float32, base []float32, fn func([]float32) float64) {
+		v := append([]float32(nil), base...)
+		v[idx] += eps
+		fp := fn(v)
+		v[idx] = base[idx] - eps
+		fm := fn(v)
+		num := (fp - fm) / (2 * float64(eps))
+		if math.Abs(num-float64(analytic)) > 3e-2*math.Max(1, math.Abs(num)) {
+			t.Fatalf("%s[%d]: analytic %g numeric %g", name, idx, analytic, num)
+		}
+	}
+	for _, idx := range []int{0, len(q.F32) / 2, len(q.F32) - 1} {
+		check("q", idx, dQ.F32[idx], q.F32, func(v []float32) float64 { return obj(v, kc.F32, vc.F32) })
+	}
+	for _, idx := range []int{0, len(kc.F32) / 2, len(kc.F32) - 1} {
+		check("k", idx, dK.F32[idx], kc.F32, func(v []float32) float64 { return obj(q.F32, v, vc.F32) })
+	}
+	for _, idx := range []int{0, len(vc.F32) / 2, len(vc.F32) - 1} {
+		check("v", idx, dV.F32[idx], vc.F32, func(v []float32) float64 { return obj(q.F32, kc.F32, v) })
+	}
+}
+
+func float32Slice(v []int32) []float32 {
+	out := make([]float32, len(v))
+	for i := range v {
+		out[i] = float32(v[i])
+	}
+	return out
+}

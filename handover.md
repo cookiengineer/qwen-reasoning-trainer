@@ -170,8 +170,23 @@ Phase 2 (device pool/selection) is complete:
 - the top-k kernel is correctness-first (one thread per block), not the final
   1M parallel reduction
 
-Next: phase 3, device gather/attention/backward/scatter plus chunked state;
-phase 5 replaces the single-thread top-k and adds the two-level hierarchy.
+Phase 3 (device selected attention) is complete:
+
+- `QSAGather`, `QSAAttn`, `QSAAttnBack`, `QSAScatter` in the backend contract
+- CPU reference plus Vulkan `qsa_gather`, `qsa_attn`, `qsa_attn_back`,
+  `qsa_scatter` kernels
+- `DeviceQwen4Attention` uses them for the forward and backward when
+  `QWEN4_QSA_DEVICE=1`; the host per-query loop remains the fallback
+- selected attention is capped at 2304 keys per query for the bring-up kernel;
+  longer selections fall back to the host loop
+- scatter uses float atomics on Vulkan and falls back to the host backward when
+  the device lacks them
+- tests cover CPU finite-difference gradients, Vulkan kernel parity, and the
+  full QSA attention block gradient on CPU and Vulkan for both selectors
+
+Next: phase 4, chunked device QSA state and continuation; phase 5 replaces the
+single-thread top-k, removes the host selection packing, and adds the two-level
+1M hierarchy.
 
 ### Target Design
 
@@ -222,7 +237,9 @@ phase 5 replaces the single-thread top-k and adds the two-level hierarchy.
 2. **[DONE, bring-up]** Device state buffers plus `qsa_pool`, `qsa_prepare_q`,
    `qsa_score`, `qsa_topk`; small-T parity. The top-k is single-thread per
    block and will be replaced in phase 5.
-3. `qsa_gather`, `qsa_attn`, `qsa_attn_back`, `qsa_scatter`; gradient checks.
+3. **[DONE, bring-up]** `qsa_gather`, `qsa_attn`, `qsa_attn_back`,
+   `qsa_scatter`; gradient checks. MAXSEL is 2304; the selection packing is
+   still host-side.
 4. Chunked integration, checkpoint state, multi-chunk continuation parity.
 5. Scaling checks at 8k, 32k, 128k, then the 1M acceptance run.
 
@@ -311,11 +328,15 @@ ssh debby 'cd ~/qwen-reasoning-trainer && ./build/qwen-trainer run \
 - `QWEN4_MOE_QUANT=0` forces the F32 grouped fallback.
 - `QWEN4_MTP_WEIGHT=0` disables the auxiliary MTP loss without changing the
   adapter layout.
-- `QWEN4_QSA_DEVICE=1` uses the resident QSA pool/prepare/score/top-k path;
-  the host per-query selector is the default fallback.
+- `QWEN4_QSA_DEVICE=1` uses the resident QSA pool/prepare/score/top-k plus
+  gather/attention/backward/scatter path; the host per-query path is the
+  default fallback.
 - `QWEN4_QSA_BLOCK` sets the blockwise query-block size (default 1). Long
   device-QSA runs must raise it so the [nBlocks,NGroups] score buffer fits; the
   current 64M-element guard errors otherwise.
+- The selected-attention kernel handles at most 2304 keys per query. Longer
+  selections fall back to the host loop. Vulkan scatter needs
+  VK_EXT_shader_atomic_float; without it the backward falls back to host.
 - `QWEN4_MOE_QUANT` and `QWEN4_TRACE_MOE` are debugging aids.
 - Grouped-expert adapters are pinned to `DeviceMoE` arenas; do not copy them
   into the global adapter arenas or the grouped kernels will use stale values.

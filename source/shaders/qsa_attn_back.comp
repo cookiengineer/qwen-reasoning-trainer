@@ -1,0 +1,111 @@
+#version 450
+// Backward for selected attention. One workgroup per query; q heads are
+// processed in sequence so dK/dV for the query's selected slots are written
+// exactly once per head and accumulated without cross-workgroup races.
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly  buffer Q      { float q[];      };
+layout(binding = 1) readonly  buffer KSel   { float kSel[];   };
+layout(binding = 2) readonly  buffer VSel   { float vSel[];   };
+layout(binding = 3) readonly  buffer SelOff { float selOff[]; };
+layout(binding = 4) readonly  buffer DOut   { float dOut[];   };
+layout(binding = 5) writeonly buffer DQ     { float dq[];     };
+layout(binding = 6)          buffer DKSel  { float dkSel[];  };
+layout(binding = 7)          buffer DVSel  { float dvSel[];  };
+
+layout(push_constant) uniform P {
+    uint  hd;
+    uint  nHead;
+    uint  nKV;
+    uint  seqLen;
+    uint  totalSel;
+    float scale;
+    uint  pad0;
+    uint  pad1;
+} p;
+
+#define MAXSEL 2304
+shared float prob[MAXSEL];
+shared float ds[MAXSEL];
+shared float red[64];
+
+void main() {
+    uint i = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    if (i >= p.seqLen) {
+        return;
+    }
+    uint start = uint(selOff[i]);
+    uint end = uint(selOff[i+1]);
+    uint n = end - start;
+    if (n == 0u || n > MAXSEL) {
+        return;
+    }
+    uint row = p.hd * p.nKV;
+    uint group = p.nHead / p.nKV;
+    for (uint h = 0u; h < p.nHead; h++) {
+        uint kv = h / group;
+        for (uint j = lane; j < n; j += 64u) {
+            float dot = 0.0;
+            for (uint d = 0u; d < p.hd; d++) {
+                dot += q[(i * p.nHead + h) * p.hd + d] * kSel[(start + j) * row + kv * p.hd + d];
+            }
+            prob[j] = dot * p.scale;
+        }
+        barrier();
+        if (lane == 0u) {
+            float mx = -3.0e38;
+            for (uint j = 0u; j < n; j++) {
+                if (prob[j] > mx) {
+                    mx = prob[j];
+                }
+            }
+            float sum = 0.0;
+            for (uint j = 0u; j < n; j++) {
+                prob[j] = exp(prob[j] - mx);
+                sum += prob[j];
+            }
+            float inv = 1.0 / sum;
+            for (uint j = 0u; j < n; j++) {
+                prob[j] *= inv;
+            }
+        }
+        barrier();
+        for (uint j = lane; j < n; j += 64u) {
+            float dot = 0.0;
+            for (uint d = 0u; d < p.hd; d++) {
+                dot += dOut[(i * p.nHead + h) * p.hd + d] * vSel[(start + j) * row + kv * p.hd + d];
+            }
+            ds[j] = dot;
+        }
+        barrier();
+        if (lane == 0u) {
+            float pdot = 0.0;
+            for (uint j = 0u; j < n; j++) {
+                pdot += prob[j] * ds[j];
+            }
+            red[0] = pdot;
+        }
+        barrier();
+        float pdot = red[0];
+        for (uint j = lane; j < n; j += 64u) {
+            ds[j] = prob[j] * (ds[j] - pdot);
+        }
+        barrier();
+        for (uint d = lane; d < p.hd; d += 64u) {
+            float acc = 0.0;
+            for (uint j = 0u; j < n; j++) {
+                acc += ds[j] * p.scale * kSel[(start + j) * row + kv * p.hd + d];
+            }
+            dq[(i * p.nHead + h) * p.hd + d] = acc;
+        }
+        for (uint j = lane; j < n; j += 64u) {
+            for (uint d = 0u; d < p.hd; d++) {
+                dkSel[(start + j) * row + kv * p.hd + d] += ds[j] * p.scale * q[(i * p.nHead + h) * p.hd + d];
+                dvSel[(start + j) * row + kv * p.hd + d] += prob[j] * dOut[(i * p.nHead + h) * p.hd + d];
+            }
+        }
+        barrier();
+    }
+}

@@ -31,6 +31,7 @@ func (d *DeviceQwen4Attention) qsaForward(ctx *qwen4AttentionCtx, positions []in
 	cfg := d.cfg
 	hd := cfg.HeadDim
 	T := ctx.qR.Dims()[2]
+	d.qsaSeqLen = T
 	r := cfg.CompressRatio(d.il)
 	qb, uQ, err := d.indexerQ.forward(ctx.x)
 	if err != nil {
@@ -43,8 +44,10 @@ func (d *DeviceQwen4Attention) qsaForward(ctx *qwen4AttentionCtx, positions []in
 		return nil, nil, err
 	}
 	var sel [][]int32
+	var qbe compute.Qwen4QSABackend
 	if qwen4.QSADeviceEnabled() {
-		if qbe, ok := be.(compute.Qwen4QSABackend); ok {
+		if got, ok := be.(compute.Qwen4QSABackend); ok {
+			qbe = got
 			sel, err = d.qsaDeviceSelect(qbe, qb, kb, positions)
 			if err != nil {
 				be.Free(qb)
@@ -71,6 +74,15 @@ func (d *DeviceQwen4Attention) qsaForward(ctx *qwen4AttentionCtx, positions []in
 	be.Free(uK)
 	if err != nil {
 		return nil, nil, err
+	}
+	if qbe != nil {
+		out, ok, err := d.qsaDeviceAttention(ctx, qbe, sel)
+		if err != nil {
+			return nil, nil, err
+		}
+		if ok {
+			return out, sel, nil
+		}
 	}
 	host := compute.NewF32(hd, cfg.NHead, T)
 	qView, err := be.Reshape(ctx.qR, []int{hd * cfg.NHead, T})
@@ -134,6 +146,14 @@ func (d *DeviceQwen4Attention) qsaBackward(ctx *qwen4AttentionCtx, dOut compute.
 	cfg := d.cfg
 	hd := cfg.HeadDim
 	T := ctx.qR.Dims()[2]
+	if ctx.qsaDevice {
+		if qbe, ok := be.(compute.Qwen4QSABackend); ok {
+			caps := be.Capabilities()
+			if caps.Float32Atomics || caps.HostFallback {
+				return d.qsaDeviceBackward(ctx, qbe, dOut)
+			}
+		}
+	}
 	dHost, err := be.Download(dOut)
 	if err != nil {
 		return nil, nil, nil, err
@@ -328,4 +348,162 @@ func (d *DeviceQwen4Attention) qsaDeviceSelect(qbe compute.Qwen4QSABackend, qRaw
 		}
 	}
 	return sel, nil
+}
+
+// packQSASelection flattens per-query token selections for the device path.
+func packQSASelection(be compute.Backend, sel [][]int32) (compute.Buffer, compute.Buffer, int, int, error) {
+	idx := make([]float32, 0)
+	off := make([]float32, len(sel)+1)
+	maxSel := 0
+	for i, list := range sel {
+		if len(list) > maxSel {
+			maxSel = len(list)
+		}
+		for _, v := range list {
+			idx = append(idx, float32(v))
+		}
+		off[i+1] = float32(len(idx))
+	}
+	idxB, err := be.Upload(&compute.Tensor{Dims: []int{len(idx)}, F32: idx})
+	if err != nil {
+		return nil, nil, 0, 0, err
+	}
+	offB, err := be.Upload(&compute.Tensor{Dims: []int{len(off)}, F32: off})
+	if err != nil {
+		be.Free(idxB)
+		return nil, nil, 0, 0, err
+	}
+	return idxB, offB, len(idx), maxSel, nil
+}
+
+func (d *DeviceQwen4Attention) qsaAttnConfig(totalSel, maxSel int) compute.Qwen4QSAConfig {
+	cfg := d.cfg
+	return compute.Qwen4QSAConfig{
+		HeadDim: cfg.HeadDim, NHead: cfg.NHead, NHeadKV: cfg.NHeadKV,
+		SeqLen: d.qsaSeqLen, TotalSel: totalSel, MaxSel: maxSel,
+	}
+}
+
+// qsaDeviceAttention gathers the selected K/V and runs selected attention on
+// the backend. It returns ok=false when the selection is too long for the
+// bring-up kernel, in which case the caller uses the per-query host loop.
+func (d *DeviceQwen4Attention) qsaDeviceAttention(ctx *qwen4AttentionCtx, qbe compute.Qwen4QSABackend, sel [][]int32) (compute.Buffer, bool, error) {
+	idxB, offB, total, maxSel, err := packQSASelection(d.be, sel)
+	if err != nil {
+		return nil, false, err
+	}
+	if total == 0 || maxSel > 2304 {
+		d.be.Free(idxB)
+		d.be.Free(offB)
+		return nil, false, nil
+	}
+	cfg := d.cfg
+	hd, nKV := cfg.HeadDim, cfg.NHeadKV
+	kSel, err := d.be.Upload(compute.NewF32(hd, nKV, total))
+	if err != nil {
+		d.be.Free(idxB)
+		d.be.Free(offB)
+		return nil, false, err
+	}
+	vSel, err := d.be.Upload(compute.NewF32(hd, nKV, total))
+	if err != nil {
+		d.be.Free(idxB)
+		d.be.Free(offB)
+		d.be.Free(kSel)
+		return nil, false, err
+	}
+	out, err := d.be.Upload(compute.NewF32(hd, cfg.NHead, d.qsaSeqLen))
+	if err != nil {
+		d.be.Free(idxB)
+		d.be.Free(offB)
+		d.be.Free(kSel)
+		d.be.Free(vSel)
+		return nil, false, err
+	}
+	qc := compute.Qwen4QSAConfig{
+		HeadDim: hd, NHead: cfg.NHead, NHeadKV: nKV,
+		SeqLen: d.qsaSeqLen, TotalSel: total, MaxSel: maxSel,
+	}
+	if err := qbe.QSAGather(ctx.kR, ctx.vn, idxB, offB, kSel, vSel, qc); err != nil {
+		d.be.Free(idxB)
+		d.be.Free(offB)
+		d.be.Free(kSel)
+		d.be.Free(vSel)
+		d.be.Free(out)
+		return nil, false, err
+	}
+	if err := qbe.QSAAttn(ctx.qR, kSel, vSel, offB, out, qc, d.scale); err != nil {
+		d.be.Free(idxB)
+		d.be.Free(offB)
+		d.be.Free(kSel)
+		d.be.Free(vSel)
+		d.be.Free(out)
+		return nil, false, err
+	}
+	ctx.qsaSelIdx = idxB
+	ctx.qsaSelOff = offB
+	ctx.qsaKSel = kSel
+	ctx.qsaVSel = vSel
+	ctx.qsaTotal = total
+	ctx.qsaMaxSel = maxSel
+	ctx.qsaDevice = true
+	return out, true, nil
+}
+
+// qsaDeviceBackward runs selected attention backward and scatters the slot
+// gradients back into the full K/V gradient buffers.
+func (d *DeviceQwen4Attention) qsaDeviceBackward(ctx *qwen4AttentionCtx, qbe compute.Qwen4QSABackend, dOut compute.Buffer) (compute.Buffer, compute.Buffer, compute.Buffer, error) {
+	cfg := d.cfg
+	hd, nKV, T := cfg.HeadDim, cfg.NHeadKV, d.qsaSeqLen
+	qc := compute.Qwen4QSAConfig{
+		HeadDim: hd, NHead: cfg.NHead, NHeadKV: nKV,
+		SeqLen: T, TotalSel: ctx.qsaTotal, MaxSel: ctx.qsaMaxSel,
+	}
+	dQ, err := d.be.Upload(compute.NewF32(hd, cfg.NHead, T))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	dKSel, err := d.be.Upload(compute.NewF32(hd, nKV, ctx.qsaTotal))
+	if err != nil {
+		d.be.Free(dQ)
+		return nil, nil, nil, err
+	}
+	dVSel, err := d.be.Upload(compute.NewF32(hd, nKV, ctx.qsaTotal))
+	if err != nil {
+		d.be.Free(dQ)
+		d.be.Free(dKSel)
+		return nil, nil, nil, err
+	}
+	if err := qbe.QSAAttnBack(ctx.qR, ctx.qsaKSel, ctx.qsaVSel, ctx.qsaSelOff, dOut, dQ, dKSel, dVSel, qc, d.scale); err != nil {
+		d.be.Free(dQ)
+		d.be.Free(dKSel)
+		d.be.Free(dVSel)
+		return nil, nil, nil, err
+	}
+	dK, err := d.be.Upload(compute.NewF32(hd, nKV, T))
+	if err != nil {
+		d.be.Free(dQ)
+		d.be.Free(dKSel)
+		d.be.Free(dVSel)
+		return nil, nil, nil, err
+	}
+	dV, err := d.be.Upload(compute.NewF32(hd, nKV, T))
+	if err != nil {
+		d.be.Free(dQ)
+		d.be.Free(dKSel)
+		d.be.Free(dVSel)
+		d.be.Free(dK)
+		return nil, nil, nil, err
+	}
+	if err := qbe.QSAScatter(ctx.qsaSelIdx, ctx.qsaSelOff, dKSel, dVSel, dK, dV, qc); err != nil {
+		d.be.Free(dQ)
+		d.be.Free(dKSel)
+		d.be.Free(dVSel)
+		d.be.Free(dK)
+		d.be.Free(dV)
+		return nil, nil, nil, err
+	}
+	d.be.Free(dKSel)
+	d.be.Free(dVSel)
+	return dQ, dK, dV, nil
 }
