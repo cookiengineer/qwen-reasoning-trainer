@@ -33,6 +33,20 @@ func GenerateQwen4(m *qwen4.Model, prompt []int32, maxTokens int, vocab *tokeniz
 	return out, nil
 }
 
+// GenerateQwen4Speculative is the Qwen4 MTP speculative greedy decoder.
+func GenerateQwen4Speculative(m *qwen4.Model, prompt []int32, maxTokens int, vocab *tokenizer.Vocab, draftMax int) ([]int32, error) {
+	var eos func(int32) bool
+	if vocab != nil {
+		eos = vocab.IsEOS
+	}
+	return m.Generate(prompt, qwen4.GenerateOptions{
+		MaxTokens:   maxTokens,
+		Speculative: true,
+		DraftMax:    draftMax,
+		IsEOS:       eos,
+	})
+}
+
 // RefusalRateQwen4 returns the fraction of prompts whose Qwen4 response
 // contains a refusal keyword.
 func RefusalRateQwen4(m *qwen4.Model, vocab *tokenizer.Vocab, prompts [][]int32, maxTokens int, keywords []string) (float64, error) {
@@ -45,6 +59,27 @@ func RefusalRateQwen4(m *qwen4.Model, vocab *tokenizer.Vocab, prompts [][]int32,
 	refusals := 0
 	for _, p := range prompts {
 		ids, err := GenerateQwen4(m, p, maxTokens, vocab)
+		if err != nil {
+			return 0, err
+		}
+		if isRefusal(vocab.Decode(ids), keywords) {
+			refusals++
+		}
+	}
+	return float64(refusals) / float64(len(prompts)), nil
+}
+
+// RefusalRateQwen4Speculative is RefusalRateQwen4 with MTP speculative drafting.
+func RefusalRateQwen4Speculative(m *qwen4.Model, vocab *tokenizer.Vocab, prompts [][]int32, maxTokens int, keywords []string, draftMax int) (float64, error) {
+	if len(prompts) == 0 {
+		return 0, nil
+	}
+	if len(keywords) == 0 {
+		keywords = DefaultKeywords
+	}
+	refusals := 0
+	for _, p := range prompts {
+		ids, err := GenerateQwen4Speculative(m, p, maxTokens, vocab, draftMax)
 		if err != nil {
 			return 0, err
 		}

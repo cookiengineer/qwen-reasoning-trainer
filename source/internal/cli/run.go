@@ -1161,6 +1161,8 @@ func cmdEvaluate(cfg *Config, stdout, stderr io.Writer) int {
 	tasksFile := fs.String("tasks", "", "JSONL multiple-choice tasks to score for accuracy")
 	tasksNormalize := fs.Bool("tasks-normalize", true, "length-normalize each choice score")
 	tasksVerbose := fs.Bool("tasks-verbose", false, "print per-item task scores")
+	speculative := fs.Bool("speculative", false, "use Qwen4 MTP speculative decoding for refusal evaluation")
+	draftMax := fs.Int("draft-max", 4, "maximum MTP draft tokens per round")
 	if err := fs.Parse(cfg.Args); err != nil {
 		return 2
 	}
@@ -1191,7 +1193,7 @@ func cmdEvaluate(cfg *Config, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if preMC.Arch == "qwen4exp" {
-		return cmdEvaluateQwen4(cfg, prePath, *promptsFile, *baseFile, *system, *maxTokens, *kw, *pplFile, *tasksFile, stdout, stderr)
+		return cmdEvaluateQwen4(cfg, prePath, *promptsFile, *baseFile, *system, *maxTokens, *kw, *pplFile, *tasksFile, *speculative, *draftMax, stdout, stderr)
 	}
 
 	newModel := func(path string, be compute.Backend) (*qwen38.Model, *tokenizer.Vocab, func(), error) {
@@ -1323,7 +1325,7 @@ func cmdEvaluate(cfg *Config, stdout, stderr io.Writer) int {
 
 // cmdDataset tokenizes extractor JSONL with the model chat template and reports
 // assistant-only loss-mask statistics.
-func cmdEvaluateQwen4(cfg *Config, path, promptsFile, baseFile, system string, maxTokens int, kw, pplFile, tasksFile string, stdout, stderr io.Writer) int {
+func cmdEvaluateQwen4(cfg *Config, path, promptsFile, baseFile, system string, maxTokens int, kw, pplFile, tasksFile string, speculative bool, draftMax int, stdout, stderr io.Writer) int {
 	if pplFile != "" || tasksFile != "" {
 		fmt.Fprintln(stderr, "error: --perplexity/--tasks are not implemented for Qwen4 yet; use --prompts")
 		return 2
@@ -1392,7 +1394,12 @@ func cmdEvaluateQwen4(cfg *Config, path, promptsFile, baseFile, system string, m
 		cur.set.Close()
 	}()
 	prompts := encodePrompts(cur.vocab, system, lines)
-	rate, err := evaluate.RefusalRateQwen4(cur.m, cur.vocab, prompts, maxTokens, keywords)
+	var rate float64
+	if speculative {
+		rate, err = evaluate.RefusalRateQwen4Speculative(cur.m, cur.vocab, prompts, maxTokens, keywords, draftMax)
+	} else {
+		rate, err = evaluate.RefusalRateQwen4(cur.m, cur.vocab, prompts, maxTokens, keywords)
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
