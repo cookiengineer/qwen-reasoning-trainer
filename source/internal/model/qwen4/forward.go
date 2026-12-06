@@ -870,9 +870,24 @@ func softplus(x float32) float32 {
 // PLEIndices computes the PLE table indices for a standalone token sequence
 // starting from the beginning of a conversation (EOS history).
 func PLEIndices(cfg *Config, tokens []int32) ([]int32, error) {
+	ids, _, err := PLEIndicesFrom(cfg, tokens, nil)
+	return ids, err
+}
+
+// PLEIndicesFrom computes PLE indices continuing from the previous two token
+// ids (prev[0] is the most recent). It returns the updated history for the
+// next chunk.
+func PLEIndicesFrom(cfg *Config, tokens []int32, prev []int32) ([]int32, []int32, error) {
 	m := &Model{Cfg: cfg}
-	st := NewState(cfg)
-	return m.pleIndices(tokens, st)
+	st := &State{PLEPrev: []int32{cfg.PLEEOS, cfg.PLEEOS}}
+	if len(prev) >= 2 {
+		st.PLEPrev[0], st.PLEPrev[1] = prev[0], prev[1]
+	}
+	ids, err := m.pleIndices(tokens, st)
+	if err != nil {
+		return nil, nil, err
+	}
+	return ids, append([]int32(nil), st.PLEPrev...), nil
 }
 
 // ForwardMTP runs the trailing next-token-prediction block on one token and

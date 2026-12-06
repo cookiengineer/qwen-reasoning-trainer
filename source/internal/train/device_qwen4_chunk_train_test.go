@@ -1,0 +1,365 @@
+package train
+
+import (
+	"math"
+	"testing"
+
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute/cpu"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute/vulkan"
+)
+
+func qwen4ChunkExample(T int) (tokens, targets []int32, positions []int32) {
+	tokens = make([]int32, T)
+	targets = make([]int32, T)
+	positions = make([]int32, T)
+	for i := 0; i < T; i++ {
+		tokens[i] = int32(i%7 + 1)
+		targets[i] = -100
+		if i < T-1 {
+			targets[i] = int32((i+1)%7 + 1)
+		}
+		positions[i] = int32(i)
+	}
+	return
+}
+
+func qwen4GradMap(m *DeviceQwen4Model, layerGrads []*qwen4LayerGrads, mtpGrads *qwen4MTPGrads) map[*devLin]adapterGrad {
+	out := map[*devLin]adapterGrad{}
+	for i, lg := range layerGrads {
+		for _, g := range m.layers[i].adapterGrads(lg) {
+			out[g.lin] = g
+		}
+	}
+	if m.mtp != nil {
+		for _, g := range m.mtp.adapterGrads(mtpGrads) {
+			out[g.lin] = g
+		}
+	}
+	return out
+}
+
+func TestDeviceQwen4ModelChunkedLossAndGrads(t *testing.T) {
+	t.Setenv("QWEN4_QSA_DEVICE", "1")
+	backends := []struct {
+		name string
+		open func() (compute.Backend, error)
+	}{
+		{"cpu", func() (compute.Backend, error) { return cpu.New(), nil }},
+		{"vulkan", func() (compute.Backend, error) { return vulkan.New() }},
+	}
+	const T, chunk = 12, 6
+	for _, bc := range backends {
+		t.Run(bc.name, func(t *testing.T) {
+			be, err := bc.open()
+			if err != nil {
+				t.Skipf("%s unavailable: %v", bc.name, err)
+			}
+			defer be.Close()
+			cfg, w := tinyQwen4Weights(t)
+			lo := Qwen4LoRA()
+			// Rank 16 keeps the grouped MoE adapter views 256-byte aligned on
+			// Vulkan for the tiny model dimensions.
+			lo.Rank = 16
+			lo.Alpha = 32
+			tokens, targets, positions := qwen4ChunkExample(T)
+
+			full, err := NewDeviceQwen4Model(be, cfg, w, T, lo, 7)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer full.Free()
+			chunked, err := NewDeviceQwen4Model(be, cfg, w, chunk, lo, 7)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer chunked.Free()
+			if err := chunked.SetChunkSize(chunk); err != nil {
+				t.Fatal(err)
+			}
+
+			fullLoss, fullGrads, fullMTP, err := full.ForwardBackward(tokens, targets, positions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chunkLoss, chunkGrads, chunkMTP, err := chunked.ForwardBackward(tokens, targets, positions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if math.Abs(float64(fullLoss-chunkLoss)) > 5e-3*math.Max(1, math.Abs(float64(fullLoss))) {
+				t.Fatalf("chunked loss %g != full loss %g", chunkLoss, fullLoss)
+			}
+			if len(fullGrads) != len(chunkGrads) {
+				t.Fatalf("layer grad count %d != %d", len(chunkGrads), len(fullGrads))
+			}
+
+			// Multi-chunk gradients are truncated at the boundary, so they
+			// differ from a full pass. Check that every adapter that had a
+			// full gradient also has a finite chunked gradient.
+			fm := qwen4GradMap(full, fullGrads, fullMTP)
+			cm := qwen4GradMap(chunked, chunkGrads, chunkMTP)
+			for _, lin := range full.AdapterLins() {
+				want, ok := fm[lin]
+				if !ok || want.dA == nil {
+					continue
+				}
+				var got adapterGrad
+				for l, g := range cm {
+					if l.name == lin.name {
+						got = g
+						break
+					}
+				}
+				if got.dA == nil || got.dB == nil {
+					t.Fatalf("missing chunked gradient for %s", lin.name)
+				}
+				a, err := be.Download(got.dA)
+				if err != nil {
+					t.Fatal(err)
+				}
+				b, err := be.Download(got.dB)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, v := range append(a.F32, b.F32...) {
+					if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+						t.Fatalf("non-finite chunked gradient for %s", lin.name)
+					}
+				}
+			}
+
+			// The trainer stages each chunk's gradients into the persistent
+			// bank; ensure staged and unstaged runs agree.
+			chunked.StageGrads = true
+			chunked.StageBank = 0
+			stagedLoss, stagedGrads, stagedMTP, err := chunked.ForwardBackward(tokens, targets, positions)
+			chunked.StageGrads = false
+			if err != nil {
+				t.Fatal(err)
+			}
+			if math.Abs(float64(stagedLoss-chunkLoss)) > 1e-5*math.Max(1, math.Abs(float64(chunkLoss))) {
+				t.Fatalf("staged loss %g != unstaged %g", stagedLoss, chunkLoss)
+			}
+			sm := qwen4GradMap(chunked, stagedGrads, stagedMTP)
+			for lin, a := range cm {
+				b, ok := sm[lin]
+				if !ok || a.dA == nil || b.dA == nil {
+					t.Fatalf("staged gradient missing for %s", lin.name)
+				}
+				for _, pair := range [][2]compute.Buffer{{a.dA, b.dA}, {a.dB, b.dB}} {
+					x, err := be.Download(pair[0])
+					if err != nil {
+						t.Fatal(err)
+					}
+					y, err := be.Download(pair[1])
+					if err != nil {
+						t.Fatal(err)
+					}
+					for i := range x.F32 {
+						if math.Abs(float64(x.F32[i]-y.F32[i])) > 1e-4*math.Max(1, math.Abs(float64(x.F32[i]))) {
+							t.Fatalf("%s staged grad [%d]: %g != %g", lin.name, i, y.F32[i], x.F32[i])
+						}
+					}
+				}
+			}
+
+			// Eval uses the same chunked forward and must match the full loss.
+			ex := []Example{{
+				Tokens:   tokens,
+				LossMask: make([]bool, T),
+			}}
+			for i := range ex[0].LossMask {
+				ex[0].LossMask[i] = true
+			}
+			// ForwardBackward returns the mean target loss; EvalLoss also
+			// includes the MTP term when enabled, so compare only the trunk
+			// value by temporarily using a zero MTP weight.
+			fw := full.MTPWeight
+			cw := chunked.MTPWeight
+			full.MTPWeight, chunked.MTPWeight = 0, 0
+			fe, err := full.EvalLoss(ex)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ce, err := chunked.EvalLoss(ex)
+			if err != nil {
+				t.Fatal(err)
+			}
+			full.MTPWeight, chunked.MTPWeight = fw, cw
+			if math.Abs(float64(fe-ce)) > 5e-3*math.Max(1, math.Abs(float64(fe))) {
+				t.Fatalf("chunked eval %g != full eval %g", ce, fe)
+			}
+		})
+	}
+}
+
+// TestDeviceQwen4ModelSingleChunkGrads checks that a chunk equal to the whole
+// sequence takes the chunked wrapper without changing the gradients.
+func TestDeviceQwen4ModelSingleChunkGrads(t *testing.T) {
+	t.Setenv("QWEN4_QSA_DEVICE", "1")
+	backends := []struct {
+		name string
+		open func() (compute.Backend, error)
+	}{
+		{"cpu", func() (compute.Backend, error) { return cpu.New(), nil }},
+		{"vulkan", func() (compute.Backend, error) { return vulkan.New() }},
+	}
+	const T = 8
+	tokens, targets, positions := qwen4ChunkExample(T)
+	for _, bc := range backends {
+		t.Run(bc.name, func(t *testing.T) {
+			be, err := bc.open()
+			if err != nil {
+				t.Skipf("%s unavailable: %v", bc.name, err)
+			}
+			defer be.Close()
+			cfg, w := tinyQwen4Weights(t)
+			lo := Qwen4LoRA()
+			lo.Rank = 16
+			lo.Alpha = 32
+			plain, err := NewDeviceQwen4Model(be, cfg, w, T, lo, 7)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer plain.Free()
+			wrapped, err := NewDeviceQwen4Model(be, cfg, w, T, lo, 7)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer wrapped.Free()
+			if err := wrapped.SetChunkSize(T); err != nil {
+				t.Fatal(err)
+			}
+			pl, pg, pm, err := plain.ForwardBackward(tokens, targets, positions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wl, wg, wm, err := wrapped.ForwardBackward(tokens, targets, positions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if math.Abs(float64(pl-wl)) > 1e-5*math.Max(1, math.Abs(float64(pl))) {
+				t.Fatalf("wrapped loss %g != plain %g", wl, pl)
+			}
+			p := qwen4GradMap(plain, pg, pm)
+			q := qwen4GradMap(wrapped, wg, wm)
+			for _, lin := range plain.AdapterLins() {
+				a, ok := p[lin]
+				if !ok || a.dA == nil {
+					continue
+				}
+				var b adapterGrad
+				for l, g := range q {
+					if l.name == lin.name {
+						b = g
+						break
+					}
+				}
+				if b.dA == nil || b.dB == nil {
+					t.Fatalf("missing wrapped gradient for %s", lin.name)
+				}
+				for _, pair := range [][2]compute.Buffer{{a.dA, b.dA}, {a.dB, b.dB}} {
+					x, err := be.Download(pair[0])
+					if err != nil {
+						t.Fatal(err)
+					}
+					y, err := be.Download(pair[1])
+					if err != nil {
+						t.Fatal(err)
+					}
+					for i := range x.F32 {
+						if math.Abs(float64(x.F32[i]-y.F32[i])) > 1e-4*math.Max(1, math.Abs(float64(x.F32[i]))) {
+							t.Fatalf("%s grad [%d]: wrapped %g plain %g", lin.name, i, y.F32[i], x.F32[i])
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestDeviceQwen4ModelChunkedMTP checks that the trailing MTP block is also
+// chunked and that its loss matches a full pass.
+func TestDeviceQwen4ModelChunkedMTP(t *testing.T) {
+	t.Setenv("QWEN4_QSA_DEVICE", "1")
+	backends := []struct {
+		name string
+		open func() (compute.Backend, error)
+	}{
+		{"cpu", func() (compute.Backend, error) { return cpu.New(), nil }},
+		{"vulkan", func() (compute.Backend, error) { return vulkan.New() }},
+	}
+	const T, chunk = 12, 6
+	tokens, targets, positions := qwen4ChunkExample(T)
+	for _, bc := range backends {
+		t.Run(bc.name, func(t *testing.T) {
+			be, err := bc.open()
+			if err != nil {
+				t.Skipf("%s unavailable: %v", bc.name, err)
+			}
+			defer be.Close()
+			cfg, w := tinyQwen4MTPWeights(t)
+			lo := Qwen4LoRA()
+			lo.Rank = 16
+			lo.Alpha = 32
+			full, err := NewDeviceQwen4Model(be, cfg, w, T, lo, 7)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer full.Free()
+			if full.mtp == nil {
+				t.Fatal("tiny MTP model has no MTP block")
+			}
+			chunked, err := NewDeviceQwen4Model(be, cfg, w, chunk, lo, 7)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer chunked.Free()
+			if err := chunked.SetChunkSize(chunk); err != nil {
+				t.Fatal(err)
+			}
+			fl, fg, fm, err := full.ForwardBackward(tokens, targets, positions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cl, cg, cm, err := chunked.ForwardBackward(tokens, targets, positions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if math.Abs(float64(fl-cl)) > 5e-3*math.Max(1, math.Abs(float64(fl))) {
+				t.Fatalf("MTP chunked loss %g != full %g", cl, fl)
+			}
+			cmap := qwen4GradMap(chunked, cg, cm)
+			fmap := qwen4GradMap(full, fg, fm)
+			for _, lin := range full.AdapterLins() {
+				a, ok := fmap[lin]
+				if !ok || a.dA == nil {
+					continue
+				}
+				var b adapterGrad
+				for l, g := range cmap {
+					if l.name == lin.name {
+						b = g
+						break
+					}
+				}
+				if b.dA == nil || b.dB == nil {
+					t.Fatalf("missing chunked MTP gradient for %s", lin.name)
+				}
+				for _, pair := range [][2]compute.Buffer{{b.dA, b.dB}} {
+					for _, buf := range pair {
+						x, err := be.Download(buf)
+						if err != nil {
+							t.Fatal(err)
+						}
+						for _, v := range x.F32 {
+							if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+								t.Fatalf("non-finite MTP gradient for %s", lin.name)
+							}
+						}
+					}
+				}
+			}
+		})
+	}
+}

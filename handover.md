@@ -203,6 +203,8 @@ Phase 4 device chunking is complete for forward and backward attention:
   `SetChunkCapacity` and `ResetChunk`
 - chunked dense and QSA attention both match a full-sequence pass on CPU and
   Vulkan, including a prefix that ends mid-compression-group
+- `Qwen4ChunkAttnBackend.AttentionChunk` plus `attention_chunk` run dense
+  causal attention for the last nQ cache positions on device (no host fallback)
 - `Qwen4ChunkAttnBackend.AttentionBackwardChunk` plus
   `attn_back_dkv_chunk` compute dQ over the full cache but materialise dK/dV
   only for the query chunk; the dense fallback keeps the full-backward path
@@ -213,6 +215,20 @@ Phase 4 device chunking is complete for forward and backward attention:
 - chunked QSA requires `QWEN4_QSA_DEVICE=1` and device scatter
 - `SetChunkCapacity` must cover the full sequence; growing it would reallocate
   the QSA pool and lose the prefix state
+- `DeviceQwen4Model.SetChunkSize` drives a model-level chunked training loop:
+  examples are split into graph-sized chunks, gradients are accumulated across
+  chunks and staged once per microstep, and the loss is target-count weighted
+  so it matches a full-sequence mean
+- forward state is carried across chunks: attention KV/QSA pool, GDN conv
+  history and delta state, and PLE n-gram/conv history
+- chunked mode disables activation checkpointing (recompute would replay the
+  stateful blocks) and truncates state gradients at each chunk boundary
+- `QWEN4_CHUNK=<tokens>` selects the chunk size for device Qwen4 training; the
+  device graph is built for that size, so chunks are graph-sized (the final
+  chunk is padded and masked). Set `QWEN4_QSA_DEVICE=1` to keep QSA in chunked
+  training; otherwise the CLI disables QSA and uses dense chunked attention
+- layer gradients are already unreferenced after a chunk (each layer backward
+  frees DX), so chunk accumulation keeps only adapter gradients
 
 Next: device chunk snapshot/serialization, the parallel 1M top-k, device
 selection packing and the two-level hierarchy.
@@ -369,10 +385,10 @@ ssh debby 'cd ~/qwen-reasoning-trainer && ./build/qwen-trainer run \
   selections fall back to the host loop. Vulkan scatter needs
   VK_EXT_shader_atomic_float; without it the backward falls back to host.
   Chunked QSA cannot use these host fallbacks and errors instead.
-- Chunked attention keeps the pool/state across a sequence. Keep chunks the same
-  size (the final chunk may be smaller); a larger chunk reallocates the QSA
-  score/query buffers and resets the prefix state. Prefix K/V gradients are
-  truncated at the chunk boundary.
+- Chunked attention keeps the pool/state across a sequence. `QWEN4_CHUNK` sets
+  the graph/chunk size for device training; the final chunk is padded and
+  masked. Chunked mode disables activation checkpointing. Prefix K/V, conv and
+  recurrent-state gradients are truncated at the chunk boundary.
 - `QWEN4_MOE_QUANT` and `QWEN4_TRACE_MOE` are debugging aids.
 - Grouped-expert adapters are pinned to `DeviceMoE` arenas; do not copy them
   into the global adapter arenas or the grouped kernels will use stale values.

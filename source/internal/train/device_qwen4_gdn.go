@@ -7,6 +7,11 @@ import (
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen4"
 )
 
+// convInputStateBackend is the persistent-history variant of ConvInput.
+type convInputStateBackend interface {
+	ConvInputState(qkv, hist compute.Buffer, dConv, convDim, T int) (compute.Buffer, error)
+}
+
 // DeviceQwen4GDN is the device-resident Qwen4 GatedDeltaNet token mixer. It
 // consumes the mixed [n,T] block input and returns only the mixer output; the
 // HC combine and MoE are separate blocks.
@@ -19,6 +24,11 @@ type DeviceQwen4GDN struct {
 	ssma, ssdt                    []float32
 
 	qkvz, out devLin
+
+	// Chunked prefill state.
+	chunked  bool
+	state    compute.Buffer
+	convHist compute.Buffer
 }
 
 func NewDeviceQwen4GDN(be compute.Backend, cfg *qwen4.Config, lw *qwen4.LayerWeights, loCfg LoRAConfig, seed uint64) (*DeviceQwen4GDN, error) {
@@ -53,12 +63,40 @@ type qwen4GDNCtx struct {
 	x, qkvz, qkv, z, ba, betaRaw, alpha, beta, pre, sigPre, sp, gate, betaT compute.Buffer
 	convIn, convRaw, convOut, qPre, kPre, v, q, k, q48, k48, out            compute.Buffer
 	norm, zr, sigZ, gated, flat, y                                          compute.Buffer
-	uQKV, uOut, dtB, aB, zeroState                                          compute.Buffer
+	uQKV, uOut, dtB, aB, zeroState, newState                                compute.Buffer
 }
 
 type qwen4GDNGrads struct {
 	DX         compute.Buffer
 	DQKV, DOUT [2]compute.Buffer
+}
+
+// SetChunked enables persistent GDN state for chunked prefill.
+func (d *DeviceQwen4GDN) SetChunked(on bool) { d.chunked = on }
+
+// ResetChunk clears the recurrent state and conv history.
+func (d *DeviceQwen4GDN) ResetChunk() {
+	freeBufs(d.be, &d.state, &d.convHist)
+}
+
+func (d *DeviceQwen4GDN) ensureChunkState() error {
+	headVDim := d.cfg.HeadVDim()
+	nV := d.cfg.DtRank
+	if d.state == nil {
+		s, err := uploadZeros(d.be, headVDim, headVDim, nV)
+		if err != nil {
+			return err
+		}
+		d.state = s
+	}
+	if d.convHist == nil && d.cfg.DConv > 1 {
+		h, err := uploadZeros(d.be, d.cfg.DConv-1, d.cfg.ConvDim())
+		if err != nil {
+			return err
+		}
+		d.convHist = h
+	}
+	return nil
 }
 
 func (d *DeviceQwen4GDN) Forward(x compute.Buffer, positions []int32) (*qwen4GDNCtx, error) {
@@ -79,7 +117,12 @@ func (d *DeviceQwen4GDN) Forward(x compute.Buffer, positions []int32) (*qwen4GDN
 	if ctx.aB, err = constVec(be, d.ssma, T); err != nil {
 		return nil, err
 	}
-	if ctx.zeroState, err = uploadZeros(be, headVDim, headVDim, nV); err != nil {
+	if d.chunked {
+		if err := d.ensureChunkState(); err != nil {
+			return nil, err
+		}
+		ctx.zeroState = d.state
+	} else if ctx.zeroState, err = uploadZeros(be, headVDim, headVDim, nV); err != nil {
 		return nil, err
 	}
 	if ctx.qkvz, ctx.uQKV, err = d.qkvz.forward(x); err != nil {
@@ -116,7 +159,15 @@ func (d *DeviceQwen4GDN) Forward(x compute.Buffer, positions []int32) (*qwen4GDN
 	if ctx.betaT, err = be.Reshape(ctx.beta, []int{1, nV, T}); err != nil {
 		return nil, err
 	}
-	if ctx.convIn, err = be.ConvInput(ctx.qkv, cfg.DConv, convDim, T); err != nil {
+	if d.chunked && cfg.DConv > 1 {
+		cb, ok := be.(convInputStateBackend)
+		if !ok {
+			return nil, fmt.Errorf("train: backend lacks ConvInputState")
+		}
+		if ctx.convIn, err = cb.ConvInputState(ctx.qkv, d.convHist, cfg.DConv, convDim, T); err != nil {
+			return nil, err
+		}
+	} else if ctx.convIn, err = be.ConvInput(ctx.qkv, cfg.DConv, convDim, T); err != nil {
 		return nil, err
 	}
 	if ctx.convRaw, err = be.SSMConv(ctx.convIn, d.conv1dB); err != nil {
@@ -146,8 +197,13 @@ func (d *DeviceQwen4GDN) Forward(x compute.Buffer, positions []int32) (*qwen4GDN
 	if ctx.k48, err = be.RepeatHeads(ctx.k, headKDim, nK, nV, T); err != nil {
 		return nil, err
 	}
-	if ctx.out, _, err = be.GatedDeltaNet(ctx.q48, ctx.k48, ctx.v, ctx.gate, ctx.betaT, ctx.zeroState); err != nil {
+	ctx.out, ctx.newState, err = be.GatedDeltaNet(ctx.q48, ctx.k48, ctx.v, ctx.gate, ctx.betaT, ctx.zeroState)
+	if err != nil {
 		return nil, err
+	}
+	if d.chunked {
+		d.state = ctx.newState
+		ctx.newState = nil
 	}
 	if ctx.norm, err = be.RMSNorm(ctx.out, d.ssmNormB, cfg.RmsEps); err != nil {
 		return nil, err
@@ -216,14 +272,16 @@ func (d *DeviceQwen4GDN) Backward(ctx *qwen4GDNCtx, dY compute.Buffer) (*qwen4GD
 	if err != nil {
 		return nil, err
 	}
-	var dQ48, dK48, dV, dGate, dBeta compute.Buffer
+	defer be.Free(zerosNew)
+	var dQ48, dK48, dV, dGate, dBeta, dState compute.Buffer
 	if cb, ok := be.(chunkedGDNBackend); ok {
-		dQ48, dK48, dV, dGate, dBeta, _, err = cb.GatedDeltaNetChunkedBackward(
+		dQ48, dK48, dV, dGate, dBeta, dState, err = cb.GatedDeltaNetChunkedBackward(
 			ctx.q48, ctx.k48, ctx.v, ctx.gate, ctx.betaT, ctx.zeroState, dOut, zerosNew, deviceGDNChunk)
 	} else {
-		dQ48, dK48, dV, dGate, dBeta, _, err = be.GatedDeltaNetBackward(
+		dQ48, dK48, dV, dGate, dBeta, dState, err = be.GatedDeltaNetBackward(
 			ctx.q48, ctx.k48, ctx.v, ctx.gate, ctx.betaT, ctx.zeroState, dOut, zerosNew)
 	}
+	be.Free(dState)
 	if err != nil {
 		return nil, err
 	}
@@ -328,7 +386,7 @@ func (d *DeviceQwen4GDN) releaseCtx(c *qwen4GDNCtx) {
 		&c.pre, &c.sigPre, &c.sp, &c.gate, &c.betaT, &c.convIn, &c.convRaw,
 		&c.convOut, &c.qPre, &c.kPre, &c.v, &c.q, &c.k, &c.q48, &c.k48,
 		&c.out, &c.norm, &c.zr, &c.sigZ, &c.gated, &c.flat, &c.y,
-		&c.uQKV, &c.uOut, &c.dtB, &c.aB, &c.zeroState)
+		&c.uQKV, &c.uOut, &c.dtB, &c.aB, &c.zeroState, &c.newState)
 }
 
 // Free releases the GDN weights and adapters.
@@ -337,6 +395,7 @@ func (d *DeviceQwen4GDN) Free() {
 		return
 	}
 	freeBufs(d.be, &d.ssmNormB, &d.conv1dB, &d.betaAlphaB)
+	freeBufs(d.be, &d.state, &d.convHist)
 	d.qkvz.Free()
 	d.out.Free()
 	d.be = nil

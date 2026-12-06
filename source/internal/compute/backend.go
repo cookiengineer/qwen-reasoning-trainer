@@ -389,6 +389,9 @@ type Qwen4QSAConfig struct {
 // causally attends to a longer F32 KV cache. dK/dV cover only the chunk (the
 // last nQ cache positions); prefix K/V gradients are truncated.
 type Qwen4ChunkAttnBackend interface {
+	// AttentionChunk runs causal attention for the last nQ positions of a
+	// longer KV cache.
+	AttentionChunk(q, k, v Buffer, nHead, nHeadKV int, scale float32) (Buffer, error)
 	AttentionBackwardChunk(q, k, v, dOut Buffer, nHead, nHeadKV int, scale float32) (dQ, dK, dV Buffer, err error)
 }
 

@@ -183,11 +183,20 @@ against the full cache but dK/dV only for the query chunk, and
 `QSAScatterChunk` drops prefix slots. This keeps gradient buffers chunk-sized
 instead of allocating full-cache dK/dV; prefix K/V gradients are truncated at
 the chunk boundary. Chunked QSA requires `QWEN4_QSA_DEVICE=1` and device
-scatter, and `SetChunkCapacity` must cover the full sequence. Device chunk
-snapshot serialization, device-side selection packing and the parallel 1M
-top-k remain. Chunks should stay the same size (the final chunk may be smaller);
-a larger chunk reallocates the resident score/query buffers and resets the
-prefix state.
+scatter, and `SetChunkCapacity` must cover the full sequence.
+
+Device training can run in chunks with `QWEN4_CHUNK=<tokens>`: the device graph
+is built for that chunk size, examples are split into graph-sized chunks, and
+the final chunk is padded and masked. Set `QWEN4_QSA_DEVICE=1` to keep sparse
+selection in chunked training; otherwise the CLI disables QSA and uses dense
+chunked attention with the `attention_chunk` kernel. Forward state carries across chunks for
+attention (KV/QSA pool), GDN (conv history and delta state) and PLE (n-gram and
+conv history). Gradients are accumulated across chunks and staged once per
+microstep; the loss is weighted by target count so it matches a full-sequence
+mean. This is truncated BPTT: prefix K/V, conv and recurrent-state gradients
+are cut at each boundary. Chunked mode disables activation checkpointing.
+Device chunk snapshot serialization, device-side selection packing and the
+parallel 1M top-k remain.
 
 ### MTP / speculative decoding
 

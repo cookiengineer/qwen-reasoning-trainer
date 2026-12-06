@@ -71,8 +71,16 @@ func (d *deviceGroupNorm) backward(x, dOut compute.Buffer) (compute.Buffer, erro
 type DevicePLE struct {
 	be               compute.Backend
 	hcbe             compute.Qwen4HCBackend
+	cfg              *qwen4.Config
 	n, hc, T         int
 	kernel, dilation int
+
+	// Chunked prefill state.
+	chunked  bool
+	prev     [2]int32
+	convHist []float32
+	hist     int
+	channels int
 
 	key, value, convW      compute.Buffer
 	keyGN, queryGN, convGN *deviceGroupNorm
@@ -90,7 +98,13 @@ func NewDevicePLE(be compute.Backend, cfg *qwen4.Config, lw *qwen4.LayerWeights,
 		return nil, fmt.Errorf("train: missing PLE weights")
 	}
 	n, hc := cfg.NEmbd, cfg.HC
-	d := &DevicePLE{be: be, hcbe: hb, n: n, hc: hc, T: T, kernel: cfg.PLEConvKernel, dilation: cfg.PLENgram}
+	d := &DevicePLE{
+		be: be, hcbe: hb, cfg: cfg, n: n, hc: hc, T: T,
+		kernel: cfg.PLEConvKernel, dilation: cfg.PLENgram,
+		hist: (cfg.PLEConvKernel - 1) * cfg.PLENgram, channels: n * hc,
+	}
+	d.prev[0], d.prev[1] = cfg.PLEEOS, cfg.PLEEOS
+	d.convHist = make([]float32, d.hist*d.channels)
 	var err error
 	keyT, err := lw.PLEKey.Dequant()
 	if err != nil {
@@ -177,6 +191,89 @@ func (d *DevicePLE) reshape(b compute.Buffer, dims ...int) (compute.Buffer, erro
 	return d.be.Reshape(b, dims)
 }
 
+// SetChunked enables PLE n-gram/conv history for chunked prefill.
+func (d *DevicePLE) SetChunked(on bool) { d.chunked = on }
+
+// ResetChunk clears the n-gram history and the dilated-conv history.
+func (d *DevicePLE) ResetChunk() {
+	for i := range d.convHist {
+		d.convHist[i] = 0
+	}
+	d.prev[0], d.prev[1] = d.cfg.PLEEOS, d.cfg.PLEEOS
+}
+
+func (d *DevicePLE) indices(tokens []int32) ([]int32, error) {
+	if !d.chunked {
+		return qwen4.PLEIndices(d.cfg, tokens)
+	}
+	ids, prev, err := qwen4.PLEIndicesFrom(d.cfg, tokens, d.prev[:])
+	if err != nil {
+		return nil, err
+	}
+	copy(d.prev[:], prev)
+	return ids, nil
+}
+
+// dilatedConvChunked prepends the saved history, runs the dilated conv, keeps
+// only the current chunk's columns, and advances the history.
+func (d *DevicePLE) dilatedConvChunked(flat compute.Buffer) (compute.Buffer, error) {
+	t, err := d.be.Download(flat)
+	if err != nil {
+		return nil, err
+	}
+	total := d.hist + d.T
+	full := make([]float32, total*d.channels)
+	copy(full[:d.hist*d.channels], d.convHist)
+	copy(full[d.hist*d.channels:], t.F32)
+	fb, err := d.be.Upload(&compute.Tensor{Dims: []int{d.channels, total}, F32: full})
+	if err != nil {
+		return nil, err
+	}
+	conv, err := d.hcbe.DilatedConv(fb, d.convW, d.kernel, d.dilation, d.channels, total)
+	d.be.Free(fb)
+	if err != nil {
+		return nil, err
+	}
+	out, err := d.be.Download(conv)
+	d.be.Free(conv)
+	if err != nil {
+		return nil, err
+	}
+	tail := append([]float32(nil), out.F32[d.hist*d.channels:]...)
+	pre, err := d.be.Upload(&compute.Tensor{Dims: []int{d.channels, d.T}, F32: tail})
+	if err != nil {
+		return nil, err
+	}
+	copy(d.convHist, full[len(full)-d.hist*d.channels:])
+	return pre, nil
+}
+
+func (d *DevicePLE) dilatedConvBackChunked(dOut compute.Buffer) (compute.Buffer, error) {
+	g, err := d.be.Download(dOut)
+	if err != nil {
+		return nil, err
+	}
+	total := d.hist + d.T
+	full := make([]float32, total*d.channels)
+	copy(full[d.hist*d.channels:], g.F32)
+	fb, err := d.be.Upload(&compute.Tensor{Dims: []int{d.channels, total}, F32: full})
+	if err != nil {
+		return nil, err
+	}
+	gin, err := d.hcbe.DilatedConvBack(fb, d.convW, d.kernel, d.dilation, d.channels, total)
+	d.be.Free(fb)
+	if err != nil {
+		return nil, err
+	}
+	out, err := d.be.Download(gin)
+	d.be.Free(gin)
+	if err != nil {
+		return nil, err
+	}
+	tail := append([]float32(nil), out.F32[d.hist*d.channels:]...)
+	return d.be.Upload(&compute.Tensor{Dims: []int{d.channels, d.T}, F32: tail})
+}
+
 // Forward runs the PLE for x [n,hc,T] and the host-gathered table rows
 // emb [n,T]. It returns the updated streams and keeps the context for Backward.
 func (d *DevicePLE) Forward(x, emb *compute.Tensor) (*compute.Tensor, error) {
@@ -245,7 +342,12 @@ func (d *DevicePLE) Forward(x, emb *compute.Tensor) (*compute.Tensor, error) {
 	if err != nil {
 		return nil, err
 	}
-	if d.convPre, err = d.hcbe.DilatedConv(flat, d.convW, d.kernel, d.dilation, d.n*d.hc, d.T); err != nil {
+	if d.chunked {
+		d.convPre, err = d.dilatedConvChunked(flat)
+	} else {
+		d.convPre, err = d.hcbe.DilatedConv(flat, d.convW, d.kernel, d.dilation, d.n*d.hc, d.T)
+	}
+	if err != nil {
 		return nil, err
 	}
 	if d.convSilu, err = d.be.Unary(compute.UnarySilu, d.convPre); err != nil {
@@ -287,7 +389,12 @@ func (d *DevicePLE) Backward(dOut *compute.Tensor) (*compute.Tensor, error) {
 		return nil, err
 	}
 	defer d.be.Free(dConvPre)
-	dFlat, err := d.hcbe.DilatedConvBack(dConvPre, d.convW, d.kernel, d.dilation, d.n*d.hc, d.T)
+	var dFlat compute.Buffer
+	if d.chunked {
+		dFlat, err = d.dilatedConvBackChunked(dConvPre)
+	} else {
+		dFlat, err = d.hcbe.DilatedConvBack(dConvPre, d.convW, d.kernel, d.dilation, d.n*d.hc, d.T)
+	}
 	if err != nil {
 		return nil, err
 	}

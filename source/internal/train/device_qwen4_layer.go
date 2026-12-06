@@ -52,32 +52,32 @@ func NewDeviceQwen4Layer(be compute.Backend, cfg *qwen4.Config, w *qwen4.Weights
 	d := &DeviceQwen4Layer{be: be, cfg: cfg, il: il}
 	var err error
 	if d.hcA, err = NewDeviceHCMix(be, cfg.NEmbd, cfg.HC, T, lw.HCAttnNorm, lw.HCAttnDown, lw.HCAttnUp, lw.HCAttnInject); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("hc attn: %w", err)
 	}
 	if d.hcF, err = NewDeviceHCMix(be, cfg.NEmbd, cfg.HC, T, lw.HCFfnNorm, lw.HCFfnDown, lw.HCFfnUp, lw.HCFfnInject); err != nil {
 		d.Free()
-		return nil, err
+		return nil, fmt.Errorf("hc ffn: %w", err)
 	}
 	if cfg.HasPLE() && il == cfg.PLELayer {
 		if d.ple, err = NewDevicePLE(be, cfg, lw, T); err != nil {
 			d.Free()
-			return nil, err
+			return nil, fmt.Errorf("ple: %w", err)
 		}
 	}
 	if cfg.IsRecurrent(il) {
 		if d.gdn, err = NewDeviceQwen4GDN(be, cfg, lw, loCfg, seed+1); err != nil {
 			d.Free()
-			return nil, err
+			return nil, fmt.Errorf("gdn: %w", err)
 		}
 	} else {
 		if d.attn, err = NewDeviceQwen4Attention(be, cfg, lw, il, loCfg, seed+1); err != nil {
 			d.Free()
-			return nil, err
+			return nil, fmt.Errorf("attention: %w", err)
 		}
 	}
 	if d.moe, err = NewDeviceMoE(be, cfg, lw, T, loCfg, seed+16); err != nil {
 		d.Free()
-		return nil, err
+		return nil, fmt.Errorf("moe: %w", err)
 	}
 	if err := d.assignNames(w, loCfg); err != nil {
 		d.Free()
@@ -234,7 +234,7 @@ func (d *DeviceQwen4Layer) Forward(table *qwen4.Weight, x *compute.Tensor, token
 	var tPle, tHcA, tMix, tHcF, tMoe time.Duration
 	start := time.Now()
 	if d.ple != nil {
-		ids, err := qwen4.PLEIndices(d.cfg, tokens)
+		ids, err := d.ple.indices(tokens)
 		if err != nil {
 			return nil, nil, fmt.Errorf("layer %d ple indices: %w", d.il, err)
 		}
@@ -412,10 +412,12 @@ type DeviceQwen4Model struct {
 	StageBank  int
 	StageGrads bool
 	Checkpoint bool
+	graphT     int
+	ChunkSize  int
 }
 
 func NewDeviceQwen4Model(be compute.Backend, cfg *qwen4.Config, w *qwen4.Weights, T int, loCfg LoRAConfig, seed uint64) (*DeviceQwen4Model, error) {
-	m := &DeviceQwen4Model{be: be, cfg: cfg, w: w, MTPWeight: defaultMTPWeight()}
+	m := &DeviceQwen4Model{be: be, cfg: cfg, w: w, MTPWeight: defaultMTPWeight(), graphT: T}
 	var err error
 	if m.outW, err = be.UploadWeight(w.Output.Typ, w.Output.Raw, w.Output.Dims); err != nil {
 		return nil, err
@@ -424,7 +426,7 @@ func NewDeviceQwen4Model(be compute.Backend, cfg *qwen4.Config, w *qwen4.Weights
 		l, err := NewDeviceQwen4Layer(be, cfg, w, il, T, loCfg, seed+uint64(il)*64)
 		if err != nil {
 			m.Free()
-			return nil, err
+			return nil, fmt.Errorf("train: layer %d: %w", il, err)
 		}
 		m.layers = append(m.layers, l)
 		// Flush each layer's weight uploads so staging buffers and the copy
@@ -1011,9 +1013,318 @@ func (m *DeviceQwen4Model) releaseCtx(ctx *qwen4ModelCtx) {
 	}
 }
 
+// SetChunkSize enables chunked training. The model must have been built with
+// this graph length so every block's buffers match the chunk size. Pass 0 to
+// disable chunking.
+func (m *DeviceQwen4Model) SetChunkSize(n int) error {
+	if n <= 0 {
+		m.ChunkSize = 0
+		return nil
+	}
+	if n != m.graphT {
+		return fmt.Errorf("train: chunk size %d must equal the model graph T %d", n, m.graphT)
+	}
+	m.ChunkSize = n
+	return nil
+}
+
+// prepareChunked resets the recurrent, conv and KV state for a new sequence.
+func (m *DeviceQwen4Model) prepareChunked(maxSeq int) error {
+	for _, l := range m.layers {
+		if l.attn != nil {
+			l.attn.SetChunked(true)
+			if err := l.attn.SetChunkCapacity(maxSeq); err != nil {
+				return err
+			}
+			l.attn.ResetChunk()
+		}
+		if l.gdn != nil {
+			l.gdn.SetChunked(true)
+			l.gdn.ResetChunk()
+		}
+		if l.ple != nil {
+			l.ple.SetChunked(true)
+			l.ple.ResetChunk()
+		}
+	}
+	if m.mtp != nil && m.MTPWeight > 0 {
+		m.mtp.SetChunked(true)
+		if err := m.mtp.SetChunkCapacity(maxSeq); err != nil {
+			return err
+		}
+		m.mtp.ResetChunk()
+	}
+	return nil
+}
+
+func countTargets(targets []int32) int {
+	n := 0
+	for _, t := range targets {
+		if t != -100 {
+			n++
+		}
+	}
+	return n
+}
+
+// chunkInputs slices one chunk and pads it to graphT. Padded positions are
+// masked out and only affect the final chunk's recurrent state.
+func chunkInputs(tokens, targets, positions []int32, start, end, size, total int) ([]int32, []int32, []int32, float32) {
+	n := end - start
+	scale := float32(1)
+	if total > 0 {
+		scale = float32(countTargets(targets[start:end])) / float32(total)
+	}
+	if n == size {
+		return tokens[start:end], targets[start:end], positions[start:end], scale
+	}
+	ct := make([]int32, size)
+	cg := make([]int32, size)
+	cp := make([]int32, size)
+	copy(ct, tokens[start:end])
+	copy(cg, targets[start:end])
+	copy(cp, positions[start:end])
+	for i := n; i < size; i++ {
+		cg[i] = -100
+		cp[i] = positions[end-1] + int32(i-n+1)
+	}
+	return ct, cg, cp, scale
+}
+
+func addGradBuf(be compute.Backend, dst *compute.Buffer, src compute.Buffer) error {
+	if src == nil {
+		return nil
+	}
+	if *dst == nil {
+		*dst = src
+		return nil
+	}
+	sum, err := be.Binary(compute.BinaryAdd, *dst, src)
+	if err != nil {
+		return err
+	}
+	be.Free(*dst)
+	be.Free(src)
+	*dst = sum
+	return nil
+}
+
+func addLinearGrad(be compute.Backend, dst *Qwen4LinearGrad, src Qwen4LinearGrad) error {
+	if err := addGradBuf(be, &dst.DA, src.DA); err != nil {
+		return err
+	}
+	return addGradBuf(be, &dst.DB, src.DB)
+}
+
+func addMoEGrads(be compute.Backend, dst **Qwen4MoEGrads, src *Qwen4MoEGrads) error {
+	if src == nil {
+		return nil
+	}
+	if *dst == nil {
+		*dst = &Qwen4MoEGrads{
+			GateExps: make([]Qwen4LinearGrad, len(src.GateExps)),
+			UpExps:   make([]Qwen4LinearGrad, len(src.UpExps)),
+			DownExps: make([]Qwen4LinearGrad, len(src.DownExps)),
+		}
+	}
+	d := *dst
+	if err := addLinearGrad(be, &d.SharedGate, src.SharedGate); err != nil {
+		return err
+	}
+	if err := addLinearGrad(be, &d.SharedUp, src.SharedUp); err != nil {
+		return err
+	}
+	if err := addLinearGrad(be, &d.SharedDown, src.SharedDown); err != nil {
+		return err
+	}
+	for i := range src.GateExps {
+		if i >= len(d.GateExps) {
+			break
+		}
+		if err := addLinearGrad(be, &d.GateExps[i], src.GateExps[i]); err != nil {
+			return err
+		}
+		if err := addLinearGrad(be, &d.UpExps[i], src.UpExps[i]); err != nil {
+			return err
+		}
+		if err := addLinearGrad(be, &d.DownExps[i], src.DownExps[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func addLayerGrads(be compute.Backend, dst **qwen4LayerGrads, src *qwen4LayerGrads) error {
+	if src == nil {
+		return nil
+	}
+	if *dst == nil {
+		*dst = &qwen4LayerGrads{}
+	}
+	d := *dst
+	if src.Attn != nil {
+		if d.Attn == nil {
+			d.Attn = &qwen4AttentionGrads{}
+		}
+		// The layer backward already downloaded and freed DX; only the
+		// adapter gradients are accumulated across chunks.
+		for i := 0; i < 2; i++ {
+			if err := addGradBuf(be, &d.Attn.DQ[i], src.Attn.DQ[i]); err != nil {
+				return err
+			}
+			if err := addGradBuf(be, &d.Attn.DK[i], src.Attn.DK[i]); err != nil {
+				return err
+			}
+			if err := addGradBuf(be, &d.Attn.DV[i], src.Attn.DV[i]); err != nil {
+				return err
+			}
+			if err := addGradBuf(be, &d.Attn.DO[i], src.Attn.DO[i]); err != nil {
+				return err
+			}
+		}
+	}
+	if src.GDN != nil {
+		if d.GDN == nil {
+			d.GDN = &qwen4GDNGrads{}
+		}
+		// The layer backward already downloaded and freed DX; only the
+		// adapter gradients are accumulated across chunks.
+		for i := 0; i < 2; i++ {
+			if err := addGradBuf(be, &d.GDN.DQKV[i], src.GDN.DQKV[i]); err != nil {
+				return err
+			}
+			if err := addGradBuf(be, &d.GDN.DOUT[i], src.GDN.DOUT[i]); err != nil {
+				return err
+			}
+		}
+	}
+	return addMoEGrads(be, &d.MoE, src.MoE)
+}
+
+func addMTPGrads(be compute.Backend, dst **qwen4MTPGrads, src *qwen4MTPGrads) error {
+	if src == nil {
+		return nil
+	}
+	if *dst == nil {
+		*dst = &qwen4MTPGrads{}
+	}
+	d := *dst
+	if src.Attn != nil {
+		if d.Attn == nil {
+			d.Attn = &qwen4AttentionGrads{}
+		}
+		// MTP already consumed and freed Attn.DX inside its backward; only
+		// the adapter gradients are accumulated across chunks.
+		for i := 0; i < 2; i++ {
+			if err := addGradBuf(be, &d.Attn.DQ[i], src.Attn.DQ[i]); err != nil {
+				return err
+			}
+			if err := addGradBuf(be, &d.Attn.DK[i], src.Attn.DK[i]); err != nil {
+				return err
+			}
+			if err := addGradBuf(be, &d.Attn.DV[i], src.Attn.DV[i]); err != nil {
+				return err
+			}
+			if err := addGradBuf(be, &d.Attn.DO[i], src.Attn.DO[i]); err != nil {
+				return err
+			}
+		}
+	}
+	if err := addMoEGrads(be, &d.MoE, src.MoE); err != nil {
+		return err
+	}
+	for i := 0; i < 2; i++ {
+		if err := addGradBuf(be, &d.Eh[i], src.Eh[i]); err != nil {
+			return err
+		}
+		if err := addGradBuf(be, &d.HeadDown[i], src.HeadDown[i]); err != nil {
+			return err
+		}
+		if err := addGradBuf(be, &d.HeadUp[i], src.HeadUp[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// forwardBackwardChunked runs one example as a sequence of graph-sized chunks,
+// carrying attention/GDN/PLE state and truncating prefix gradients.
+func (m *DeviceQwen4Model) forwardBackwardChunked(tokens, targets, positions []int32) (float32, []*qwen4LayerGrads, *qwen4MTPGrads, error) {
+	if len(tokens) == 0 || len(tokens) != len(targets) {
+		return 0, nil, nil, fmt.Errorf("train: invalid chunked example")
+	}
+	if len(positions) != len(tokens) {
+		if positions != nil {
+			return 0, nil, nil, fmt.Errorf("train: positions/token length mismatch")
+		}
+		positions = make([]int32, len(tokens))
+		for i := range positions {
+			positions[i] = int32(i)
+		}
+	}
+	if err := m.prepareChunked(len(tokens)); err != nil {
+		return 0, nil, nil, err
+	}
+	size := m.graphT
+	total := countTargets(targets)
+	savedCP, savedStage := m.Checkpoint, m.StageGrads
+	m.Checkpoint = false // recompute would replay stateful blocks
+	m.StageGrads = false
+	defer func() {
+		m.Checkpoint = savedCP
+		m.StageGrads = savedStage
+	}()
+	acc := make([]*qwen4LayerGrads, len(m.layers))
+	var mtpAcc *qwen4MTPGrads
+	var loss float32
+	for start := 0; start < len(tokens); start += size {
+		end := start + size
+		if end > len(tokens) {
+			end = len(tokens)
+		}
+		ct, cg, cp, scale := chunkInputs(tokens, targets, positions, start, end, size, total)
+		l, lg, mg, err := m.forwardBackwardScaled(ct, cg, cp, scale)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		loss += l
+		for i := range lg {
+			if err := addLayerGrads(m.be, &acc[i], lg[i]); err != nil {
+				return 0, nil, nil, err
+			}
+		}
+		if err := addMTPGrads(m.be, &mtpAcc, mg); err != nil {
+			return 0, nil, nil, err
+		}
+	}
+	if savedStage {
+		for i := range acc {
+			if acc[i] != nil {
+				if err := m.stageGrads(m.layers[i], acc[i]); err != nil {
+					return 0, nil, nil, err
+				}
+			}
+		}
+		if err := m.stageMTPGrads(mtpAcc); err != nil {
+			return 0, nil, nil, err
+		}
+	}
+	return loss, acc, mtpAcc, nil
+}
+
 // ForwardBackward runs one training example and returns the combined trunk+MTP
-// loss and the adapter gradients.
+// loss and the adapter gradients. When chunked training is enabled, the
+// example is split into graph-sized chunks with truncated prefix gradients.
 func (m *DeviceQwen4Model) ForwardBackward(tokens []int32, targets []int32, positions []int32) (float32, []*qwen4LayerGrads, *qwen4MTPGrads, error) {
+	if m.ChunkSize > 0 {
+		return m.forwardBackwardChunked(tokens, targets, positions)
+	}
+	return m.forwardBackwardScaled(tokens, targets, positions, 1)
+}
+
+// forwardBackwardScaled is ForwardBackward with an extra loss/gradient scale,
+// used to weight chunks by their target count.
+func (m *DeviceQwen4Model) forwardBackwardScaled(tokens []int32, targets []int32, positions []int32, scale float32) (float32, []*qwen4LayerGrads, *qwen4MTPGrads, error) {
 	withMTP := m.mtp != nil && m.MTPWeight > 0
 	logits, ctx, err := m.forwardLogits(tokens, positions, withMTP)
 	if err != nil {
@@ -1056,6 +1367,21 @@ func (m *DeviceQwen4Model) ForwardBackward(tokens []int32, targets []int32, posi
 			return 0, nil, nil, err
 		}
 	}
+	if scale != 1 {
+		total *= scale
+		if dl, err = scaleReplace(m.be, dl, scale); err != nil {
+			if dMTP != nil {
+				m.be.Free(dMTP)
+			}
+			return 0, nil, nil, err
+		}
+		if dMTP != nil {
+			if dMTP, err = scaleReplace(m.be, dMTP, scale); err != nil {
+				m.be.Free(dl)
+				return 0, nil, nil, err
+			}
+		}
+	}
 	ctx.tokenIDs = tokens
 	ctx.positions = positions
 	grads, mtpGrads, err := m.backwardLogits(ctx, dl, dMTP)
@@ -1082,6 +1408,13 @@ func (m *DeviceQwen4Model) Logits(tokens []int32, positions []int32) (*compute.T
 }
 
 func (m *DeviceQwen4Model) evalExample(tokens []int32, targets []int32, positions []int32, withMTP bool) (float32, error) {
+	if m.ChunkSize > 0 {
+		return m.evalExampleChunked(tokens, targets, positions, withMTP)
+	}
+	return m.evalScaled(tokens, targets, positions, withMTP, 1)
+}
+
+func (m *DeviceQwen4Model) evalScaled(tokens []int32, targets []int32, positions []int32, withMTP bool, scale float32) (float32, error) {
 	logits, ctx, err := m.forwardLogits(tokens, positions, withMTP)
 	if err != nil {
 		return 0, err
@@ -1114,7 +1447,40 @@ func (m *DeviceQwen4Model) evalExample(tokens []int32, targets []int32, position
 		}
 		total += m.MTPWeight * mt.F32[0]
 	}
-	return total, nil
+	return total * scale, nil
+}
+
+func (m *DeviceQwen4Model) evalExampleChunked(tokens []int32, targets []int32, positions []int32, withMTP bool) (float32, error) {
+	if len(tokens) == 0 || len(tokens) != len(targets) {
+		return 0, fmt.Errorf("train: invalid chunked eval example")
+	}
+	if len(positions) != len(tokens) {
+		positions = make([]int32, len(tokens))
+		for i := range positions {
+			positions[i] = int32(i)
+		}
+	}
+	if err := m.prepareChunked(len(tokens)); err != nil {
+		return 0, err
+	}
+	savedCP := m.Checkpoint
+	m.Checkpoint = false
+	defer func() { m.Checkpoint = savedCP }()
+	total := countTargets(targets)
+	var loss float32
+	for start := 0; start < len(tokens); start += m.graphT {
+		end := start + m.graphT
+		if end > len(tokens) {
+			end = len(tokens)
+		}
+		ct, cg, cp, scale := chunkInputs(tokens, targets, positions, start, end, m.graphT, total)
+		l, err := m.evalScaled(ct, cg, cp, withMTP, scale)
+		if err != nil {
+			return 0, err
+		}
+		loss += l
+	}
+	return loss, nil
 }
 
 // EvalLoss returns the mean cross-entropy over data without updating params.

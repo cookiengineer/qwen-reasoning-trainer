@@ -2052,6 +2052,50 @@ func (b *Backend) AttentionBackward(q, k, v, dOut compute.Buffer, nHead, nHeadKV
 	return dQ, dK, dV, nil
 }
 
+// AttentionChunk implements compute.Qwen4ChunkAttnBackend with the online
+// softmax shader; wider heads fall back to the host oracle.
+func (b *Backend) AttentionChunk(q, k, v compute.Buffer, nHead, nHeadKV int, scale float32) (compute.Buffer, error) {
+	qb, err := asBuffer(q)
+	if err != nil {
+		return nil, err
+	}
+	kb, err := asBuffer(k)
+	if err != nil {
+		return nil, err
+	}
+	vb, err := asBuffer(v)
+	if err != nil {
+		return nil, err
+	}
+	hd := qb.Ne0()
+	nQ := dimOr1(qb.dims, 2)
+	nKV := dimOr1(kb.dims, 2)
+	if nHeadKV <= 0 || nHead%nHeadKV != 0 || nQ <= 0 || nQ > nKV {
+		return nil, compute.ErrShape
+	}
+	if hd > 256 {
+		return b.attentionHost(qb, kb, vb, nHead, nHeadKV, scale, true)
+	}
+	out, err := b.newF32Buffer(hd, nHead, nQ)
+	if err != nil {
+		return nil, err
+	}
+	const maxPerDispatch = 65535
+	total := uint32(nHead * nQ)
+	for start := uint32(0); start < total; start += maxPerDispatch {
+		n := total - start
+		if n > maxPerDispatch {
+			n = maxPerDispatch
+		}
+		pc := push(uint32(hd), uint32(nQ), uint32(nKV), uint32(nHead), uint32(nHeadKV), scale, uint32(1), start)
+		if err := b.dispatch("attention_chunk", []*buffer{qb, kb, vb, out}, pc, [3]uint32{n, 1, 1}); err != nil {
+			b.Free(out)
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // AttentionBackwardChunk implements compute.Qwen4ChunkAttnBackend. Queries are
 // the last nQ positions of the KV cache, so dK/dV are only materialised for
 // the chunk and prefix gradients are truncated.

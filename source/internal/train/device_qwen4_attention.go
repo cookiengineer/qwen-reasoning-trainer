@@ -94,6 +94,12 @@ func (d *DeviceQwen4Attention) SetChunkCapacity(maxSeq int) error {
 	if maxSeq <= 0 {
 		return fmt.Errorf("train: invalid chunk capacity %d", maxSeq)
 	}
+	if d.kCache != nil && d.kvCap >= maxSeq {
+		if maxSeq > d.qsaMaxSeq {
+			d.qsaMaxSeq = maxSeq
+		}
+		return nil
+	}
 	if err := d.resizeKVCache(maxSeq); err != nil {
 		return err
 	}
@@ -282,12 +288,14 @@ func (d *DeviceQwen4Attention) Forward(x compute.Buffer, positions []int32) (*qw
 	}
 	if useQSA {
 		ctx.attn0, ctx.qsaSel, err = d.qsaForward(ctx, positions)
-	} else {
-		attnK, attnV := ctx.kR, ctx.vn
-		if ctx.kAttn != nil {
-			attnK, attnV = ctx.kAttn, ctx.vAttn
+	} else if ctx.kAttn != nil {
+		if cb, ok := be.(compute.Qwen4ChunkAttnBackend); ok {
+			ctx.attn0, err = cb.AttentionChunk(ctx.qR, ctx.kAttn, ctx.vAttn, cfg.NHead, cfg.NHeadKV, d.scale)
+		} else {
+			ctx.attn0, err = be.Attention(ctx.qR, ctx.kAttn, ctx.vAttn, cfg.NHead, cfg.NHeadKV, d.scale, true)
 		}
-		ctx.attn0, err = be.Attention(ctx.qR, attnK, attnV, cfg.NHead, cfg.NHeadKV, d.scale, true)
+	} else {
+		ctx.attn0, err = be.Attention(ctx.qR, ctx.kR, ctx.vn, cfg.NHead, cfg.NHeadKV, d.scale, true)
 	}
 	if err != nil {
 		return nil, err

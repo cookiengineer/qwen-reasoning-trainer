@@ -347,6 +347,28 @@ func (d *DeviceQwen4MTP) assignNames(w *qwen4.Weights, loCfg LoRAConfig) error {
 	return nil
 }
 
+// SetChunked enables the persistent KV cache on the MTP attention block.
+func (d *DeviceQwen4MTP) SetChunked(on bool) {
+	if d.attn != nil {
+		d.attn.SetChunked(on)
+	}
+}
+
+// SetChunkCapacity sizes the MTP KV cache for maxSeq tokens.
+func (d *DeviceQwen4MTP) SetChunkCapacity(maxSeq int) error {
+	if d.attn == nil {
+		return nil
+	}
+	return d.attn.SetChunkCapacity(maxSeq)
+}
+
+// ResetChunk clears the MTP KV cache without freeing it.
+func (d *DeviceQwen4MTP) ResetChunk() {
+	if d.attn != nil {
+		d.attn.ResetChunk()
+	}
+}
+
 func (d *DeviceQwen4MTP) Free() {
 	if d == nil || d.be == nil {
 		return

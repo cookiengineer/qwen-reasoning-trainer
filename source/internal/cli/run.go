@@ -1654,13 +1654,42 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 		fmt.Fprintln(stderr, "error: Qwen4 device path requires examples with at least 2 tokens")
 		return 1
 	}
-	fmt.Fprintf(stderr, "building resident Qwen4 device graph (%d layers, seq len %d)...\n", qcfg.NLayer, T)
-	dm, err := train.NewDeviceQwen4Model(be, qcfg, w, T, loCfg, uint64(o.seed))
+	graphT := T
+	if v := os.Getenv("QWEN4_CHUNK"); v != "" {
+		n, perr := strconv.Atoi(v)
+		if perr != nil || n < 0 {
+			fmt.Fprintf(stderr, "error: invalid QWEN4_CHUNK %q\n", v)
+			return 1
+		}
+		if n > 0 && n < T {
+			if n < 2 {
+				fmt.Fprintln(stderr, "error: QWEN4_CHUNK must be at least 2")
+				return 1
+			}
+			graphT = n
+		}
+	}
+	fmt.Fprintf(stderr, "building resident Qwen4 device graph (%d layers, seq len %d)...\n", qcfg.NLayer, graphT)
+	dm, err := train.NewDeviceQwen4Model(be, qcfg, w, graphT, loCfg, uint64(o.seed))
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
 	defer dm.Free()
+	if graphT != T {
+		if err := dm.SetChunkSize(graphT); err != nil {
+			fmt.Fprintln(stderr, "error:", err)
+			return 1
+		}
+		fmt.Fprintf(stderr, "chunked training enabled: %d-token chunks over %d-token examples\n", graphT, T)
+		if o.checkpoint {
+			fmt.Fprintln(stderr, "note: activation checkpointing is disabled in chunked training")
+		}
+		if !qwen4.QSADeviceEnabled() {
+			dm.SetQSA(false)
+			fmt.Fprintln(stderr, "note: QWEN4_QSA_DEVICE is not set; chunked training uses dense attention")
+		}
+	}
 	if o.out == "" {
 		// Adapter-only runs do not need the host weight bytes; releasing them
 		// keeps the final adapter sync well below the host memory limit.
@@ -1682,7 +1711,7 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 	trimBackendPool(be)
 	if o.checkpoint {
 		if sc, ok := be.(interface{ EnableScratch(uint64) error }); ok {
-			scratch := uint64(3<<30) + uint64(T)*(16<<20)
+			scratch := uint64(3<<30) + uint64(graphT)*(16<<20)
 			if scratch < 4<<30 {
 				scratch = 4 << 30
 			}
@@ -1692,7 +1721,7 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 			if err := sc.EnableScratch(scratch); err != nil {
 				fmt.Fprintf(stderr, "warning: device scratch arena unavailable: %v\n", err)
 			} else if cfg.LogLevel != "quiet" {
-				fmt.Fprintf(stderr, "device scratch arena: %s (seq len %d)\n", humanBytes(int64(scratch)), T)
+				fmt.Fprintf(stderr, "device scratch arena: %s (seq len %d)\n", humanBytes(int64(scratch)), graphT)
 			}
 		}
 	}

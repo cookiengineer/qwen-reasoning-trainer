@@ -1205,6 +1205,58 @@ func maxAbsDiffLocal(a, b []float32) float64 {
 	return m
 }
 
+func TestVulkanAttentionChunkForward(t *testing.T) {
+	c, v := newBackends(t)
+	scale := float32(1.0 / math.Sqrt(3))
+	const hd, nHead, nHeadKV, nQ, nKV = 3, 2, 1, 2, 5
+	q := autograd.Random(74, 1.0, hd, nHead, nQ)
+	k := autograd.Random(75, 1.0, hd, nHeadKV, nKV)
+	vv := autograd.Random(76, 1.0, hd, nHeadKV, nKV)
+
+	run := func(be compute.Backend) []float32 {
+		out, err := be.(compute.Qwen4ChunkAttnBackend).AttentionChunk(
+			up(t, be, q.Dims, q.F32), up(t, be, k.Dims, k.F32),
+			up(t, be, vv.Dims, vv.F32), nHead, nHeadKV, scale)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := out.Dims(); len(got) != 3 || got[2] != nQ {
+			t.Fatalf("chunk out shape %v, want last dim %d", got, nQ)
+		}
+		return down(t, be, out)
+	}
+	co, vo := run(c), run(v)
+	compare(t, "attn-chunk", vo, co)
+
+	// The chunk queries are the tail of a full causal pass.
+	fullQ := autograd.Random(77, 1.0, hd, nHead, nKV)
+	fullK := autograd.Random(78, 1.0, hd, nHeadKV, nKV)
+	fullV := autograd.Random(79, 1.0, hd, nHeadKV, nKV)
+	full, err := c.Attention(up(t, c, fullQ.Dims, fullQ.F32), up(t, c, fullK.Dims, fullK.F32),
+		up(t, c, fullV.Dims, fullV.F32), nHead, nHeadKV, scale, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fout := down(t, c, full)
+	row := hd * nHead
+	qs := make([]float32, hd*nHead*nQ)
+	want := make([]float32, hd*nHead*nQ)
+	for h := 0; h < nHead; h++ {
+		for i := 0; i < nQ; i++ {
+			src := h*hd + (nKV-nQ+i)*row
+			copy(qs[i*row+h*hd:], fullQ.F32[src:src+hd])
+			copy(want[i*row+h*hd:], fout[src:src+hd])
+		}
+	}
+	out, err := c.(compute.Qwen4ChunkAttnBackend).AttentionChunk(
+		up(t, c, []int{hd, nHead, nQ}, qs), up(t, c, fullK.Dims, fullK.F32),
+		up(t, c, fullV.Dims, fullV.F32), nHead, nHeadKV, scale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compare(t, "attn-chunk-tail", down(t, c, out), want)
+}
+
 func TestVulkanAttentionBackwardChunk(t *testing.T) {
 	c, v := newBackends(t)
 	scale := float32(1.0 / math.Sqrt(3))

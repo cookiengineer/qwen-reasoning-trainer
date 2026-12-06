@@ -678,6 +678,31 @@ func (b *Backend) AttentionBackward(q, k, v, dOut compute.Buffer, nHead, nHeadKV
 	return wrap(dQ), wrap(dK), wrap(dV), nil
 }
 
+// AttentionChunk implements compute.Qwen4ChunkAttnBackend. The query chunk
+// occupies the last nQ positions of the key sequence, matching chunked prefill.
+func (b *Backend) AttentionChunk(q, k, v compute.Buffer, nHead, nHeadKV int, scale float32) (compute.Buffer, error) {
+	tq, err := tensor(q)
+	if err != nil {
+		return nil, err
+	}
+	tk, err := tensor(k)
+	if err != nil {
+		return nil, err
+	}
+	tv, err := tensor(v)
+	if err != nil {
+		return nil, err
+	}
+	if tq.Ne(2) > tk.Ne(2) {
+		return nil, compute.ErrShape
+	}
+	out, err := compute.Attention(tq, tk, tv, nHead, nHeadKV, scale, true)
+	if err != nil {
+		return nil, err
+	}
+	return wrap(out), nil
+}
+
 // AttentionBackwardChunk implements compute.Qwen4ChunkAttnBackend. The queries
 // are the last nQ positions of the key sequence; dK/dV are computed only for
 // those positions (prefix K/V gradients are truncated).
@@ -1052,6 +1077,42 @@ func (b *Backend) ConvInput(qkv compute.Buffer, dConv, convDim, T int) (compute.
 	for tt := 0; tt < T; tt++ {
 		for ch := 0; ch < convDim; ch++ {
 			out.F32[(dConv-1+tt)+ch*ncs] = t.F32[ch+tt*convDim]
+		}
+	}
+	return wrap(out), nil
+}
+
+// ConvInputState builds the causal-conv input from a persistent history buffer
+// [dConv-1, convDim] and a new qkv chunk [convDim,T], then updates the history
+// to the tail of the combined input. It matches the Vulkan implementation.
+func (b *Backend) ConvInputState(qkv, hist compute.Buffer, dConv, convDim, T int) (compute.Buffer, error) {
+	t, err := tensor(qkv)
+	if err != nil {
+		return nil, err
+	}
+	h, err := tensor(hist)
+	if err != nil {
+		return nil, err
+	}
+	if dConv < 1 || T < 0 || len(t.F32) < convDim*T || len(h.F32) < (dConv-1)*convDim {
+		return nil, compute.ErrShape
+	}
+	ncs := dConv - 1 + T
+	out := compute.NewF32(ncs, convDim, 1)
+	for row := 0; row < dConv-1; row++ {
+		for ch := 0; ch < convDim; ch++ {
+			out.F32[row+ch*ncs] = h.F32[row*convDim+ch]
+		}
+	}
+	for tt := 0; tt < T; tt++ {
+		for ch := 0; ch < convDim; ch++ {
+			out.F32[(dConv-1+tt)+ch*ncs] = t.F32[ch+tt*convDim]
+		}
+	}
+	for row := 0; row < dConv-1; row++ {
+		src := ncs - (dConv - 1) + row
+		for ch := 0; ch < convDim; ch++ {
+			h.F32[row*convDim+ch] = out.F32[src+ch*ncs]
 		}
 	}
 	return wrap(out), nil
