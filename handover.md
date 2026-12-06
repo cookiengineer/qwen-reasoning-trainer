@@ -12,6 +12,7 @@ Current state:
 Last verified commits:
 
 ```
+cb998ff :sparkles: Add blockwise QSA reference and chunked state
 9bc831b :zap: Stream Qwen4 adapter merges and report MTP acceptance
 6a924ed :book: Refocus handover on QSA and merge memory
 92e09da :book: Update Qwen4 MTP status
@@ -24,7 +25,7 @@ f525f82 :zap: Fix cached causal attention and batch speculative verification
 03c0a40 :zap: Stage Qwen4 gradients per accumulation microstep
 ```
 
-`make check` on `debby` is green at `9bc831b`.
+`make check` on `debby` is green at `cb998ff`.
 
 ## Working Rules
 
