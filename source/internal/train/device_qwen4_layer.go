@@ -392,8 +392,9 @@ type DeviceQwen4Model struct {
 	hcHead     *DeviceHCMix
 	outW       compute.Buffer
 	paramArena []compute.Buffer
-	gradArena  []compute.Buffer
-	gradViews  map[*devLin][2]compute.Buffer
+	gradBanks  [][]compute.Buffer
+	gradViews  []map[*devLin][2]compute.Buffer
+	StageBank  int
 	StageGrads bool
 	Checkpoint bool
 }
@@ -436,10 +437,27 @@ func NewDeviceQwen4Model(be compute.Backend, cfg *qwen4.Config, w *qwen4.Weights
 	return m, nil
 }
 
-// consolidateGrads allocates one aligned arena for adapter gradients and a
-// shared view per factor. Staging each layer's gradients here keeps the Vulkan
-// heap compact during the long backward sweep.
+// consolidateGrads allocates the first gradient bank.
 func (m *DeviceQwen4Model) consolidateGrads() error {
+	if len(m.gradViews) == 0 {
+		return m.addGradBank()
+	}
+	return nil
+}
+
+// ensureGradBanks makes sure at least n gradient banks exist.
+func (m *DeviceQwen4Model) ensureGradBanks(n int) error {
+	for len(m.gradViews) < n {
+		if err := m.addGradBank(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// addGradBank allocates one aligned arena for adapter gradients and a shared
+// view per factor.
+func (m *DeviceQwen4Model) addGradBank() error {
 	viewer, ok := m.be.(compute.WeightViewBackend)
 	if !ok {
 		return nil
@@ -473,10 +491,10 @@ func (m *DeviceQwen4Model) consolidateGrads() error {
 			return err
 		}
 		arenas[n] = arena
-		m.gradArena = append(m.gradArena, arena)
+		m.gradBanks = append(m.gradBanks, []compute.Buffer{arena})
 	}
 	pos := map[int]int{}
-	m.gradViews = make(map[*devLin][2]compute.Buffer, len(lins))
+	bank := make(map[*devLin][2]compute.Buffer, len(lins))
 	for _, l := range lins {
 		var views [2]compute.Buffer
 		for i, dims := range [][]int{l.lora.A.Dims, l.lora.B.Dims} {
@@ -491,8 +509,9 @@ func (m *DeviceQwen4Model) consolidateGrads() error {
 			}
 			views[i] = v
 		}
-		m.gradViews[l] = views
+		bank[l] = views
 	}
+	m.gradViews = append(m.gradViews, bank)
 	return nil
 }
 
@@ -504,7 +523,10 @@ func (m *DeviceQwen4Model) stageGrads(d *DeviceQwen4Layer, g *qwen4LayerGrads) e
 		if a == nil || b == nil {
 			return nil
 		}
-		views := m.gradViews[lin]
+		if m.StageBank < 0 || m.StageBank >= len(m.gradViews) {
+			return fmt.Errorf("train: gradient stage bank %d out of range", m.StageBank)
+		}
+		views := m.gradViews[m.StageBank][lin]
 		if views[0] == nil {
 			return fmt.Errorf("train: missing gradient view")
 		}
@@ -663,12 +685,14 @@ func (m *DeviceQwen4Model) Free() {
 			m.be.Free(b)
 		}
 	}
-	for _, b := range m.gradArena {
-		if m.be != nil {
-			m.be.Free(b)
+	for _, bank := range m.gradBanks {
+		for _, b := range bank {
+			if m.be != nil {
+				m.be.Free(b)
+			}
 		}
 	}
-	m.paramArena, m.gradArena = nil, nil
+	m.paramArena, m.gradBanks, m.gradViews = nil, nil, nil
 }
 
 type qwen4ModelCtx struct {

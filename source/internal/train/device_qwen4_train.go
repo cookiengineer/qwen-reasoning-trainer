@@ -53,10 +53,12 @@ func (t *DeviceQwen4Trainer) Run(data []Example, sched func(step int) float32, o
 	if accum < 1 {
 		accum = 1
 	}
-	// Staged gradients share a persistent arena and are only safe when one
-	// example produces the step's gradients. Multi-example accumulation keeps
-	// the per-example temporaries instead.
-	t.Model.StageGrads = accum == 1
+	// Each microstep stages into its own gradient bank, so accumulation never
+	// holds per-example temporaries.
+	if err := t.Model.ensureGradBanks(accum); err != nil {
+		return nil, err
+	}
+	t.Model.StageGrads = true
 	be := t.Model.be
 	var history []float32
 	start := t.Cfg.StartStep
@@ -67,8 +69,8 @@ func (t *DeviceQwen4Trainer) Run(data []Example, sched func(step int) float32, o
 		return history, nil
 	}
 	for step := start; step < t.Cfg.Steps; step++ {
-		acc := map[*devLin]adapterGrad{}
-		var order []*devLin
+		banks := make([]map[*devLin]adapterGrad, accum)
+		orders := make([][]*devLin, accum)
 		accLoss := float32(0)
 		used := 0
 		for a := 0; a < accum; a++ {
@@ -81,27 +83,68 @@ func (t *DeviceQwen4Trainer) Run(data []Example, sched func(step int) float32, o
 			for i := range positions {
 				positions[i] = int32(i)
 			}
+			t.Model.StageBank = a
 			loss, layerGrads, err := t.Model.ForwardBackward(tokens, targets, positions)
 			if err != nil {
 				return history, err
 			}
 			accLoss += loss
 			used++
+			bank := map[*devLin]adapterGrad{}
+			var order []*devLin
 			for i, lg := range layerGrads {
 				for _, g := range t.Model.layers[i].adapterGrads(lg) {
-					if err := t.addGrad(acc, &order, g); err != nil {
-						return history, err
+					if g.lin == nil || g.dA == nil || g.dB == nil {
+						continue
 					}
+					bank[g.lin] = g
+					order = append(order, g.lin)
 				}
 			}
+			banks[a], orders[a] = bank, order
 		}
 		if used == 0 {
 			continue
 		}
 		meanLoss := accLoss / float32(used)
-		grads := make([]adapterGrad, 0, len(order))
-		for _, lin := range order {
-			grads = append(grads, acc[lin])
+		seen := map[*devLin]bool{}
+		var grads []adapterGrad
+		for a := 0; a < accum; a++ {
+			for _, lin := range orders[a] {
+				if seen[lin] {
+					continue
+				}
+				seen[lin] = true
+				var sum adapterGrad
+				owned := false
+				for b := 0; b < accum; b++ {
+					g, ok := banks[b][lin]
+					if !ok {
+						continue
+					}
+					if sum.lin == nil {
+						sum = g
+						continue
+					}
+					dA, err := be.Binary(compute.BinaryAdd, sum.dA, g.dA)
+					if err != nil {
+						return history, err
+					}
+					dB, err := be.Binary(compute.BinaryAdd, sum.dB, g.dB)
+					if err != nil {
+						be.Free(dA)
+						return history, err
+					}
+					if owned {
+						be.Free(sum.dA)
+						be.Free(sum.dB)
+					}
+					sum.dA, sum.dB, owned = dA, dB, true
+				}
+				if sum.lin != nil {
+					grads = append(grads, sum)
+				}
+			}
 		}
 		if accum > 1 {
 			inv := 1 / float32(used)

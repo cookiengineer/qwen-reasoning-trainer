@@ -76,3 +76,33 @@ func TestDeviceQwen4CheckpointResume(t *testing.T) {
 		t.Fatalf("resumed loss %g != %g", l1, l2)
 	}
 }
+
+func TestDeviceQwen4AccumBanks(t *testing.T) {
+	cfg, w := tinyQwen4Weights(t)
+	lo := Qwen4LoRA()
+	lo.Rank = 2
+	lo.Alpha = 4
+	const T = 6
+	data := []Example{
+		{Tokens: []int32{1, 2, 3, 4, 5, 6}, LossMask: []bool{true, true, true, true, true, true}},
+		{Tokens: []int32{2, 3, 4, 5, 6, 7}, LossMask: []bool{true, true, true, true, true, true}},
+	}
+	be := cpu.New()
+	m, err := NewDeviceQwen4Model(be, cfg, w, T, lo, 21)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Free()
+	m.Checkpoint = true
+	opt, err := NewDeviceAdamW(be, DefaultAdamW(0.01), m.AdapterLins())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := &DeviceQwen4Trainer{Model: m, Opt: opt, Cfg: DeviceTrainerConfig{Steps: 1, Accum: 2, MaxGradNorm: 1}}
+	if _, err := tr.Run(data, func(int) float32 { return 0.01 }, nil); err != nil {
+		t.Fatal(err)
+	}
+	if opt.StepCount() != 1 {
+		t.Fatalf("step count %d", opt.StepCount())
+	}
+}

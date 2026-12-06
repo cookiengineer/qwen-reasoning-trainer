@@ -128,7 +128,8 @@ layer boundary. This removes the earlier RADV allocation/fence stalls.
 checkpoint or an adapter-only checkpoint, rebuilds the host adapter graph and
 streams a type-preserving merged GGUF. The device path also uses the longest
 example in the run (capped by `--seq-len`) instead of always padding to the
-full sequence length.
+full sequence length. Gradient accumulation uses one staged gradient arena per
+microstep and sums the banks before the optimizer step.
 
 Indexer Q/K projections are now part of the adapter policy, so a future QSA
 training path can train them without changing the adapter layout. Short-context
