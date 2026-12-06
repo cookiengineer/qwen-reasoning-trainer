@@ -69,11 +69,12 @@ Tensor types in shard 1: `q5_K`, `q4_K`, `q6_K`, `iq4_xs`, `q8_0`, `f32`,
 
 Known gaps, in priority order:
 
-1. Qwen4 LoRA training, including routed-expert LoRA and the device trainer.
-2. Qwen4 MTP/speculative decoding.
-3. Real 1M-context validation and a device-resident quantized KV cache. The
-   current host KV cache scales with context and is not suitable for 1M tokens
-   on the 48 GB target.
+1. Qwen4 MTP training and adapters. MTP loading and speculative decoding are
+   implemented, but training graphs and the adapter policy do not include the
+   trailing `blk.40` block.
+2. Blockwise/chunked QSA and real 1M-context validation. The current device QSA
+   selector is host-computed and per-query, and the host KV cache scales with
+   context, so neither is yet suitable for 1M tokens on the 48 GB target.
 
 ## Commands
 
@@ -138,9 +139,23 @@ adapters but does not use them until QSA kernels land.
 
 Grouped expert kernels are implemented: routed pairs are flattened once per
 layer and the three expert projections plus LoRA A/B forward, backward and
-gradient reduction run as grouped F32 kernels over dequantized parent tensors.
-The grouped path matches the per-expert path and the host graph (loss 4.4027 on
-the real 35B smoke) and is used automatically when the backend supports it.
+gradient reduction run as grouped kernels. There are two base-weight paths:
+
+- The **quantized grouped path** decodes the expert parent in registers directly
+  from its GGML type, with one dispatch per projection. It covers F16, Q8_0,
+  Q4_K, Q5_K, Q6_K, Q3_K, IQ4_NL, IQ4_XS and IQ3_S, and is selected
+  automatically when the backend exposes `Qwen4GroupedMoEQuantBackend` and the
+  parent type is supported.
+- The **F32 grouped path** dequantizes the parent once, then runs the original
+  F32 kernels. It remains the fallback (`QWEN4_MOE_QUANT=0` forces it) and the
+  parity reference for tests.
+
+On the real 35B with Q4_K/Q5_K expert parents, both paths produce the same loss
+at seq 64 (4.4027) and seq 512 (2.0384). On `debby`, seq 64 improved from 28.3s
+to 18.6s per step and peak VRAM from 31.42 GiB to 28.42 GiB; seq 512 improved
+from 2m10.6s to 1m39.2s per step. Saving adapters at seq 512 and CPU-merging the
+35B still run into the host-memory limit, which remains the tight resource on
+`debby`.
 
 Device QSA training is implemented: full-attention blocks compute indexer
 Q/K, pooled compressed keys, per-query top-k group selection, sparse attention

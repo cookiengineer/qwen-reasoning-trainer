@@ -1,0 +1,4 @@
+#version 450
+// Fused grouped quantized expert GEMM (forward) for iq4_xs.
+#define QDECODE(n, kk) deq_iq4_xs(n, kk)
+#include "moe_mm_wq_body.glsl"

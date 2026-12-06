@@ -47,6 +47,8 @@ type DeviceMoE struct {
 	// Grouped expert path.
 	grouped                              bool
 	gbe                                  compute.Qwen4GroupedMoEBackend
+	qbe                                  compute.Qwen4GroupedMoEQuantBackend
+	tileCols, totalTiles                 int
 	gateA, gateB, upA, upB, downA, downB compute.Buffer
 	pairExp, pairStarts, pairCounts      compute.Buffer
 	pairTok                              []int32

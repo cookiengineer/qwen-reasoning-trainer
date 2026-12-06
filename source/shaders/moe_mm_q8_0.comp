@@ -1,0 +1,4 @@
+#version 450
+// Fused grouped quantized expert GEMM (forward) for q8_0.
+#define QDECODE(n, kk) deq_q8_0(n, kk)
+#include "moe_mm_wq_body.glsl"

@@ -1,0 +1,4 @@
+#version 450
+// Fused grouped quantized expert transposed GEMM (dX = W^T dY) for iq3_s.
+#define QDECODE(n, kk) deq_iq3_s(n, kk)
+#include "moe_mm_t_wq_body.glsl"

@@ -1484,6 +1484,97 @@ func TestVulkanScratchArena(t *testing.T) {
 	compare(t, "persistent", down(t, v, y), down(t, c, cy))
 }
 
+func moeQuantTiles(counts []float32, tileCols int) int {
+	total := 0
+	for _, c := range counts {
+		n := int(c)
+		if n > 0 {
+			total += (n + tileCols - 1) / tileCols
+		}
+	}
+	return total
+}
+
+// TestVulkanGroupedMoEQuant checks the direct quantized grouped kernels against
+// the CPU dequant-on-demand reference for every supported parent type.
+func TestVulkanGroupedMoEQuant(t *testing.T) {
+	c, v := newBackends(t)
+	cq := c.(compute.Qwen4GroupedMoEQuantBackend)
+	vq := v.(compute.Qwen4GroupedMoEQuantBackend)
+	const K, N = 256, 16
+
+	seed := uint32(17)
+	randF := func(n int) []float32 {
+		out := make([]float32, n)
+		for i := range out {
+			seed = seed*1664525 + 1013904223
+			out[i] = (float32(seed>>9)/float32(1<<23) - 0.5) * 2
+		}
+		return out
+	}
+
+	cases := []struct {
+		name      string
+		counts    []float32
+		tileCols  int
+		starts    []float32
+		expertIDs []float32
+	}{
+		{name: "sparse", counts: []float32{2, 3, 1}, tileCols: 4, starts: []float32{0, 2, 5}, expertIDs: []float32{0, 0, 1, 1, 1, 2}},
+		{name: "multi-tile", counts: []float32{6, 6, 6}, tileCols: 4, starts: []float32{0, 6, 12}, expertIDs: []float32{0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2}},
+		{name: "wide-tile", counts: []float32{10, 2, 3}, tileCols: 8, starts: []float32{0, 10, 12}, expertIDs: []float32{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 2}},
+	}
+	E := len(cases[0].counts)
+	parent := make([]float32, K*N*E)
+	copy(parent, randF(K*N*E))
+
+	for _, typ := range compute.Qwen4MoEQuantTypes {
+		raw, err := quant.Quantize(typ, parent)
+		if err != nil {
+			t.Fatalf("%s: quantize: %v", typ, err)
+		}
+		for _, tc := range cases {
+			name := typ.String() + "/" + tc.name
+			P := len(tc.expertIDs)
+			x := randF(K * P)
+			dy := randF(N * P)
+			tiles := moeQuantTiles(tc.counts, tc.tileCols)
+			cw, err := c.UploadWeight(typ, raw, []int{K, N, E})
+			if err != nil {
+				t.Fatal(err)
+			}
+			vw, err := v.UploadWeight(typ, raw, []int{K, N, E})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cx, cy, cs, cc := up(t, c, []int{K, P}, x), up(t, c, []int{N, P}, dy),
+				up(t, c, []int{E}, tc.starts), up(t, c, []int{E}, tc.counts)
+			vx, vy, vs, vc := up(t, v, []int{K, P}, x), up(t, v, []int{N, P}, dy),
+				up(t, v, []int{E}, tc.starts), up(t, v, []int{E}, tc.counts)
+			for _, dir := range []string{"fwd", "t"} {
+				var co, vo compute.Buffer
+				if dir == "fwd" {
+					co, err = cq.MoEGroupedMatMulQuant(cw, cx, cs, cc, tc.tileCols, tiles, K, N, P)
+				} else {
+					co, err = cq.MoEGroupedMatMulQuantT(cw, cy, cs, cc, tc.tileCols, tiles, K, N, P)
+				}
+				if err != nil {
+					t.Fatalf("%s/%s cpu: %v", name, dir, err)
+				}
+				if dir == "fwd" {
+					vo, err = vq.MoEGroupedMatMulQuant(vw, vx, vs, vc, tc.tileCols, tiles, K, N, P)
+				} else {
+					vo, err = vq.MoEGroupedMatMulQuantT(vw, vy, vs, vc, tc.tileCols, tiles, K, N, P)
+				}
+				if err != nil {
+					t.Fatalf("%s/%s vulkan: %v", name, dir, err)
+				}
+				compare(t, name+"/"+dir, down(t, v, vo), down(t, c, co))
+			}
+		}
+	}
+}
+
 func TestVulkanGroupedMoE(t *testing.T) {
 	c, v := newBackends(t)
 	cg := c.(compute.Qwen4GroupedMoEBackend)

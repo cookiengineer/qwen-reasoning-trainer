@@ -2,6 +2,7 @@ package train
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
 )
@@ -30,8 +31,84 @@ func (d *DeviceMoE) initGrouped() error {
 		return err
 	}
 	d.gbe = gbe
+	if os.Getenv("QWEN4_MOE_QUANT") != "0" {
+		if q, ok := d.be.(compute.Qwen4GroupedMoEQuantBackend); ok {
+			d.qbe = q
+		}
+	}
 	d.grouped = true
+	if os.Getenv("QWEN4_TRACE_MOE") != "" {
+		typ := "unknown"
+		if d.gateExpsBase != nil {
+			typ = d.gateExpsBase.Type().String()
+		}
+		fmt.Fprintf(os.Stderr, "grouped MoE: parent=%s quant=%v\n", typ, d.qbe != nil)
+	}
 	return nil
+}
+
+// planTiles chooses the grouped column tile and its total tile count for the
+// current route. Small batches get narrow tiles so padding does not dominate;
+// large batches amortize the weight decode over wider tiles.
+func (d *DeviceMoE) planTiles(P int) {
+	active := 0
+	for _, r := range d.routes {
+		if len(r.tokens) > 0 {
+			active++
+		}
+	}
+	if active == 0 || P == 0 {
+		d.tileCols, d.totalTiles = 4, 0
+		return
+	}
+	avg := (P + active - 1) / active
+	tc := 4
+	for tc < avg && tc < 32 {
+		tc *= 2
+	}
+	if tc > 32 {
+		tc = 32
+	}
+	total := 0
+	for _, r := range d.routes {
+		c := len(r.tokens)
+		if c > 0 {
+			total += (c + tc - 1) / tc
+		}
+	}
+	d.tileCols, d.totalTiles = tc, total
+}
+
+// quantGrouped reports whether the parent type has a direct quantized decoder
+// and the backend exposes it.
+func (d *DeviceMoE) quantGrouped(parent compute.Buffer) bool {
+	return d.qbe != nil && parent != nil && compute.Qwen4MoEQuantSupported(parent.Type())
+}
+
+// groupedBase computes the frozen base projection for the grouped pairs.
+func (d *DeviceMoE) groupedBase(parent, x compute.Buffer, K, N, P int) (compute.Buffer, error) {
+	if d.quantGrouped(parent) {
+		return d.qbe.MoEGroupedMatMulQuant(parent, x, d.pairStarts, d.pairCounts, d.tileCols, d.totalTiles, K, N, P)
+	}
+	w, err := d.dequantOwned(parent)
+	if err != nil {
+		return nil, err
+	}
+	defer d.be.Free(w)
+	return d.gbe.MoEGroupedMatMul(w, x, d.pairExp, K, N, P)
+}
+
+// groupedBaseT is the transposed counterpart of groupedBase.
+func (d *DeviceMoE) groupedBaseT(parent, dY compute.Buffer, K, N, P int) (compute.Buffer, error) {
+	if d.quantGrouped(parent) {
+		return d.qbe.MoEGroupedMatMulQuantT(parent, dY, d.pairStarts, d.pairCounts, d.tileCols, d.totalTiles, K, N, P)
+	}
+	w, err := d.dequantOwned(parent)
+	if err != nil {
+		return nil, err
+	}
+	defer d.be.Free(w)
+	return d.gbe.MoEGroupedMatMulT(w, dY, d.pairExp, K, N, P)
 }
 
 // consolidateGroup packs lins into one A arena [E,K,R] and B arena [E,N,R],
@@ -91,12 +168,7 @@ func (d *DeviceMoE) dequantOwned(w compute.Buffer) (compute.Buffer, error) {
 
 // groupedLinear computes base(x) + scale*B(A^T x) for flattened pairs.
 func (d *DeviceMoE) groupedLinear(parent, a, b, x compute.Buffer, K, N, P int) (y, u compute.Buffer, err error) {
-	w, err := d.dequantOwned(parent)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer d.be.Free(w)
-	base, err := d.gbe.MoEGroupedMatMul(w, x, d.pairExp, K, N, P)
+	base, err := d.groupedBase(parent, x, K, N, P)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -173,6 +245,7 @@ func (d *DeviceMoE) forwardGrouped() (*compute.Tensor, error) {
 	if P == 0 {
 		return nil, fmt.Errorf("train: MoE route is empty")
 	}
+	d.planTiles(P)
 	var err error
 	d.xg, err = be.GetRows(d.x, d.pairTok)
 	if err != nil {
@@ -246,12 +319,7 @@ func (d *DeviceMoE) gradViews(buf compute.Buffer, stride int, dims []int) ([]com
 }
 
 func (d *DeviceMoE) groupedBackwardLinear(parent, a, b, x, pre, u compute.Buffer, K, N, P int) (dx, daBuf, dbBuf compute.Buffer, err error) {
-	w, err := d.dequantOwned(parent)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	defer d.be.Free(w)
-	dxBase, err := d.gbe.MoEGroupedMatMulT(w, pre, d.pairExp, K, N, P)
+	dxBase, err := d.groupedBaseT(parent, pre, K, N, P)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -399,12 +467,7 @@ func (d *DeviceMoE) backwardGrouped(dOut *compute.Tensor) (*compute.Tensor, *Qwe
 	defer be.Free(dYw)
 
 	// Down projection.
-	downW, err := d.dequantOwned(d.downExpsBase)
-	if err != nil {
-		return nil, nil, err
-	}
-	dActBase, err := d.gbe.MoEGroupedMatMulT(downW, dYw, d.pairExp, d.ffExp, d.n, P)
-	be.Free(downW)
+	dActBase, err := d.groupedBaseT(d.downExpsBase, dYw, d.ffExp, d.n, P)
 	if err != nil {
 		return nil, nil, err
 	}

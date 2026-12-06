@@ -5,6 +5,7 @@ import (
 	"math"
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/quant"
 )
 
 // StreamGamma implements compute.Qwen4HCBackend.
@@ -691,6 +692,130 @@ func (b *Backend) MoEGroupedLoRAGrad(x, u, starts, counts compute.Buffer, E, O, 
 					sum += tx.F32[o+p*O] * tu.F32[j+p*R]
 				}
 				out.F32[base+o*so+j*sj] = sum
+			}
+		}
+	}
+	return wrap(out), nil
+}
+
+// moeQuantExpert dequantizes expert e of a [K,N,E] stacked parent on demand.
+// The parent is a single weightBuffer; a view of one expert has E=1 and e=0.
+func moeQuantExpert(wb *weightBuffer, e, K, N int) ([]float32, error) {
+	if !compute.Qwen4MoEQuantSupported(wb.typ) {
+		return nil, fmt.Errorf("cpu: grouped MoE type %s is not supported", wb.typ)
+	}
+	if bs := wb.typ.BlockSize(); bs > 1 && K%bs != 0 {
+		return nil, fmt.Errorf("cpu: grouped MoE row length %d is not a multiple of block %d", K, bs)
+	}
+	elems := int64(K) * int64(N)
+	size, err := wb.typ.Size(elems)
+	if err != nil {
+		return nil, err
+	}
+	off := int64(e) * size
+	if off < 0 || off+size > int64(len(wb.raw)) {
+		return nil, compute.ErrShape
+	}
+	return quant.Dequant(wb.typ, wb.raw[off:off+size], elems)
+}
+
+// MoEGroupedMatMulQuant implements compute.Qwen4GroupedMoEQuantBackend. It is
+// the reference implementation: each expert is dequantized on demand and only
+// the pairs routed to it are evaluated.
+func (b *Backend) MoEGroupedMatMulQuant(w, x, starts, counts compute.Buffer, tileCols, totalTiles, K, N, P int) (compute.Buffer, error) {
+	wb, ok := w.(*weightBuffer)
+	if !ok {
+		return nil, fmt.Errorf("cpu: MoEGroupedMatMulQuant requires a weight buffer")
+	}
+	tx, err := tensor(x)
+	if err != nil {
+		return nil, err
+	}
+	ts, err := tensor(starts)
+	if err != nil {
+		return nil, err
+	}
+	tc, err := tensor(counts)
+	if err != nil {
+		return nil, err
+	}
+	E := len(ts.F32)
+	if len(tc.F32) < E || len(tx.F32) != K*P {
+		return nil, compute.ErrShape
+	}
+	out := compute.NewF32(N, P)
+	for e := 0; e < E; e++ {
+		start := int(ts.F32[e])
+		count := int(tc.F32[e])
+		if count == 0 {
+			continue
+		}
+		if start < 0 || count < 0 || start+count > P {
+			return nil, compute.ErrShape
+		}
+		expert, err := moeQuantExpert(wb, e, K, N)
+		if err != nil {
+			return nil, err
+		}
+		for p := start; p < start+count; p++ {
+			xp := tx.F32[p*K : (p+1)*K]
+			for n := 0; n < N; n++ {
+				var sum float32
+				row := expert[n*K : (n+1)*K]
+				for k := 0; k < K; k++ {
+					sum += row[k] * xp[k]
+				}
+				out.F32[n+p*N] = sum
+			}
+		}
+	}
+	return wrap(out), nil
+}
+
+// MoEGroupedMatMulQuantT implements compute.Qwen4GroupedMoEQuantBackend.
+func (b *Backend) MoEGroupedMatMulQuantT(w, dY, starts, counts compute.Buffer, tileCols, totalTiles, K, N, P int) (compute.Buffer, error) {
+	wb, ok := w.(*weightBuffer)
+	if !ok {
+		return nil, fmt.Errorf("cpu: MoEGroupedMatMulQuantT requires a weight buffer")
+	}
+	td, err := tensor(dY)
+	if err != nil {
+		return nil, err
+	}
+	ts, err := tensor(starts)
+	if err != nil {
+		return nil, err
+	}
+	tc, err := tensor(counts)
+	if err != nil {
+		return nil, err
+	}
+	E := len(ts.F32)
+	if len(tc.F32) < E || len(td.F32) != N*P {
+		return nil, compute.ErrShape
+	}
+	out := compute.NewF32(K, P)
+	for e := 0; e < E; e++ {
+		start := int(ts.F32[e])
+		count := int(tc.F32[e])
+		if count == 0 {
+			continue
+		}
+		if start < 0 || count < 0 || start+count > P {
+			return nil, compute.ErrShape
+		}
+		expert, err := moeQuantExpert(wb, e, K, N)
+		if err != nil {
+			return nil, err
+		}
+		for p := start; p < start+count; p++ {
+			dp := td.F32[p*N : (p+1)*N]
+			for k := 0; k < K; k++ {
+				var sum float32
+				for n := 0; n < N; n++ {
+					sum += expert[n*K+k] * dp[n]
+				}
+				out.F32[k+p*K] = sum
 			}
 		}
 	}

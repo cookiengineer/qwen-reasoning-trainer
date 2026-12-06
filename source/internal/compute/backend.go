@@ -313,3 +313,49 @@ type Qwen4GroupedMoEBackend interface {
 	// pair range [starts[e], starts[e]+counts[e]).
 	MoEGroupedLoRAGrad(x, u, starts, counts Buffer, E, O, R, P, so, sj int) (Buffer, error)
 }
+
+// Qwen4GroupedMoEQuantBackend executes grouped expert projections directly
+// against a quantized stacked parent, without materializing a float32 parent.
+//
+// The parent is a [K,N,E] GGML-layout tensor: expert e occupies rows
+// [e*N, (e+1)*N), each row K elements long in the parent's quantized type.
+// starts/counts are float32 buffers holding each expert's contiguous run in
+// the flattened (token, expert) pair list.
+//
+// tileCols is the host-selected column tile (4..32); totalTiles is the number
+// of column tiles summed over all experts:
+//
+//	totalTiles = sum_e ceil(counts[e]/tileCols)
+//
+// It is passed explicitly so the backend does not need to read counts back from
+// the device to size the dispatch.
+type Qwen4GroupedMoEQuantBackend interface {
+	// MoEGroupedMatMulQuant computes C[n,p] = sum_k W[e_p,n,k] * x[k,p].
+	MoEGroupedMatMulQuant(w, x, starts, counts Buffer, tileCols, totalTiles, K, N, P int) (Buffer, error)
+	// MoEGroupedMatMulQuantT computes C[k,p] = sum_n W[e_p,n,k] * dY[n,p].
+	MoEGroupedMatMulQuantT(w, dY, starts, counts Buffer, tileCols, totalTiles, K, N, P int) (Buffer, error)
+}
+
+// Qwen4MoEQuantTypes lists the expert parent types with a direct grouped-MoE
+// decoder. The shader set and the CPU reference must stay in sync with it.
+var Qwen4MoEQuantTypes = []quant.Type{
+	quant.TypeF16,
+	quant.TypeQ8_0,
+	quant.TypeQ4_K,
+	quant.TypeQ5_K,
+	quant.TypeQ6_K,
+	quant.TypeQ3_K,
+	quant.TypeIQ4_NL,
+	quant.TypeIQ4_XS,
+	quant.TypeIQ3_S,
+}
+
+// Qwen4MoEQuantSupported reports whether t has a direct grouped-MoE decoder.
+func Qwen4MoEQuantSupported(t quant.Type) bool {
+	for _, q := range Qwen4MoEQuantTypes {
+		if q == t {
+			return true
+		}
+	}
+	return false
+}

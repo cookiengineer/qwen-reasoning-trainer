@@ -1,8 +1,156 @@
 package vulkan
 
 import (
+	"fmt"
+
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/quant"
 )
+
+// moeQuantWShaders maps a parent type to its grouped expert GEMM (forward).
+var moeQuantWShaders = map[quant.Type]string{
+	quant.TypeF16:    "moe_mm_f16",
+	quant.TypeQ8_0:   "moe_mm_q8_0",
+	quant.TypeQ4_K:   "moe_mm_q4_k",
+	quant.TypeQ5_K:   "moe_mm_q5_k",
+	quant.TypeQ6_K:   "moe_mm_q6_k",
+	quant.TypeQ3_K:   "moe_mm_q3_k",
+	quant.TypeIQ4_NL: "moe_mm_iq4_nl",
+	quant.TypeIQ4_XS: "moe_mm_iq4_xs",
+	quant.TypeIQ3_S:  "moe_mm_iq3_s",
+}
+
+// moeQuantTWShaders maps a parent type to its grouped expert transposed GEMM.
+var moeQuantTWShaders = map[quant.Type]string{
+	quant.TypeF16:    "moe_mm_t_f16",
+	quant.TypeQ8_0:   "moe_mm_t_q8_0",
+	quant.TypeQ4_K:   "moe_mm_t_q4_k",
+	quant.TypeQ5_K:   "moe_mm_t_q5_k",
+	quant.TypeQ6_K:   "moe_mm_t_q6_k",
+	quant.TypeQ3_K:   "moe_mm_t_q3_k",
+	quant.TypeIQ4_NL: "moe_mm_t_iq4_nl",
+	quant.TypeIQ4_XS: "moe_mm_t_iq4_xs",
+	quant.TypeIQ3_S:  "moe_mm_t_iq3_s",
+}
+
+// moeQuantCheck validates the common grouping inputs.
+func (b *Backend) moeQuantCheck(wb *buffer, name string, tileCols, totalTiles, K, N, P int) (int, error) {
+	if name == "" {
+		return 0, fmt.Errorf("vulkan: no grouped MoE shader for %s", wb.typ)
+	}
+	if !compute.Qwen4MoEQuantSupported(wb.typ) {
+		return 0, fmt.Errorf("vulkan: grouped MoE type %s is not supported", wb.typ)
+	}
+	if wb.Ne0() != K || dimOr1(wb.dims, 1) != N {
+		return 0, compute.ErrShape
+	}
+	e := dimOr1(wb.dims, 2)
+	if e <= 0 {
+		return 0, compute.ErrShape
+	}
+	if bs := wb.typ.BlockSize(); bs > 1 && K%bs != 0 {
+		return 0, fmt.Errorf("vulkan: grouped MoE row length %d is not a multiple of block %d", K, bs)
+	}
+	if tileCols < 4 || tileCols > 32 || tileCols%4 != 0 {
+		return 0, fmt.Errorf("vulkan: grouped MoE tileCols %d out of range", tileCols)
+	}
+	if K <= 0 || N <= 0 || P <= 0 || totalTiles <= 0 {
+		return 0, compute.ErrShape
+	}
+	return e, nil
+}
+
+// MoEGroupedMatMulQuant implements compute.Qwen4GroupedMoEQuantBackend.
+func (b *Backend) MoEGroupedMatMulQuant(w, x, starts, counts compute.Buffer, tileCols, totalTiles, K, N, P int) (compute.Buffer, error) {
+	wb, err := asBuffer(w)
+	if err != nil {
+		return nil, err
+	}
+	xb, err := asBuffer(x)
+	if err != nil {
+		return nil, err
+	}
+	sb, err := asBuffer(starts)
+	if err != nil {
+		return nil, err
+	}
+	cb, err := asBuffer(counts)
+	if err != nil {
+		return nil, err
+	}
+	name := moeQuantWShaders[wb.typ]
+	e, err := b.moeQuantCheck(wb, name, tileCols, totalTiles, K, N, P)
+	if err != nil {
+		return nil, err
+	}
+	if xb.Ne0() != K || dimOr1(xb.dims, 1) != P {
+		return nil, compute.ErrShape
+	}
+	if sb.NumElements() != e || cb.NumElements() != e {
+		return nil, compute.ErrShape
+	}
+	gx := ceilDiv(uint32(N), 64)
+	if gx > maxWorkGroups || uint32(totalTiles) > maxWorkGroups {
+		return nil, fmt.Errorf("vulkan: grouped MoE dispatch too large")
+	}
+	out, err := b.newF32Buffer(N, P)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.dispatch(name, []*buffer{wb, xb, sb, cb, out},
+		push(uint32(K), uint32(N), uint32(P), uint32(e), uint32(tileCols), uint32(0)),
+		[3]uint32{gx, uint32(totalTiles), 1}); err != nil {
+		b.Free(out)
+		return nil, err
+	}
+	return out, nil
+}
+
+// MoEGroupedMatMulQuantT implements compute.Qwen4GroupedMoEQuantBackend.
+func (b *Backend) MoEGroupedMatMulQuantT(w, dY, starts, counts compute.Buffer, tileCols, totalTiles, K, N, P int) (compute.Buffer, error) {
+	wb, err := asBuffer(w)
+	if err != nil {
+		return nil, err
+	}
+	db, err := asBuffer(dY)
+	if err != nil {
+		return nil, err
+	}
+	sb, err := asBuffer(starts)
+	if err != nil {
+		return nil, err
+	}
+	cb, err := asBuffer(counts)
+	if err != nil {
+		return nil, err
+	}
+	name := moeQuantTWShaders[wb.typ]
+	e, err := b.moeQuantCheck(wb, name, tileCols, totalTiles, K, N, P)
+	if err != nil {
+		return nil, err
+	}
+	if db.Ne0() != N || dimOr1(db.dims, 1) != P {
+		return nil, compute.ErrShape
+	}
+	if sb.NumElements() != e || cb.NumElements() != e {
+		return nil, compute.ErrShape
+	}
+	gx := ceilDiv(uint32(K), 64)
+	if gx > maxWorkGroups || uint32(totalTiles) > maxWorkGroups {
+		return nil, fmt.Errorf("vulkan: grouped MoE dispatch too large")
+	}
+	out, err := b.newF32Buffer(K, P)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.dispatch(name, []*buffer{wb, db, sb, cb, out},
+		push(uint32(K), uint32(N), uint32(P), uint32(e), uint32(tileCols), uint32(0)),
+		[3]uint32{gx, uint32(totalTiles), 1}); err != nil {
+		b.Free(out)
+		return nil, err
+	}
+	return out, nil
+}
 
 // StreamGamma implements compute.Qwen4HCBackend.
 func (b *Backend) StreamGamma(x, gamma compute.Buffer, n, hc, T int) (compute.Buffer, error) {
