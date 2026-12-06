@@ -140,6 +140,21 @@ Real 35B reference points:
   - QSA input gradient passes finite differences
   - `SetQSA` toggles the sparse path in device tests
 
+### Progress
+
+Phase 1 (CPU reference) is complete:
+
+- shared `QSAState` with chunk-persistent compression groups
+- `PrepareIndexerQ`, `QSASelectPerQuery`, `QSASelectBlockwise`
+- `AttentionSelected` reference attention
+- inference `State.QSA` now uses `QSAState`; the training selector uses the
+  shared reference
+- tests for B=1 parity, block causality/uniqueness, chunked state, and
+  chunked attention versus single pass
+- `QWEN4_QSA_BLOCK` bring-up switch (default 1 = per-query)
+
+Next: phase 2, device QSA state plus `qsa_pool`, `qsa_score` and `qsa_topk`.
+
 ### Target Design
 
 1. **Device QSA state**
@@ -184,8 +199,8 @@ Real 35B reference points:
 
 ### Phased Implementation
 
-1. CPU reference blockwise selector and chunked state; tests vs per-query at
-   B=1 and causality.
+1. **[DONE]** CPU reference blockwise selector and chunked state; tests vs
+   per-query at B=1 and causality.
 2. Device state buffers plus `qsa_pool`, `qsa_score`, `qsa_topk`; small-T parity.
 3. `qsa_gather`, `qsa_attn`, `qsa_attn_back`, `qsa_scatter`; gradient checks.
 4. Chunked integration, checkpoint state, multi-chunk continuation parity.

@@ -1,118 +1,26 @@
 package train
 
 import (
-	"fmt"
-	"math"
-	"sort"
-
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen4"
 )
 
-// qsaSelectForLayer is the real selector with an explicit compress ratio.
+// qsaSelectForLayer is the correctness-first per-query selector. It shares the
+// compressed state and scoring code with the inference path so blockwise
+// selection can be compared against exactly the same reference.
 func qsaSelectForLayer(cfg *qwen4.Config, lw *qwen4.LayerWeights, r int, qRaw, kRaw *compute.Tensor, positions []int32) ([][]int32, error) {
-	idxDim, nIdx := cfg.IndexerDim, cfg.IndexerNHead
-	T := len(positions)
-	if idxDim <= 0 || nIdx <= 0 || r <= 0 {
-		return nil, fmt.Errorf("qsa: invalid config")
+	state := qwen4.NewQSAStateDims(cfg.IndexerDim, r)
+	if err := state.AppendKeys(cfg, lw, kRaw, positions); err != nil {
+		return nil, err
 	}
-	qIdx := compute.NewF32(idxDim, nIdx, T)
-	for t := 0; t < T; t++ {
-		for h := 0; h < nIdx; h++ {
-			base := h*idxDim + t*nIdx*idxDim
-			for d := 0; d < idxDim; d++ {
-				qIdx.F32[d+h*idxDim+t*nIdx*idxDim] = qRaw.F32[base+d]
-			}
-		}
-	}
-	qIdx = compute.RMSNorm(qIdx, lw.IndexerQNorm, cfg.RmsEps)
-	nrot := cfg.NRot
-	if nrot > idxDim {
-		nrot = idxDim
-	}
-	var err error
-	qIdx, err = compute.RoPENeoX(qIdx, positions, cfg.RopeTheta, nrot)
+	qIdx, err := qwen4.PrepareIndexerQ(cfg, lw, qRaw, positions)
 	if err != nil {
 		return nil, err
 	}
-	pooled := make([]float32, 0)
-	pooledPos := make([]int32, 0)
-	raw := make([]float32, r*idxDim)
-	rawCount := 0
-	groupPos := int32(0)
-	for i := 0; i < T; i++ {
-		if rawCount == 0 {
-			groupPos = positions[i]
-		}
-		copy(raw[rawCount*idxDim:(rawCount+1)*idxDim], kRaw.F32[i*idxDim:(i+1)*idxDim])
-		rawCount++
-		if rawCount != r {
-			continue
-		}
-		mean := compute.NewF32(idxDim, 1, 1)
-		for d := 0; d < idxDim; d++ {
-			var sum float32
-			for j := 0; j < r; j++ {
-				sum += raw[j*idxDim+d]
-			}
-			mean.F32[d] = sum / float32(r)
-		}
-		mean = compute.RMSNorm(mean, lw.IndexerKNorm, cfg.RmsEps)
-		mean, err = compute.RoPENeoX(mean, []int32{groupPos}, cfg.RopeTheta, nrot)
-		if err != nil {
-			return nil, err
-		}
-		pooled = append(pooled, mean.F32...)
-		pooledPos = append(pooledPos, groupPos)
-		rawCount = 0
+	if block := qwen4.QSABlockSize(); block > 1 {
+		return qwen4.QSASelectBlockwise(cfg, lw, state, qIdx, positions, block, 0)
 	}
-	nGroups := len(pooled) / idxDim
-	budget := cfg.IndexerTopK / r
-	if budget <= 0 {
-		budget = 1
-	}
-	invIdx := float32(1 / math.Sqrt(float64(idxDim)))
-	scores := make([]float32, nGroups)
-	order := make([]int, nGroups)
-	out := make([][]int32, T)
-	for i := 0; i < T; i++ {
-		p := int(positions[i])
-		nComplete := p / r
-		if nComplete > nGroups {
-			nComplete = nGroups
-		}
-		for g := 0; g < nComplete; g++ {
-			var sum float32
-			for h := 0; h < nIdx; h++ {
-				var dot float32
-				for d := 0; d < idxDim; d++ {
-					dot += qIdx.F32[d+h*idxDim+i*nIdx*idxDim] * pooled[g*idxDim+d]
-				}
-				if dot > 0 {
-					sum += dot
-				}
-			}
-			scores[g] = sum * invIdx
-			order[g] = g
-		}
-		sort.Slice(order[:nComplete], func(a, b int) bool { return scores[order[a]] > scores[order[b]] })
-		keep := budget
-		if keep > nComplete {
-			keep = nComplete
-		}
-		sel := make([]int32, 0, keep*r+r)
-		for k := 0; k < keep; k++ {
-			g := order[k]
-			for j := 0; j < r; j++ {
-				sel = append(sel, int32(g*r+j))
-			}
-		}
-		for idx := nComplete * r; idx < p; idx++ {
-			sel = append(sel, int32(idx))
-		}
-		out[i] = sel
-	}
-	return out, nil
+	return qwen4.QSASelectPerQuery(cfg, lw, state, qIdx, positions, 0)
 }
 
 // qsaForward runs the sparse attention path and returns the attention output.

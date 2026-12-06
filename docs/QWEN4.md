@@ -157,9 +157,14 @@ from 2m10.6s to 1m39.2s per step. Saving adapters at seq 512 and CPU-merging the
 Device QSA training is implemented: full-attention blocks compute indexer
 Q/K, pooled compressed keys, per-query top-k group selection, sparse attention
 forward and sparse backward scatter. The tiny-model QSA forward matches the
-host QSA forward and the QSA input gradient passes finite differences. The
-current selector is host-computed and per-query, so it is correctness-first;
-blockwise selection and chunked 1M state remain a performance/scaling item.
+host QSA forward and the QSA input gradient passes finite differences.
+
+Inference and training now share a chunk-persistent `QSAState`, a
+`PrepareIndexerQ` helper, and a blockwise selector reference. Block size 1 is
+exactly the per-query path; larger blocks choose one group set per query block
+and keep each query's causal tail. `QWEN4_QSA_BLOCK` is the bring-up switch
+(default 1). Chunked state and chunked attention parity are covered by the
+reference tests; device kernels and 1M scaling remain the next step.
 
 ### MTP / speculative decoding
 

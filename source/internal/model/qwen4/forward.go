@@ -111,8 +111,8 @@ type State struct {
 	PLEPrev []int32
 	PLEConv []float32
 
-	// QSA holds the compressed indexer keys for each indexed attention layer.
-	QSA []*qsaGroupCache
+	// QSA holds the compressed indexer state for each indexed attention layer.
+	QSA []*QSAState
 }
 
 type kvCache struct {
@@ -127,7 +127,7 @@ func NewState(cfg *Config) *State {
 		Conv: make([][]float32, n),
 		SSM:  make([][]float32, n),
 		KV:   make([]*kvCache, n),
-		QSA:  make([]*qsaGroupCache, n),
+		QSA:  make([]*QSAState, n),
 	}
 	for il := 0; il < n; il++ {
 		if cfg.IsRecurrent(il) {
@@ -137,8 +137,7 @@ func NewState(cfg *Config) *State {
 		}
 		s.KV[il] = &kvCache{}
 		if cfg.Indexed(il) && cfg.IndexerDim > 0 {
-			r := cfg.CompressRatio(il)
-			s.QSA[il] = &qsaGroupCache{raw: make([]float32, r*cfg.IndexerDim)}
+			s.QSA[il] = NewQSAState(cfg, il)
 		}
 	}
 	if cfg.HasPLE() {
@@ -964,7 +963,7 @@ func (s *State) Clone() *State {
 		Conv:    make([][]float32, len(s.Conv)),
 		SSM:     make([][]float32, len(s.SSM)),
 		KV:      make([]*kvCache, len(s.KV)),
-		QSA:     make([]*qsaGroupCache, len(s.QSA)),
+		QSA:     make([]*QSAState, len(s.QSA)),
 		PLEPrev: append([]int32(nil), s.PLEPrev...),
 		PLEConv: append([]float32(nil), s.PLEConv...),
 	}
@@ -985,15 +984,8 @@ func (s *State) Clone() *State {
 		}
 	}
 	for i, q := range s.QSA {
-		if q == nil {
-			continue
-		}
-		out.QSA[i] = &qsaGroupCache{
-			raw:       append([]float32(nil), q.raw...),
-			rawCount:  q.rawCount,
-			groupPos:  q.groupPos,
-			pooled:    append([]float32(nil), q.pooled...),
-			pooledPos: append([]int32(nil), q.pooledPos...),
+		if q != nil {
+			out.QSA[i] = q.Clone()
 		}
 	}
 	return out
