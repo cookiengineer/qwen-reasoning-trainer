@@ -136,8 +136,13 @@ training path can train them without changing the adapter layout. Short-context
 dense attention leaves their gradients unset; the device graph allocates the
 adapters but does not use them until QSA kernels land.
 
-Grouped expert GEMV/GEMM kernels are still the next throughput milestone. The
-device-resident QSA state for long-context training remains open as well.
+Grouped expert kernels are implemented: routed pairs are flattened once per
+layer and the three expert projections plus LoRA A/B forward, backward and
+gradient reduction run as grouped F32 kernels over dequantized parent tensors.
+The grouped path matches the per-expert path and the host graph (loss 4.4027 on
+the real 35B smoke) and is used automatically when the backend supports it.
+
+The device-resident QSA state for long-context training remains open.
 
 ### MTP / speculative decoding
 

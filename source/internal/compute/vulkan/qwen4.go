@@ -501,3 +501,131 @@ func (b *Backend) SplitMergedRowsBack(da, db compute.Buffer, first, second, T in
 	}
 	return out, nil
 }
+
+func (b *Backend) moeBuffers(w, x, pair compute.Buffer) (*buffer, *buffer, *buffer, error) {
+	wb, err := asBuffer(w)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	xb, err := asBuffer(x)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	pb, err := asBuffer(pair)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return wb, xb, pb, nil
+}
+
+// MoEGroupedMatMul implements compute.Qwen4GroupedMoEBackend.
+func (b *Backend) MoEGroupedMatMul(w, x, pairExp compute.Buffer, K, N, P int) (compute.Buffer, error) {
+	wb, xb, pb, err := b.moeBuffers(w, x, pairExp)
+	if err != nil {
+		return nil, err
+	}
+	out, err := b.newF32Buffer(N, P)
+	if err != nil {
+		return nil, err
+	}
+	total := uint32(N * P)
+	if err := b.dispatch1D("moe_mm", []*buffer{wb, xb, pb, out}, total, func(base uint32) []byte {
+		return push(uint32(K), uint32(N), uint32(P), base)
+	}); err != nil {
+		b.Free(out)
+		return nil, err
+	}
+	return out, nil
+}
+
+// MoEGroupedMatMulT implements compute.Qwen4GroupedMoEBackend.
+func (b *Backend) MoEGroupedMatMulT(w, dY, pairExp compute.Buffer, K, N, P int) (compute.Buffer, error) {
+	wb, xb, pb, err := b.moeBuffers(w, dY, pairExp)
+	if err != nil {
+		return nil, err
+	}
+	out, err := b.newF32Buffer(K, P)
+	if err != nil {
+		return nil, err
+	}
+	total := uint32(K * P)
+	if err := b.dispatch1D("moe_mm_t", []*buffer{wb, xb, pb, out}, total, func(base uint32) []byte {
+		return push(uint32(K), uint32(N), uint32(P), base)
+	}); err != nil {
+		b.Free(out)
+		return nil, err
+	}
+	return out, nil
+}
+
+// MoEGroupedLoRAMT implements compute.Qwen4GroupedMoEBackend.
+func (b *Backend) MoEGroupedLoRAMT(m, x, pairExp compute.Buffer, O, R, P, so, sj int) (compute.Buffer, error) {
+	mb, xb, pb, err := b.moeBuffers(m, x, pairExp)
+	if err != nil {
+		return nil, err
+	}
+	out, err := b.newF32Buffer(R, P)
+	if err != nil {
+		return nil, err
+	}
+	total := uint32(R * P)
+	if err := b.dispatch1D("moe_lora_mt", []*buffer{mb, xb, pb, out}, total, func(base uint32) []byte {
+		return push(uint32(O), uint32(R), uint32(P), uint32(so), uint32(sj), base)
+	}); err != nil {
+		b.Free(out)
+		return nil, err
+	}
+	return out, nil
+}
+
+// MoEGroupedLoRAMM implements compute.Qwen4GroupedMoEBackend.
+func (b *Backend) MoEGroupedLoRAMM(m, u, pairExp compute.Buffer, O, R, P, so, sj int) (compute.Buffer, error) {
+	mb, ub, pb, err := b.moeBuffers(m, u, pairExp)
+	if err != nil {
+		return nil, err
+	}
+	out, err := b.newF32Buffer(O, P)
+	if err != nil {
+		return nil, err
+	}
+	total := uint32(O * P)
+	if err := b.dispatch1D("moe_lora_mm", []*buffer{mb, ub, pb, out}, total, func(base uint32) []byte {
+		return push(uint32(O), uint32(R), uint32(P), uint32(so), uint32(sj), base)
+	}); err != nil {
+		b.Free(out)
+		return nil, err
+	}
+	return out, nil
+}
+
+// MoEGroupedLoRAGrad implements compute.Qwen4GroupedMoEBackend.
+func (b *Backend) MoEGroupedLoRAGrad(x, u, starts, counts compute.Buffer, E, O, R, P, so, sj int) (compute.Buffer, error) {
+	xb, err := asBuffer(x)
+	if err != nil {
+		return nil, err
+	}
+	ub, err := asBuffer(u)
+	if err != nil {
+		return nil, err
+	}
+	sb, err := asBuffer(starts)
+	if err != nil {
+		return nil, err
+	}
+	cb, err := asBuffer(counts)
+	if err != nil {
+		return nil, err
+	}
+	out, err := b.newF32Buffer(O*R, E)
+	if err != nil {
+		return nil, err
+	}
+	total := uint32(E * O * R)
+	if err := b.dispatch1D("moe_lora_grad", []*buffer{xb, ub, sb, cb, out}, total, func(base uint32) []byte {
+		return push(uint32(E), uint32(O), uint32(R), uint32(P), uint32(so), uint32(sj), base)
+	}); err != nil {
+		b.Free(out)
+		return nil, err
+	}
+	return out, nil
+}

@@ -2942,6 +2942,17 @@ func (b *Backend) gemvSmallMFallback(w, x *buffer, m int) (compute.Buffer, error
 	return out, nil
 }
 
+// DequantWeightNoScratch dequantizes a weight without using the temporary
+// scratch arena, so the result can be kept across the caller's layer and freed
+// normally.
+func (b *Backend) DequantWeightNoScratch(w compute.Buffer) (compute.Buffer, error) {
+	saved := b.scratchBuf
+	b.scratchBuf = nil
+	out, err := b.DequantWeight(w)
+	b.scratchBuf = saved
+	return out, err
+}
+
 // MatMulWeight implements compute.Backend. Quantized weights are processed in
 // row blocks: each block is dequantized on the device into a bounded float32
 // scratch buffer and multiplied, then the results are assembled on the host.

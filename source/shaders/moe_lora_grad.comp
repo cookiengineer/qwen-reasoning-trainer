@@ -1,0 +1,24 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly  buffer X { float x[]; };
+layout(binding = 1) readonly  buffer U { float u[]; };
+layout(binding = 2) readonly  buffer S { float s[]; };
+layout(binding = 3) readonly  buffer N { float n[]; };
+layout(binding = 4) writeonly buffer C { float c[]; };
+layout(push_constant) uniform P { uint E; uint O; uint R; uint P; uint so; uint sj; uint base; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x + p.base;
+    uint total = p.E * p.O * p.R;
+    if (i >= total) return;
+    uint j = i % p.R;
+    uint o = (i / p.R) % p.O;
+    uint ex = i / (p.R * p.O);
+    uint start = uint(s[ex]);
+    uint count = uint(n[ex]);
+    uint base = ex * p.O * p.R;
+    float sum = 0.0;
+    for (uint pi = start; pi < start + count && pi < p.P; pi++) {
+        sum += x[o + pi * p.O] * u[j + pi * p.R];
+    }
+    c[base + o * p.so + j * p.sj] = sum;
+}

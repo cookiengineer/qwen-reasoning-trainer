@@ -1792,6 +1792,13 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 		return 1
 	}
 	defer dm.Free()
+	if o.out == "" {
+		// Adapter-only runs do not need the host weight bytes; releasing them
+		// keeps the final adapter sync well below the host memory limit.
+		w.FreeRawExceptEmbeddings()
+		runtime.GC()
+		debug.FreeOSMemory()
+	}
 	dm.SetCheckpoint(o.checkpoint)
 	trimBackendPool(be)
 	if cfg.LogLevel != "quiet" {
@@ -1958,10 +1965,13 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 		logMemory(stderr, "after final checkpoint")
 	}
 	if o.adapterOut != "" {
+		fmt.Fprintln(stderr, "syncing adapters to host...")
+		logMemory(stderr, "before adapter sync")
 		if err := dm.SyncAdapters(); err != nil {
 			fmt.Fprintln(stderr, "error:", err)
 			return 1
 		}
+		logMemory(stderr, "after adapter sync")
 		if err := train.SaveCheckpoint(o.adapterOut, dm.Params()); err != nil {
 			fmt.Fprintln(stderr, "error:", err)
 			return 1

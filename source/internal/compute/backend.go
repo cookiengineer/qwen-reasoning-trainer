@@ -295,3 +295,21 @@ type Qwen4SplitBackend interface {
 	SplitMergedRows(x Buffer, first, second, T int) (a, b Buffer, err error)
 	SplitMergedRowsBack(da, db Buffer, first, second, T int) (dx Buffer, err error)
 }
+
+// Qwen4GroupedMoEBackend executes grouped expert projections over flattened
+// (token, expert) pairs. All tensors are F32; pairExp[p] selects the expert.
+type Qwen4GroupedMoEBackend interface {
+	// MoEGroupedMatMul computes C[n,p] = sum_k W[e,n,k] * x[k,p] for the
+	// stacked weight W [K,N,E].
+	MoEGroupedMatMul(w, x, pairExp Buffer, K, N, P int) (Buffer, error)
+	// MoEGroupedMatMulT computes C[k,p] = sum_n W[e,n,k] * dY[n,p].
+	MoEGroupedMatMulT(w, dY, pairExp Buffer, K, N, P int) (Buffer, error)
+	// MoEGroupedLoRAMT computes C[j,p] = sum_o M[e,o,j] * x[o,p]. The expert
+	// block is indexed as M[e*O*R + o*so + j*sj].
+	MoEGroupedLoRAMT(m, x, pairExp Buffer, O, R, P, so, sj int) (Buffer, error)
+	// MoEGroupedLoRAMM computes C[o,p] = sum_j M[e,o,j] * u[j,p].
+	MoEGroupedLoRAMM(m, u, pairExp Buffer, O, R, P, so, sj int) (Buffer, error)
+	// MoEGroupedLoRAGrad computes out[e,o,j] = sum_p x[o,p] * u[j,p] over the
+	// pair range [starts[e], starts[e]+counts[e]).
+	MoEGroupedLoRAGrad(x, u, starts, counts Buffer, E, O, R, P, so, sj int) (Buffer, error)
+}

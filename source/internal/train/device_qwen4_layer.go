@@ -383,6 +383,14 @@ func addHost(a, b *compute.Tensor) *compute.Tensor {
 	return out
 }
 
+type paramRef struct {
+	lin    *devLin
+	factor int
+	arena  int
+	off    int64
+	dims   []int
+}
+
 // DeviceQwen4Model assembles the trunk and final HC head.
 type DeviceQwen4Model struct {
 	be         compute.Backend
@@ -392,6 +400,7 @@ type DeviceQwen4Model struct {
 	hcHead     *DeviceHCMix
 	outW       compute.Buffer
 	paramArena []compute.Buffer
+	paramRefs  []paramRef
 	gradBanks  [][]compute.Buffer
 	gradViews  []map[*devLin][2]compute.Buffer
 	StageBank  int
@@ -630,16 +639,18 @@ func (m *DeviceQwen4Model) consolidateAdapters() error {
 		}
 	}
 	arenas := map[int]compute.Buffer{}
+	arenaIdx := map[int]int{}
 	for n, b := range buckets {
 		arena, err := m.be.Upload(compute.NewF32(b.count * b.stride))
 		if err != nil {
 			return err
 		}
 		arenas[n] = arena
+		arenaIdx[n] = len(m.paramArena)
 		m.paramArena = append(m.paramArena, arena)
 	}
 	pos := map[int]int{}
-	replace := func(l *devLin, old compute.Buffer, dims []int, dst *compute.Buffer) error {
+	replace := func(l *devLin, old compute.Buffer, dims []int, dst *compute.Buffer, factor int) error {
 		n := nElems(dims)
 		b := buckets[n]
 		idx := pos[n]
@@ -654,13 +665,14 @@ func (m *DeviceQwen4Model) consolidateAdapters() error {
 		}
 		m.be.Free(old)
 		*dst = v
+		m.paramRefs = append(m.paramRefs, paramRef{lin: l, factor: factor, arena: arenaIdx[n], off: off, dims: append([]int(nil), dims...)})
 		return nil
 	}
 	for _, l := range lins {
-		if err := replace(l, l.a, l.lora.A.Dims, &l.a); err != nil {
+		if err := replace(l, l.a, l.lora.A.Dims, &l.a, 0); err != nil {
 			return err
 		}
-		if err := replace(l, l.b, l.lora.B.Dims, &l.b); err != nil {
+		if err := replace(l, l.b, l.lora.B.Dims, &l.b, 1); err != nil {
 			return err
 		}
 	}
@@ -957,8 +969,43 @@ func (m *DeviceQwen4Model) Params() []*compute.Tensor {
 }
 
 // SyncAdapters downloads the trained device adapters into their host tensors.
+// Arena-backed adapters are fetched one arena at a time instead of one tiny
+// download per expert.
 func (m *DeviceQwen4Model) SyncAdapters() error {
+	covered := make(map[*devLin]bool, len(m.AdapterLins()))
+	byArena := make([][]paramRef, len(m.paramArena))
+	for _, ref := range m.paramRefs {
+		byArena[ref.arena] = append(byArena[ref.arena], ref)
+		covered[ref.lin] = true
+	}
+	for i, refs := range byArena {
+		if len(refs) == 0 {
+			continue
+		}
+		if os.Getenv("QWEN4_TRACE_SYNC") != "" {
+			fmt.Fprintf(os.Stderr, "sync arena %d: %d elems, %d refs\n", i, m.paramArena[i].NumElements(), len(refs))
+		}
+		t, err := m.be.Download(m.paramArena[i])
+		if err != nil {
+			return err
+		}
+		for _, ref := range refs {
+			n := 1
+			for _, d := range ref.dims {
+				n *= d
+			}
+			off := ref.off / 4
+			dst := ref.lin.lora.A
+			if ref.factor == 1 {
+				dst = ref.lin.lora.B
+			}
+			copy(dst.F32, t.F32[off:off+int64(n)])
+		}
+	}
 	for _, l := range m.AdapterLins() {
+		if covered[l] {
+			continue
+		}
 		a, err := m.be.Download(l.a)
 		if err != nil {
 			return err

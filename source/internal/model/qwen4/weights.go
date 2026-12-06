@@ -487,3 +487,90 @@ func (w *Weights) PLETableGather(ids []int32) (*compute.Tensor, error) {
 	}
 	return w.PLETable.GetRows(ids)
 }
+
+// FreeRawExceptEmbeddings releases the host byte slices of every decoder block
+// but keeps the token embedding and PLE table, which the device trainer still
+// gathers on the host.
+func (w *Weights) FreeRawExceptEmbeddings() {
+	if w == nil {
+		return
+	}
+	nilW := func(x **Weight) {
+		if *x != nil {
+			(*x).Raw = nil
+		}
+	}
+	for i := range w.Layers {
+		lw := &w.Layers[i]
+		for _, x := range []**Weight{
+			&lw.HCAttnDown, &lw.HCAttnUp, &lw.HCAttnInject,
+			&lw.HCFfnDown, &lw.HCFfnUp, &lw.HCFfnInject,
+			&lw.AttnQ, &lw.AttnK, &lw.AttnV, &lw.AttnOutput,
+			&lw.IndexerQProj, &lw.IndexerKProj,
+			&lw.AttnQKVGate, &lw.SSMOut, &lw.SSMBetaAlpha,
+			&lw.FfnGateInp, &lw.FfnGateInpShexp,
+			&lw.FfnGateShexp, &lw.FfnUpShexp, &lw.FfnDownShexp,
+			&lw.FfnGateExps, &lw.FfnUpExps, &lw.FfnDownExps,
+			&lw.PLEKey, &lw.PLEValue,
+		} {
+			nilW(x)
+		}
+		for _, x := range lw.FfnGateExpsV {
+			nilW(&x)
+		}
+		for _, x := range lw.FfnUpExpsV {
+			nilW(&x)
+		}
+		for _, x := range lw.FfnDownExpsV {
+			nilW(&x)
+		}
+	}
+	nilW(&w.Output)
+	nilW(&w.OutputHCDown)
+	nilW(&w.OutputHCUp)
+	nilW(&w.MTPEhProj)
+	nilW(&w.MTPHCHeadDown)
+	nilW(&w.MTPHCHeadUp)
+	if w.MTP != nil {
+		lw := w.MTP
+		for _, x := range []**Weight{
+			&lw.HCAttnDown, &lw.HCAttnUp, &lw.HCAttnInject,
+			&lw.HCFfnDown, &lw.HCFfnUp, &lw.HCFfnInject,
+			&lw.AttnQ, &lw.AttnK, &lw.AttnV, &lw.AttnOutput,
+			&lw.IndexerQProj, &lw.IndexerKProj,
+			&lw.FfnGateInp, &lw.FfnGateInpShexp,
+			&lw.FfnGateShexp, &lw.FfnUpShexp, &lw.FfnDownShexp,
+			&lw.FfnGateExps, &lw.FfnUpExps, &lw.FfnDownExps,
+		} {
+			nilW(x)
+		}
+		for _, x := range lw.FfnGateExpsV {
+			nilW(&x)
+		}
+		for _, x := range lw.FfnUpExpsV {
+			nilW(&x)
+		}
+		for _, x := range lw.FfnDownExpsV {
+			nilW(&x)
+		}
+	}
+}
+
+// FreeRaw releases the host byte slices held by all weights. The device model
+// must already own its copies; callers that still need to merge must reload or
+// keep the source GGUF.
+func (w *Weights) FreeRaw() {
+	if w == nil {
+		return
+	}
+	w.TokenEmbd = nil
+	w.Output = nil
+	w.PLETable = nil
+	w.OutputHCDown = nil
+	w.OutputHCUp = nil
+	w.MTPEhProj = nil
+	w.MTPHCHeadDown = nil
+	w.MTPHCHeadUp = nil
+	w.MTP = nil
+	w.Layers = nil
+}

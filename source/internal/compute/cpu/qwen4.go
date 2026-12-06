@@ -524,3 +524,175 @@ func (b *Backend) SplitMergedRowsBack(da, db compute.Buffer, first, second, T in
 	}
 	return wrap(out), nil
 }
+
+func moePair(t compute.Buffer) (*compute.Tensor, error) { return tensor(t) }
+
+// MoEGroupedMatMul implements compute.Qwen4GroupedMoEBackend.
+func (b *Backend) MoEGroupedMatMul(w, x, pairExp compute.Buffer, K, N, P int) (compute.Buffer, error) {
+	tw, err := tensor(w)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := tensor(x)
+	if err != nil {
+		return nil, err
+	}
+	te, err := moePair(pairExp)
+	if err != nil {
+		return nil, err
+	}
+	if len(tx.F32) != K*P || len(te.F32) != P || len(tw.F32) < K*N {
+		return nil, compute.ErrShape
+	}
+	out := compute.NewF32(N, P)
+	for p := 0; p < P; p++ {
+		e := int(te.F32[p])
+		base := e * K * N
+		for n := 0; n < N; n++ {
+			var sum float32
+			for k := 0; k < K; k++ {
+				sum += tw.F32[base+n*K+k] * tx.F32[k+p*K]
+			}
+			out.F32[n+p*N] = sum
+		}
+	}
+	return wrap(out), nil
+}
+
+// MoEGroupedMatMulT implements compute.Qwen4GroupedMoEBackend.
+func (b *Backend) MoEGroupedMatMulT(w, dY, pairExp compute.Buffer, K, N, P int) (compute.Buffer, error) {
+	tw, err := tensor(w)
+	if err != nil {
+		return nil, err
+	}
+	td, err := tensor(dY)
+	if err != nil {
+		return nil, err
+	}
+	te, err := moePair(pairExp)
+	if err != nil {
+		return nil, err
+	}
+	if len(td.F32) != N*P || len(te.F32) != P {
+		return nil, compute.ErrShape
+	}
+	out := compute.NewF32(K, P)
+	for p := 0; p < P; p++ {
+		e := int(te.F32[p])
+		base := e * K * N
+		for k := 0; k < K; k++ {
+			var sum float32
+			for n := 0; n < N; n++ {
+				sum += tw.F32[base+n*K+k] * td.F32[n+p*N]
+			}
+			out.F32[k+p*K] = sum
+		}
+	}
+	return wrap(out), nil
+}
+
+// MoEGroupedLoRAMT implements compute.Qwen4GroupedMoEBackend.
+func (b *Backend) MoEGroupedLoRAMT(m, x, pairExp compute.Buffer, O, R, P, so, sj int) (compute.Buffer, error) {
+	tm, err := tensor(m)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := tensor(x)
+	if err != nil {
+		return nil, err
+	}
+	te, err := moePair(pairExp)
+	if err != nil {
+		return nil, err
+	}
+	if len(tx.F32) != O*P || len(te.F32) != P {
+		return nil, compute.ErrShape
+	}
+	out := compute.NewF32(R, P)
+	for p := 0; p < P; p++ {
+		e := int(te.F32[p])
+		base := e * O * R
+		for j := 0; j < R; j++ {
+			var sum float32
+			for o := 0; o < O; o++ {
+				sum += tm.F32[base+o*so+j*sj] * tx.F32[o+p*O]
+			}
+			out.F32[j+p*R] = sum
+		}
+	}
+	return wrap(out), nil
+}
+
+// MoEGroupedLoRAMM implements compute.Qwen4GroupedMoEBackend.
+func (b *Backend) MoEGroupedLoRAMM(m, u, pairExp compute.Buffer, O, R, P, so, sj int) (compute.Buffer, error) {
+	tm, err := tensor(m)
+	if err != nil {
+		return nil, err
+	}
+	tu, err := tensor(u)
+	if err != nil {
+		return nil, err
+	}
+	te, err := moePair(pairExp)
+	if err != nil {
+		return nil, err
+	}
+	if len(tu.F32) != R*P || len(te.F32) != P {
+		return nil, compute.ErrShape
+	}
+	out := compute.NewF32(O, P)
+	for p := 0; p < P; p++ {
+		e := int(te.F32[p])
+		base := e * O * R
+		for o := 0; o < O; o++ {
+			var sum float32
+			for j := 0; j < R; j++ {
+				sum += tm.F32[base+o*so+j*sj] * tu.F32[j+p*R]
+			}
+			out.F32[o+p*O] = sum
+		}
+	}
+	return wrap(out), nil
+}
+
+// MoEGroupedLoRAGrad implements compute.Qwen4GroupedMoEBackend.
+func (b *Backend) MoEGroupedLoRAGrad(x, u, starts, counts compute.Buffer, E, O, R, P, so, sj int) (compute.Buffer, error) {
+	tx, err := tensor(x)
+	if err != nil {
+		return nil, err
+	}
+	tu, err := tensor(u)
+	if err != nil {
+		return nil, err
+	}
+	ts, err := tensor(starts)
+	if err != nil {
+		return nil, err
+	}
+	tc, err := tensor(counts)
+	if err != nil {
+		return nil, err
+	}
+	if len(tx.F32) != O*P || len(tu.F32) != R*P || len(ts.F32) < E || len(tc.F32) < E {
+		return nil, compute.ErrShape
+	}
+	out := compute.NewF32(O*R, E)
+	for e := 0; e < E; e++ {
+		start := int(ts.F32[e])
+		count := int(tc.F32[e])
+		base := e * O * R
+		for o := 0; o < O; o++ {
+			for j := 0; j < R; j++ {
+				var sum float32
+				for p := start; p < start+count; p++ {
+					if p < 0 || p >= P {
+						continue
+					}
+					sum += tx.F32[o+p*O] * tu.F32[j+p*R]
+				}
+				out.F32[base+o*so+j*sj] = sum
+			}
+		}
+	}
+	return wrap(out), nil
+}

@@ -44,6 +44,19 @@ type DeviceMoE struct {
 	gateExpsBase, upExpsBase, downExpsBase compute.Buffer
 	gateExps, upExps, downExps             []devLin
 
+	// Grouped expert path.
+	grouped                              bool
+	gbe                                  compute.Qwen4GroupedMoEBackend
+	gateA, gateB, upA, upB, downA, downB compute.Buffer
+	pairExp, pairStarts, pairCounts      compute.Buffer
+	pairTok                              []int32
+	pairW                                []float32
+	xg, gateOut, upOut, act              compute.Buffer
+	gateU, upU, downU                    compute.Buffer
+	gateSilu                             compute.Buffer
+	loraScale                            float32
+	groupedGrads                         []compute.Buffer
+
 	routes []moeRoute
 
 	x, sg, su, siluG, sact, sd, sgate, sgateN, shared, out compute.Buffer
@@ -122,6 +135,10 @@ func NewDeviceMoE(be compute.Backend, cfg *qwen4.Config, lw *qwen4.LayerWeights,
 			d.Free()
 			return nil, err
 		}
+	}
+	if err := d.initGrouped(); err != nil {
+		d.Free()
+		return nil, err
 	}
 	return d, nil
 }
@@ -252,6 +269,39 @@ func (d *DeviceMoE) Forward(x *compute.Tensor) (*compute.Tensor, error) {
 		return nil, err
 	}
 	d.routes = topKProbs(logitT.F32, d.nExp, d.T, d.topK)
+	if d.grouped {
+		if d.sg, d.uSG, err = d.sharedGate.forward(d.x); err != nil {
+			return nil, err
+		}
+		if d.su, d.uSU, err = d.sharedUp.forward(d.x); err != nil {
+			return nil, err
+		}
+		if d.siluG, err = d.be.Unary(compute.UnarySilu, d.sg); err != nil {
+			return nil, err
+		}
+		if d.sact, err = d.be.Binary(compute.BinaryMul, d.siluG, d.su); err != nil {
+			return nil, err
+		}
+		if d.sd, d.uSD, err = d.sharedDown.forward(d.sact); err != nil {
+			return nil, err
+		}
+		sgRaw, err := d.be.MatMulWeight(d.sharedInp, d.x)
+		if err != nil {
+			return nil, err
+		}
+		if d.sgate, err = d.be.Unary(compute.UnarySigmoid, sgRaw); err != nil {
+			d.be.Free(sgRaw)
+			return nil, err
+		}
+		d.be.Free(sgRaw)
+		if d.sgateN, err = d.mobe.BroadcastRow1(d.sgate, d.n, d.T); err != nil {
+			return nil, err
+		}
+		if d.shared, err = d.be.Binary(compute.BinaryMul, d.sd, d.sgateN); err != nil {
+			return nil, err
+		}
+		return d.forwardGrouped()
+	}
 
 	if d.sg, d.uSG, err = d.sharedGate.forward(d.x); err != nil {
 		return nil, err
@@ -359,6 +409,9 @@ func (d *DeviceMoE) Forward(x *compute.Tensor) (*compute.Tensor, error) {
 func (d *DeviceMoE) Backward(dOut *compute.Tensor) (*compute.Tensor, *Qwen4MoEGrads, error) {
 	if d.x == nil {
 		return nil, nil, fmt.Errorf("train: MoE backward without forward")
+	}
+	if d.grouped {
+		return d.backwardGrouped(dOut)
 	}
 	db, err := d.be.Upload(dOut)
 	if err != nil {

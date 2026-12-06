@@ -1483,3 +1483,75 @@ func TestVulkanScratchArena(t *testing.T) {
 	cy, _ := c.Unary(compute.UnarySilu, cx)
 	compare(t, "persistent", down(t, v, y), down(t, c, cy))
 }
+
+func TestVulkanGroupedMoE(t *testing.T) {
+	c, v := newBackends(t)
+	cg := c.(compute.Qwen4GroupedMoEBackend)
+	vg := v.(compute.Qwen4GroupedMoEBackend)
+	const E, K, N, R, P = 3, 4, 5, 2, 6
+	w := make([]float32, K*N*E)
+	for i := range w {
+		w[i] = float32((i*7)%13)*0.05 - 0.3
+	}
+	x := make([]float32, K*P)
+	for i := range x {
+		x[i] = float32((i*5)%11)*0.07 - 0.4
+	}
+	dy := make([]float32, N*P)
+	for i := range dy {
+		dy[i] = float32((i*3)%9)*0.04 - 0.2
+	}
+	pairs := make([]float32, P)
+	for i := range pairs {
+		pairs[i] = float32(i % E)
+	}
+	starts := []float32{0, 2, 4}
+	counts := []float32{2, 2, 2}
+	A := make([]float32, K*R*E)
+	for i := range A {
+		A[i] = float32((i*3)%7)*0.03 - 0.1
+	}
+	B := make([]float32, N*R*E)
+	for i := range B {
+		B[i] = float32((i*5)%8)*0.02 - 0.08
+	}
+	cases := []struct {
+		name string
+		run  func(compute.Qwen4GroupedMoEBackend, compute.Backend) (compute.Buffer, error)
+	}{
+		{"mm", func(g compute.Qwen4GroupedMoEBackend, b compute.Backend) (compute.Buffer, error) {
+			return g.MoEGroupedMatMul(up(t, b, []int{K, N, E}, w), up(t, b, []int{K, P}, x), up(t, b, []int{P}, pairs), K, N, P)
+		}},
+		{"mm_t", func(g compute.Qwen4GroupedMoEBackend, b compute.Backend) (compute.Buffer, error) {
+			return g.MoEGroupedMatMulT(up(t, b, []int{K, N, E}, w), up(t, b, []int{N, P}, dy), up(t, b, []int{P}, pairs), K, N, P)
+		}},
+		{"lora_mt", func(g compute.Qwen4GroupedMoEBackend, b compute.Backend) (compute.Buffer, error) {
+			return g.MoEGroupedLoRAMT(up(t, b, []int{K, R, E}, A), up(t, b, []int{K, P}, x), up(t, b, []int{P}, pairs), K, R, P, 1, K)
+		}},
+		{"lora_mm", func(g compute.Qwen4GroupedMoEBackend, b compute.Backend) (compute.Buffer, error) {
+			u := make([]float32, R*P)
+			for i := range u {
+				u[i] = float32(i%5)*0.03 - 0.1
+			}
+			return g.MoEGroupedLoRAMM(up(t, b, []int{N, R, E}, B), up(t, b, []int{R, P}, u), up(t, b, []int{P}, pairs), N, R, P, R, 1)
+		}},
+		{"lora_grad", func(g compute.Qwen4GroupedMoEBackend, b compute.Backend) (compute.Buffer, error) {
+			u := make([]float32, R*P)
+			for i := range u {
+				u[i] = float32(i%5)*0.03 - 0.1
+			}
+			return g.MoEGroupedLoRAGrad(up(t, b, []int{K, P}, x), up(t, b, []int{R, P}, u), up(t, b, []int{E}, starts), up(t, b, []int{E}, counts), E, K, R, P, 1, K)
+		}},
+	}
+	for _, tc := range cases {
+		co, err := tc.run(cg, c)
+		if err != nil {
+			t.Fatalf("%s cpu: %v", tc.name, err)
+		}
+		vo, err := tc.run(vg, v)
+		if err != nil {
+			t.Fatalf("%s vulkan: %v", tc.name, err)
+		}
+		compare(t, tc.name, down(t, v, vo), down(t, c, co))
+	}
+}
