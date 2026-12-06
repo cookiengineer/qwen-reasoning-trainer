@@ -142,7 +142,12 @@ gradient reduction run as grouped F32 kernels over dequantized parent tensors.
 The grouped path matches the per-expert path and the host graph (loss 4.4027 on
 the real 35B smoke) and is used automatically when the backend supports it.
 
-The device-resident QSA state for long-context training remains open.
+Device QSA training is implemented: full-attention blocks compute indexer
+Q/K, pooled compressed keys, per-query top-k group selection, sparse attention
+forward and sparse backward scatter. The tiny-model QSA forward matches the
+host QSA forward and the QSA input gradient passes finite differences. The
+current selector is host-computed and per-query, so it is correctness-first;
+blockwise selection and chunked 1M state remain a performance/scaling item.
 
 ### MTP / speculative decoding
 

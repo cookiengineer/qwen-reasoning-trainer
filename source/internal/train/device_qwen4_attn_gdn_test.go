@@ -74,7 +74,7 @@ func TestDeviceQwen4AttentionGrad(t *testing.T) {
 	lo.Rank = 2
 	lo.Alpha = 4
 	be := cpu.New()
-	attn, err := NewDeviceQwen4Attention(be, cfg, &w.Layers[1], lo, 3)
+	attn, err := NewDeviceQwen4Attention(be, cfg, &w.Layers[1], 1, lo, 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,4 +152,46 @@ func upTensor(t *testing.T, be compute.Backend, x *compute.Tensor) compute.Buffe
 		t.Fatal(err)
 	}
 	return b
+}
+
+func TestDeviceQwen4QSAttentionGrad(t *testing.T) {
+	cfg, w := tinyQwen4Weights(t)
+	const T = 6
+	x := compute.NewF32(cfg.NEmbd, T)
+	for i := range x.F32 {
+		x.F32[i] = float32(i%7)*0.1 - 0.3
+	}
+	lo := Qwen4LoRA()
+	lo.Rank = 2
+	lo.Alpha = 4
+	be := cpu.New()
+	attn, err := NewDeviceQwen4Attention(be, cfg, &w.Layers[1], 1, lo, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	positions := []int32{0, 1, 2, 3, 4, 5}
+	ctx, err := attn.Forward(upTensor(t, be, x), positions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dY := compute.NewF32(cfg.NEmbd, T)
+	for i := range dY.F32 {
+		dY.F32[i] = 1
+	}
+	dYb, _ := be.Upload(dY)
+	g, err := attn.Backward(ctx, dYb, positions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dx, err := be.Download(g.DX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gradCheckInput(t, x, dx, func(xx *compute.Tensor) (*compute.Tensor, error) {
+		c, err := attn.Forward(upTensor(t, be, xx), positions)
+		if err != nil {
+			return nil, err
+		}
+		return be.Download(c.o)
+	}, 2e-1)
 }

@@ -6,6 +6,7 @@ import (
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute/cpu"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen4"
 )
 
 // TestDeviceQwen4ModelMatchesHost compares one full forward/backward step of
@@ -23,6 +24,7 @@ func TestDeviceQwen4ModelMatchesHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer dev.Free()
+	dev.SetQSA(false)
 
 	hp, dp := host.Params(), dev.Params()
 	if len(hp) != len(dp) {
@@ -103,6 +105,41 @@ func TestDeviceQwen4ModelMatchesHost(t *testing.T) {
 			if maxErr > 2e-3*math.Max(1, maxRef) {
 				t.Fatalf("adapter %d (%s) grad mismatch: maxErr %g at scale %g", i, name, maxErr, maxRef)
 			}
+		}
+	}
+}
+
+func TestDeviceQwen4QSAForwardMatchesHost(t *testing.T) {
+	cfg, w := tinyQwen4Weights(t)
+	lo := Qwen4LoRA()
+	lo.Rank = 2
+	lo.Alpha = 4
+	const T = 6
+	tokens := []int32{1, 2, 3, 4, 5, 6}
+	positions := make([]int32, T)
+	for i := range positions {
+		positions[i] = int32(i)
+	}
+	host := qwen4.NewModel(w)
+	hr, err := host.Forward(tokens, qwen4.ForwardOptions{LastTokenOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	be := cpu.New()
+	dev, err := NewDeviceQwen4Model(be, cfg, w, T, lo, 9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dev.Free()
+	dev.SetQSA(true)
+	dl, err := dev.Logits(tokens, positions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	off := (T - 1) * cfg.NVocab
+	for i := 0; i < cfg.NVocab; i++ {
+		if math.Abs(float64(dl.F32[off+i]-hr.Logits.F32[i])) > 1e-4 {
+			t.Fatalf("logit %d: device %g host %g", i, dl.F32[off+i], hr.Logits.F32[i])
 		}
 	}
 }

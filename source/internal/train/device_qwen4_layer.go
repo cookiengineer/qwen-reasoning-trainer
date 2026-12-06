@@ -69,7 +69,7 @@ func NewDeviceQwen4Layer(be compute.Backend, cfg *qwen4.Config, w *qwen4.Weights
 			return nil, err
 		}
 	} else {
-		if d.attn, err = NewDeviceQwen4Attention(be, cfg, lw, loCfg, seed+1); err != nil {
+		if d.attn, err = NewDeviceQwen4Attention(be, cfg, lw, il, loCfg, seed+1); err != nil {
 			d.Free()
 			return nil, err
 		}
@@ -721,6 +721,15 @@ type qwen4ModelCtx struct {
 // layer's input, and the backward recomputes the layer before differentiating.
 func (m *DeviceQwen4Model) SetCheckpoint(on bool) { m.Checkpoint = on }
 
+// SetQSA enables or disables the sparse QSA attention path.
+func (m *DeviceQwen4Model) SetQSA(on bool) {
+	for _, l := range m.layers {
+		if l.attn != nil {
+			l.attn.qsaEnabled = on
+		}
+	}
+}
+
 func (m *DeviceQwen4Model) forwardLogits(tokens []int32, positions []int32) (compute.Buffer, *qwen4ModelCtx, error) {
 	T := len(tokens)
 	emb, err := m.w.TokenEmbd.GetRows(tokens)
@@ -870,6 +879,24 @@ func (m *DeviceQwen4Model) ForwardBackward(tokens []int32, targets []int32, posi
 		return 0, nil, err
 	}
 	return lt.F32[0], grads, nil
+}
+
+// Logits runs the device graph and returns the full [vocab,T] logits.
+func (m *DeviceQwen4Model) Logits(tokens []int32, positions []int32) (*compute.Tensor, error) {
+	logits, ctx, err := m.forwardLogits(tokens, positions)
+	if err != nil {
+		return nil, err
+	}
+	out, err := m.be.Download(logits)
+	m.be.Free(logits)
+	if ctx != nil {
+		for i, lc := range ctx.layerCtx {
+			if lc != nil {
+				m.layers[i].Release(lc)
+			}
+		}
+	}
+	return out, err
 }
 
 // EvalLoss returns the mean cross-entropy over data without updating params.

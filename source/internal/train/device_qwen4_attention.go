@@ -23,13 +23,17 @@ type DeviceQwen4Attention struct {
 	q, k, v, o         devLin
 	indexerQ, indexerK devLin
 	hasIndexer         bool
+	hasQSA             bool
+	qsaEnabled         bool
+	il                 int
+	lw                 *qwen4.LayerWeights
 }
 
-func NewDeviceQwen4Attention(be compute.Backend, cfg *qwen4.Config, lw *qwen4.LayerWeights, loCfg LoRAConfig, seed uint64) (*DeviceQwen4Attention, error) {
+func NewDeviceQwen4Attention(be compute.Backend, cfg *qwen4.Config, lw *qwen4.LayerWeights, il int, loCfg LoRAConfig, seed uint64) (*DeviceQwen4Attention, error) {
 	if lw.AttnQ == nil {
 		return nil, fmt.Errorf("train: layer is not full attention")
 	}
-	d := &DeviceQwen4Attention{be: be, cfg: cfg, scale: float32(1 / math.Sqrt(float64(cfg.HeadDim))), theta: cfg.RopeTheta, nrot: cfg.NRot}
+	d := &DeviceQwen4Attention{be: be, cfg: cfg, il: il, lw: lw, scale: float32(1 / math.Sqrt(float64(cfg.HeadDim))), theta: cfg.RopeTheta, nrot: cfg.NRot}
 	var err error
 	if d.qNormB, err = uploadVec(be, lw.AttnQNorm); err != nil {
 		return nil, err
@@ -51,6 +55,8 @@ func NewDeviceQwen4Attention(be compute.Backend, cfg *qwen4.Config, lw *qwen4.La
 	}
 	if lw.IndexerQProj != nil && lw.IndexerKProj != nil {
 		d.hasIndexer = true
+		d.hasQSA = true
+		d.qsaEnabled = true
 		if d.indexerQ, err = newDevLin(be, lw.IndexerQProj, loCfg, seed+5); err != nil {
 			return nil, err
 		}
@@ -64,6 +70,7 @@ func NewDeviceQwen4Attention(be compute.Backend, cfg *qwen4.Config, lw *qwen4.La
 type qwen4AttentionCtx struct {
 	x, qg, qPre, kPre, vn, gateSig, qR, kR, attn0, attn, attnFlat, o compute.Buffer
 	uQ, uK, uV, uO                                                   compute.Buffer
+	qsaSel                                                           [][]int32
 }
 
 type qwen4AttentionGrads struct {
@@ -116,7 +123,13 @@ func (d *DeviceQwen4Attention) Forward(x compute.Buffer, positions []int32) (*qw
 	if ctx.kR, err = be.RoPE(kN, positions, d.theta, d.nrot); err != nil {
 		return nil, err
 	}
-	if ctx.attn0, err = be.Attention(ctx.qR, ctx.kR, ctx.vn, cfg.NHead, cfg.NHeadKV, d.scale, true); err != nil {
+	useQSA := d.qsaEnabled && d.hasQSA && len(positions) > cfg.IndexerTopK+cfg.CompressRatio(d.il)-1
+	if useQSA {
+		ctx.attn0, ctx.qsaSel, err = d.qsaForward(ctx, positions)
+	} else {
+		ctx.attn0, err = be.Attention(ctx.qR, ctx.kR, ctx.vn, cfg.NHead, cfg.NHeadKV, d.scale, true)
+	}
+	if err != nil {
 		return nil, err
 	}
 	if ctx.attn, err = be.Binary(compute.BinaryMul, ctx.attn0, ctx.gateSig); err != nil {
@@ -160,7 +173,12 @@ func (d *DeviceQwen4Attention) Backward(ctx *qwen4AttentionCtx, dY compute.Buffe
 	if err != nil {
 		return nil, err
 	}
-	dQR, dKR, dV, err := be.AttentionBackward(ctx.qR, ctx.kR, ctx.vn, dAttn0, cfg.NHead, cfg.NHeadKV, d.scale, true)
+	var dQR, dKR, dV compute.Buffer
+	if ctx.qsaSel != nil {
+		dQR, dKR, dV, err = d.qsaBackward(ctx, dAttn0)
+	} else {
+		dQR, dKR, dV, err = be.AttentionBackward(ctx.qR, ctx.kR, ctx.vn, dAttn0, cfg.NHead, cfg.NHeadKV, d.scale, true)
+	}
 	if err != nil {
 		return nil, err
 	}

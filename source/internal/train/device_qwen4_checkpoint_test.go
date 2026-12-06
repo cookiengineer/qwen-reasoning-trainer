@@ -23,6 +23,7 @@ func TestDeviceQwen4CheckpointResume(t *testing.T) {
 	}
 	defer m1.Free()
 	m1.Checkpoint = true
+	m1.SetQSA(false)
 	opt1, err := NewDeviceAdamW(be, DefaultAdamW(0.01), m1.AdapterLins())
 	if err != nil {
 		t.Fatal(err)
@@ -42,6 +43,7 @@ func TestDeviceQwen4CheckpointResume(t *testing.T) {
 	}
 	defer m2.Free()
 	m2.Checkpoint = true
+	m2.SetQSA(false)
 	opt2, err := NewDeviceAdamW(be, DefaultAdamW(0.01), m2.AdapterLins())
 	if err != nil {
 		t.Fatal(err)
@@ -94,6 +96,7 @@ func TestDeviceQwen4AccumBanks(t *testing.T) {
 	}
 	defer m.Free()
 	m.Checkpoint = true
+	m.SetQSA(false)
 	opt, err := NewDeviceAdamW(be, DefaultAdamW(0.01), m.AdapterLins())
 	if err != nil {
 		t.Fatal(err)
