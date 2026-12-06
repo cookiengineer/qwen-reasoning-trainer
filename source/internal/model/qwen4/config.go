@@ -16,13 +16,15 @@ import (
 
 // Config holds the derived dimensions used by the forward pass.
 type Config struct {
-	NEmbd   int
-	NHead   int
-	NHeadKV int
-	HeadDim int
-	NRot    int
-	NLayer  int
-	NVocab  int
+	NEmbd    int
+	NHead    int
+	NHeadKV  int
+	HeadDim  int
+	NRot     int
+	NLayer   int
+	MTPCount int
+	MTPLayer int
+	NVocab   int
 
 	RopeTheta float64
 	RmsEps    float32
@@ -66,6 +68,9 @@ type Config struct {
 	LayerTypes []modelcfg.LayerType
 }
 
+// TotalLayers returns the trunk plus trailing MTP blocks.
+func (c *Config) TotalLayers() int { return c.NLayer + c.MTPCount }
+
 // FromModelcfg derives the Qwen4 forward configuration.
 func FromModelcfg(mc *modelcfg.Config) (*Config, error) {
 	c := &Config{
@@ -75,6 +80,8 @@ func FromModelcfg(mc *modelcfg.Config) (*Config, error) {
 		HeadDim:           mc.KeyLength,
 		NRot:              mc.RopeDimCount,
 		NLayer:            mc.TrunkLayers(),
+		MTPCount:          mc.MTPCount,
+		MTPLayer:          mc.TrunkLayers(),
 		NVocab:            mc.VocabSize,
 		RopeTheta:         mc.RopeTheta,
 		RmsEps:            float32(mc.RMSNormEps),

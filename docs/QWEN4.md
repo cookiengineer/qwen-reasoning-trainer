@@ -125,8 +125,28 @@ buffers with a rewind at each checkpointed layer boundary. This removes the
 earlier RADV allocation/fence stalls.
 
 Grouped expert GEMV/GEMM kernels are still the next throughput milestone. The
-device-resident QSA state for long-context training and MTP/speculative
-decoding remain open as well.
+device-resident QSA state for long-context training remains open as well.
+
+### MTP / speculative decoding
+
+The trailing `blk.40` MTP block is now loaded and exposed through
+`qwen4.Model.ForwardMTP`. Speculative greedy decoding is available on the host
+run path:
+
+```sh
+./build/qwen-trainer run \
+  -m models/qwen4-35b/Qwen4-35B-A3B-UD-Q4_K_M-merged.gguf \
+  --prompt "The chemical symbol for gold is" --raw --generate 32 \
+  --speculative --draft-max 4
+```
+
+The speculative path produces the same greedy token sequence as normal
+decoding. MTP drafts are checked against the live trunk one token at a time and
+the first disagreement ends the round. This correctness-first implementation
+rebuilds the MTP KV from the accepted history each round and does not yet batch
+the verification forward, so it is not faster than plain decoding for short
+runs. Batched verification, rollback/prefix reuse and incremental MTP state
+carry-over are the next optimization step.
 
 ## Verification
 

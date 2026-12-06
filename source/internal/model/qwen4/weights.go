@@ -88,6 +88,17 @@ type Weights struct {
 	PLETable *Weight
 
 	Layers []LayerWeights
+
+	// MTP (next-token prediction) block. The block itself reuses the decoder
+	// layout; the nextn tensors fuse the token embedding and trunk hidden state
+	// before it and run the final hyper-connection mixer after it.
+	MTP           *LayerWeights
+	MTPEnorm      []float32
+	MTPHnorm      []float32
+	MTPEhProj     *Weight
+	MTPHCHeadNorm []float32
+	MTPHCHeadDown *Weight
+	MTPHCHeadUp   *Weight
 }
 
 func loadVector(g gguf.TensorSource, name string) ([]float32, error) {
@@ -321,6 +332,150 @@ func LoadFromGGUF(g gguf.TensorSource, mc *modelcfg.Config) (*Weights, error) {
 			}
 		}
 	}
+	if cfg.MTPCount > 0 {
+		il := cfg.MTPLayer
+		lw := &LayerWeights{}
+		prefix := fmt.Sprintf("blk.%d.", il)
+		vec := func(dst *[]float32, suffix string) error {
+			v, err := loadVector(g, prefix+suffix)
+			if err != nil {
+				return err
+			}
+			*dst = v
+			return nil
+		}
+		wgt := func(dst **Weight, suffix string) error {
+			v, err := loadWeight(g, prefix+suffix)
+			if err != nil {
+				return err
+			}
+			*dst = v
+			return nil
+		}
+		if err := vec(&lw.HCAttnNorm, "hc_attn_norm.weight"); err != nil {
+			return nil, err
+		}
+		if err := vec(&lw.HCFfnNorm, "hc_ffn_norm.weight"); err != nil {
+			return nil, err
+		}
+		if err := wgt(&lw.HCAttnUp, "hc_attn_up.weight"); err != nil {
+			return nil, err
+		}
+		if err := wgt(&lw.HCFfnUp, "hc_ffn_up.weight"); err != nil {
+			return nil, err
+		}
+		di, err := loadWeight(g, prefix+"hc_attn_down_inject.weight")
+		if err != nil {
+			return nil, err
+		}
+		if lw.HCAttnDown, err = di.RowRange(0, cfg.HCLowRank); err != nil {
+			return nil, err
+		}
+		if lw.HCAttnInject, err = di.RowRange(cfg.HCLowRank, cfg.HC); err != nil {
+			return nil, err
+		}
+		fi, err := loadWeight(g, prefix+"hc_ffn_down_inject.weight")
+		if err != nil {
+			return nil, err
+		}
+		if lw.HCFfnDown, err = fi.RowRange(0, cfg.HCLowRank); err != nil {
+			return nil, err
+		}
+		if lw.HCFfnInject, err = fi.RowRange(cfg.HCLowRank, cfg.HC); err != nil {
+			return nil, err
+		}
+		if err := wgt(&lw.AttnQ, "attn_q.weight"); err != nil {
+			return nil, err
+		}
+		if err := wgt(&lw.AttnK, "attn_k.weight"); err != nil {
+			return nil, err
+		}
+		if err := wgt(&lw.AttnV, "attn_v.weight"); err != nil {
+			return nil, err
+		}
+		if err := wgt(&lw.AttnOutput, "attn_output.weight"); err != nil {
+			return nil, err
+		}
+		if err := vec(&lw.AttnQNorm, "attn_q_norm.weight"); err != nil {
+			return nil, err
+		}
+		if err := vec(&lw.AttnKNorm, "attn_k_norm.weight"); err != nil {
+			return nil, err
+		}
+		if cfg.Indexed(il) {
+			if err := wgt(&lw.IndexerQProj, "indexer.q_proj.weight"); err != nil {
+				return nil, err
+			}
+			if err := wgt(&lw.IndexerKProj, "indexer.k_proj.weight"); err != nil {
+				return nil, err
+			}
+			if err := vec(&lw.IndexerQNorm, "indexer.q_norm.weight"); err != nil {
+				return nil, err
+			}
+			if err := vec(&lw.IndexerKNorm, "indexer.k_norm.weight"); err != nil {
+				return nil, err
+			}
+		}
+		if err := wgt(&lw.FfnGateInp, "ffn_gate_inp.weight"); err != nil {
+			return nil, err
+		}
+		if err := wgt(&lw.FfnGateInpShexp, "ffn_gate_inp_shexp.weight"); err != nil {
+			return nil, err
+		}
+		if err := wgt(&lw.FfnGateShexp, "ffn_gate_shexp.weight"); err != nil {
+			return nil, err
+		}
+		if err := wgt(&lw.FfnUpShexp, "ffn_up_shexp.weight"); err != nil {
+			return nil, err
+		}
+		if err := wgt(&lw.FfnDownShexp, "ffn_down_shexp.weight"); err != nil {
+			return nil, err
+		}
+		if err := wgt(&lw.FfnGateExps, "ffn_gate_exps.weight"); err != nil {
+			return nil, err
+		}
+		if err := wgt(&lw.FfnUpExps, "ffn_up_exps.weight"); err != nil {
+			return nil, err
+		}
+		if err := wgt(&lw.FfnDownExps, "ffn_down_exps.weight"); err != nil {
+			return nil, err
+		}
+		nExp := lw.FfnGateExps.ExpertCount()
+		lw.FfnGateExpsV = make([]*Weight, nExp)
+		lw.FfnUpExpsV = make([]*Weight, nExp)
+		lw.FfnDownExpsV = make([]*Weight, nExp)
+		for e := 0; e < nExp; e++ {
+			if lw.FfnGateExpsV[e], err = lw.FfnGateExps.Expert(e); err != nil {
+				return nil, err
+			}
+			if lw.FfnUpExpsV[e], err = lw.FfnUpExps.Expert(e); err != nil {
+				return nil, err
+			}
+			if lw.FfnDownExpsV[e], err = lw.FfnDownExps.Expert(e); err != nil {
+				return nil, err
+			}
+		}
+		if w.MTPEnorm, err = loadVector(g, prefix+"nextn.enorm.weight"); err != nil {
+			return nil, err
+		}
+		if w.MTPHnorm, err = loadVector(g, prefix+"nextn.hnorm.weight"); err != nil {
+			return nil, err
+		}
+		if w.MTPEhProj, err = loadWeight(g, prefix+"nextn.eh_proj.weight"); err != nil {
+			return nil, err
+		}
+		if w.MTPHCHeadNorm, err = loadVector(g, prefix+"nextn.hc_head_norm.weight"); err != nil {
+			return nil, err
+		}
+		if w.MTPHCHeadDown, err = loadWeight(g, prefix+"nextn.hc_head_down.weight"); err != nil {
+			return nil, err
+		}
+		if w.MTPHCHeadUp, err = loadWeight(g, prefix+"nextn.hc_head_up.weight"); err != nil {
+			return nil, err
+		}
+		w.MTP = lw
+	}
+
 	return w, nil
 }
 

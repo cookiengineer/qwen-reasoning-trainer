@@ -94,7 +94,10 @@ type ForwardResult struct {
 	Hidden      []*compute.Tensor
 	LastHidden  []*compute.Tensor
 	FinalHidden *compute.Tensor
-	State       *State
+	// NextN is the trunk/MTP hyper-connection residual [n_embd, hc, T] before
+	// the final head mixer. MTP consumes it as its previous hidden state.
+	NextN *compute.Tensor
+	State *State
 }
 
 // State carries the recurrent, KV and PLE state between forward calls.
@@ -119,13 +122,14 @@ type kvCache struct {
 
 // NewState allocates a zeroed host state.
 func NewState(cfg *Config) *State {
+	n := cfg.TotalLayers()
 	s := &State{
-		Conv: make([][]float32, cfg.NLayer),
-		SSM:  make([][]float32, cfg.NLayer),
-		KV:   make([]*kvCache, cfg.NLayer),
-		QSA:  make([]*qsaGroupCache, cfg.NLayer),
+		Conv: make([][]float32, n),
+		SSM:  make([][]float32, n),
+		KV:   make([]*kvCache, n),
+		QSA:  make([]*qsaGroupCache, n),
 	}
-	for il := 0; il < cfg.NLayer; il++ {
+	for il := 0; il < n; il++ {
 		if cfg.IsRecurrent(il) {
 			s.Conv[il] = make([]float32, (cfg.DConv-1)*cfg.ConvDim())
 			s.SSM[il] = make([]float32, cfg.HeadVDim()*cfg.HeadVDim()*cfg.DtRank)
@@ -227,6 +231,9 @@ func (m *Model) Forward(tokens []int32, opts ForwardOptions) (*ForwardResult, er
 		}
 	}
 
+	if opts.CaptureHidden {
+		res.NextN = x
+	}
 	mixed, _, err := m.hcMix(x, m.W.OutputHCNorm, m.W.OutputHCDown, m.W.OutputHCUp, nil)
 	if err != nil {
 		return nil, fmt.Errorf("qwen4: final hc mixer: %w", err)
@@ -867,4 +874,127 @@ func PLEIndices(cfg *Config, tokens []int32) ([]int32, error) {
 	m := &Model{Cfg: cfg}
 	st := NewState(cfg)
 	return m.pleIndices(tokens, st)
+}
+
+// ForwardMTP runs the trailing next-token-prediction block on one token and
+// the previous hyper-connection residual [n_embd, hc, 1]. The caller owns st
+// and must use a separate state from the trunk.
+func (m *Model) ForwardMTP(token int32, prevHC *compute.Tensor, position int32, st *State) (*ForwardResult, error) {
+	cfg := m.Cfg
+	if m.W.MTP == nil {
+		return nil, fmt.Errorf("qwen4: model has no MTP block")
+	}
+	if st == nil {
+		st = NewState(cfg)
+	}
+	hc := cfg.HC
+	if prevHC == nil || len(prevHC.F32) != cfg.NEmbd*hc {
+		return nil, fmt.Errorf("qwen4: MTP previous hidden must be n_embd*hc=%d values", cfg.NEmbd*hc)
+	}
+	emb, err := m.W.TokenEmbd.GetRows([]int32{token})
+	if err != nil {
+		return nil, err
+	}
+	e := compute.RMSNorm(emb, m.W.MTPEnorm, cfg.RmsEps)
+	flat := &compute.Tensor{Dims: []int{cfg.NEmbd * hc, 1}, F32: prevHC.F32}
+	hn := compute.RMSNorm(flat, m.W.MTPHnorm, cfg.RmsEps)
+	// One eh_proj per stream: concat(e_norm, h_norm_stream) -> n_embd.
+	x := compute.NewF32(cfg.NEmbd, cfg.HC, 1)
+	cat := compute.NewF32(cfg.NEmbd*2, 1)
+	for s := 0; s < hc; s++ {
+		copy(cat.F32[:cfg.NEmbd], e.F32)
+		copy(cat.F32[cfg.NEmbd:], hn.F32[s*cfg.NEmbd:(s+1)*cfg.NEmbd])
+		proj, err := m.mm(m.W.MTPEhProj, cat)
+		if err != nil {
+			return nil, err
+		}
+		copy(x.F32[s*cfg.NEmbd:(s+1)*cfg.NEmbd], proj.F32[:cfg.NEmbd])
+	}
+	lw := m.W.MTP
+	mixed, inject, err := m.hcMix(x, lw.HCAttnNorm, lw.HCAttnDown, lw.HCAttnUp, lw.HCAttnInject)
+	if err != nil {
+		return nil, err
+	}
+	out, err := m.fullAttn(lw, mixed, []int32{position}, st, cfg.MTPLayer)
+	if err != nil {
+		return nil, err
+	}
+	hcCombine(x, out, inject, cfg)
+	mixed, inject, err = m.hcMix(x, lw.HCFfnNorm, lw.HCFfnDown, lw.HCFfnUp, lw.HCFfnInject)
+	if err != nil {
+		return nil, err
+	}
+	out, err = m.moe(lw, mixed)
+	if err != nil {
+		return nil, err
+	}
+	hcCombine(x, out, inject, cfg)
+	nextN := x
+	final, _, err := m.hcMix(x, m.W.MTPHCHeadNorm, m.W.MTPHCHeadDown, m.W.MTPHCHeadUp, nil)
+	if err != nil {
+		return nil, err
+	}
+	logits, err := m.mm(m.W.Output, final)
+	if err != nil {
+		return nil, err
+	}
+	return &ForwardResult{Logits: logits, FinalHidden: final, NextN: nextN, State: st}, nil
+}
+
+// expandStreams replicates one [n,T] tensor across the hyper-connection streams.
+func expandStreams(x *compute.Tensor, hc int) *compute.Tensor {
+	n, T := x.Ne(0), x.Ne(1)
+	out := compute.NewF32(n, hc, T)
+	for t := 0; t < T; t++ {
+		src := x.F32[t*n : (t+1)*n]
+		for s := 0; s < hc; s++ {
+			copy(out.F32[s*n+t*n*hc:], src)
+		}
+	}
+	return out
+}
+
+// Clone deep-copies a host state so a speculative verification batch can run
+// without committing to the live state until the draft prefix is accepted.
+func (s *State) Clone() *State {
+	if s == nil {
+		return nil
+	}
+	out := &State{
+		Conv:    make([][]float32, len(s.Conv)),
+		SSM:     make([][]float32, len(s.SSM)),
+		KV:      make([]*kvCache, len(s.KV)),
+		QSA:     make([]*qsaGroupCache, len(s.QSA)),
+		PLEPrev: append([]int32(nil), s.PLEPrev...),
+		PLEConv: append([]float32(nil), s.PLEConv...),
+	}
+	for i, v := range s.Conv {
+		out.Conv[i] = append([]float32(nil), v...)
+	}
+	for i, v := range s.SSM {
+		out.SSM[i] = append([]float32(nil), v...)
+	}
+	for i, kv := range s.KV {
+		if kv == nil {
+			continue
+		}
+		out.KV[i] = &kvCache{
+			k:      append([]float32(nil), kv.k...),
+			v:      append([]float32(nil), kv.v...),
+			length: kv.length,
+		}
+	}
+	for i, q := range s.QSA {
+		if q == nil {
+			continue
+		}
+		out.QSA[i] = &qsaGroupCache{
+			raw:       append([]float32(nil), q.raw...),
+			rawCount:  q.rawCount,
+			groupPos:  q.groupPos,
+			pooled:    append([]float32(nil), q.pooled...),
+			pooledPos: append([]int32(nil), q.pooledPos...),
+		}
+	}
+	return out
 }

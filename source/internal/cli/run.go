@@ -776,6 +776,8 @@ func cmdRun(cfg *Config, stdout, stderr io.Writer) int {
 	system := fs.String("system", "", "optional system message for --prompt")
 	rawPrompt := fs.Bool("raw", false, "encode --prompt as plain text instead of a chat prompt")
 	gen := fs.Int("generate", 8, "number of tokens to generate")
+	speculative := fs.Bool("speculative", false, "use Qwen4 MTP speculative decoding")
+	draftMax := fs.Int("draft-max", 4, "maximum draft tokens per speculative round")
 	if err := fs.Parse(cfg.Args); err != nil {
 		return 2
 	}
@@ -824,7 +826,7 @@ func cmdRun(cfg *Config, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if mc.Arch == "qwen4exp" {
-		return runQwen4Host(cfg, path, tokens, *gen, stdout, stderr)
+		return runQwen4Host(cfg, path, tokens, *gen, *speculative, *draftMax, stdout, stderr)
 	}
 	fmt.Fprintf(stderr, "loading weights from %s (block_count=%d)...\n", path, mc.BlockCount)
 	t0 := time.Now()
@@ -886,7 +888,7 @@ func cmdRun(cfg *Config, stdout, stderr io.Writer) int {
 // runQwen4Host runs a Qwen4 model on the host forward path. The Vulkan
 // implementation for Qwen4's HC/MoE/PLE graph is added separately; until then
 // this keeps the real-model smoke test and correctness work CPU-only.
-func runQwen4Host(cfg *Config, path string, tokens []int32, gen int, stdout, stderr io.Writer) int {
+func runQwen4Host(cfg *Config, path string, tokens []int32, gen int, speculative bool, draftMax int, stdout, stderr io.Writer) int {
 	set, err := gguf.OpenSetPath(path)
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
@@ -923,7 +925,7 @@ func runQwen4Host(cfg *Config, path string, tokens []int32, gen int, stdout, std
 	}
 	st := qwen4.NewState(m.Cfg)
 	t1 := time.Now()
-	res, err := m.Forward(tokens, qwen4.ForwardOptions{State: st, LastTokenOnly: true})
+	res, err := m.Forward(tokens, qwen4.ForwardOptions{State: st, LastTokenOnly: true, CaptureHidden: true})
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
@@ -931,24 +933,146 @@ func runQwen4Host(cfg *Config, path string, tokens []int32, gen int, stdout, std
 	fmt.Fprintf(stderr, "prompt %d tokens in %s\n", len(tokens), time.Since(t1).Round(time.Millisecond))
 	generated := make([]int32, 0, gen)
 	pos := len(tokens)
-	for i := 0; i < gen; i++ {
+	if speculative && m.W.MTP == nil {
+		fmt.Fprintln(stderr, "note: model has no MTP block; falling back to normal decoding")
+		speculative = false
+	}
+	type mtpStep struct {
+		tok  int32
+		prev []float32
+		pos  int32
+	}
+	var history []mtpStep
+	n, hc := m.Cfg.NEmbd, m.Cfg.HC
+	if speculative && res.NextN != nil {
+		// Position zero has no previous residual; use the expanded token
+		// embedding so the MTP KV covers the full prompt.
+		if e, err := m.W.TokenEmbd.GetRows([]int32{tokens[0]}); err == nil {
+			prev := make([]float32, n*hc)
+			for s := 0; s < hc; s++ {
+				copy(prev[s*n:(s+1)*n], e.F32)
+			}
+			history = append(history, mtpStep{tok: tokens[0], prev: prev, pos: 0})
+		}
+		for t := 1; t < len(tokens); t++ {
+			history = append(history, mtpStep{
+				tok:  tokens[t],
+				prev: columnNextN(res.NextN, n, hc, t-1),
+				pos:  int32(t),
+			})
+		}
+	}
+	prevNext := lastNextN(res.NextN, n, hc)
+	last := time.Now()
+	for len(generated) < gen {
 		next := argmax(res.Logits)
 		if vocab.IsEOS(next) {
 			break
 		}
-		generated = append(generated, next)
-		step := time.Now()
-		res, err = m.Forward([]int32{next}, qwen4.ForwardOptions{
-			State:         st,
-			Positions:     []int32{int32(pos)},
-			LastTokenOnly: true,
-		})
+		if !speculative {
+			generated = append(generated, next)
+			pos++
+			res, err = m.Forward([]int32{next}, qwen4.ForwardOptions{
+				State:         st,
+				Positions:     []int32{int32(pos - 1)},
+				LastTokenOnly: true,
+				CaptureHidden: true,
+			})
+			if err != nil {
+				fmt.Fprintln(stderr, "error:", err)
+				return 1
+			}
+			prevNext = lastNextN(res.NextN, n, hc)
+			if cfg.LogLevel != "quiet" {
+				fmt.Fprintf(stderr, "token %d: id=%d in %s\n", len(generated)-1, next, time.Since(last).Round(time.Millisecond))
+				last = time.Now()
+			}
+			continue
+		}
+
+		// Rebuild the MTP KV from the accepted history, then draft greedily.
+		stMTP := qwen4.NewState(m.Cfg)
+		for _, h := range history {
+			if _, err := m.ForwardMTP(h.tok, hiddenHC(h.prev, n, hc), h.pos, stMTP); err != nil {
+				fmt.Fprintln(stderr, "error: mtp prime:", err)
+				return 1
+			}
+		}
+		drafts := make([]int32, 0, draftMax)
+		curTok, curPos := next, pos
+		curHidden := hiddenHC(prevNext, n, hc)
+		for d := 0; d < draftMax-1; d++ {
+			mr, err := m.ForwardMTP(curTok, curHidden, int32(curPos), stMTP)
+			if err != nil {
+				fmt.Fprintln(stderr, "error: mtp draft:", err)
+				return 1
+			}
+			cand := argmax(mr.Logits)
+			if vocab.IsEOS(cand) {
+				break
+			}
+			drafts = append(drafts, cand)
+			curTok, curPos, curHidden = cand, curPos+1, mr.NextN
+		}
+		// Correctness-first verification: advance the live trunk one token at
+		// a time and reject the first draft that disagrees with it. The MTP
+		// state history is rebuilt from the accepted prefix each round.
+		acceptedDrafts := 0
+		eosSeen := false
+		emitAndStep := func(t int32, p int, prev []float32) bool {
+			if len(generated) >= gen {
+				return false
+			}
+			if vocab.IsEOS(t) {
+				generated = append(generated, t)
+				eosSeen = true
+				return false
+			}
+			generated = append(generated, t)
+			history = append(history, mtpStep{tok: t, prev: append([]float32(nil), prev...), pos: int32(p)})
+			r, ferr := m.Forward([]int32{t}, qwen4.ForwardOptions{
+				State:         st,
+				Positions:     []int32{int32(p)},
+				LastTokenOnly: true,
+				CaptureHidden: true,
+			})
+			if ferr != nil {
+				err = ferr
+				return false
+			}
+			res = r
+			prevNext = lastNextN(r.NextN, n, hc)
+			return true
+		}
+		if err == nil {
+			if emitAndStep(next, pos, prevNext) {
+				curPos := pos + 1
+				for _, d := range drafts {
+					if argmax(res.Logits) != d {
+						break
+					}
+					if !emitAndStep(d, curPos, prevNext) {
+						break
+					}
+					acceptedDrafts++
+					curPos++
+				}
+			}
+		}
 		if err != nil {
-			fmt.Fprintln(stderr, "error:", err)
+			fmt.Fprintln(stderr, "error: mtp accept:", err)
 			return 1
 		}
-		fmt.Fprintf(stderr, "token %d: id=%d in %s\n", i, next, time.Since(step).Round(time.Millisecond))
-		pos++
+		accepted := 1 + acceptedDrafts
+		pos += accepted
+		if eosSeen {
+			break
+		}
+		if cfg.LogLevel != "quiet" {
+			fmt.Fprintf(stderr, "spec round: drafted %d accepted %d in %s\n",
+				len(drafts), accepted-1, time.Since(last).Round(time.Millisecond))
+			last = time.Now()
+		}
 	}
 	fmt.Fprintf(stdout, "prompt_tokens: %v\n", tokens)
 	fmt.Fprintf(stdout, "generated_ids: %v\n", generated)
@@ -974,6 +1098,42 @@ func parseTokens(s string) ([]int32, error) {
 		out = append(out, int32(v))
 	}
 	return out, nil
+}
+
+func lastNextN(t *compute.Tensor, n, hc int) []float32 {
+	if t == nil {
+		return nil
+	}
+	T := t.Ne(2)
+	out := make([]float32, n*hc)
+	copy(out, t.F32[(T-1)*n*hc:T*n*hc])
+	return out
+}
+
+func hiddenHC(v []float32, n, hc int) *compute.Tensor {
+	return &compute.Tensor{Dims: []int{n, hc, 1}, F32: v}
+}
+
+func columnNextN(t *compute.Tensor, n, hc, col int) []float32 {
+	out := make([]float32, n*hc)
+	copy(out, t.F32[col*n*hc:(col+1)*n*hc])
+	return out
+}
+
+func argmaxColumn(t *compute.Tensor, col, vocab int) int32 {
+	row := t.F32[col*vocab : (col+1)*vocab]
+	var best int32
+	var bestV float32
+	for i, v := range row {
+		if i == 0 || v > bestV {
+			best, bestV = int32(i), v
+		}
+	}
+	return best
+}
+
+func lastColumn(t *compute.Tensor, vocab, col int) *compute.Tensor {
+	return &compute.Tensor{Dims: []int{vocab, 1}, Type: t.Type, F32: t.F32[col*vocab : (col+1)*vocab]}
 }
 
 func argmax(logits *compute.Tensor) int32 {
