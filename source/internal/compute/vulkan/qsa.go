@@ -184,10 +184,18 @@ func (b *Backend) QSATopK(scores, groups, counts compute.Buffer, cfg compute.Qwe
 
 func qsaAttnCheck(cfg compute.Qwen4QSAConfig) error {
 	if cfg.HeadDim <= 0 || cfg.NHead <= 0 || cfg.NHeadKV <= 0 || cfg.NHead%cfg.NHeadKV != 0 ||
-		cfg.SeqLen <= 0 || cfg.TotalSel < 0 || cfg.MaxSel < 0 || cfg.MaxSel > 2304 {
+		cfg.SeqLen <= 0 || cfg.TotalSel < 0 || cfg.MaxSel < 0 || cfg.MaxSel > 2304 ||
+		cfg.KVCacheLen < 0 || (cfg.KVCacheLen > 0 && cfg.KVCacheLen < cfg.SeqLen) {
 		return fmt.Errorf("vulkan: invalid QSA attention config")
 	}
 	return nil
+}
+
+func qsaKVLen(cfg compute.Qwen4QSAConfig) int {
+	if cfg.KVCacheLen > 0 {
+		return cfg.KVCacheLen
+	}
+	return cfg.SeqLen
 }
 
 // QSAGather implements compute.Qwen4QSABackend.
@@ -220,7 +228,8 @@ func (b *Backend) QSAGather(kc, vc, selIdx, selOff, kSel, vSel compute.Buffer, c
 		return err
 	}
 	row := cfg.HeadDim * cfg.NHeadKV
-	if kb.NumElements() < row*cfg.SeqLen || vb.NumElements() < row*cfg.SeqLen ||
+	kvLen := qsaKVLen(cfg)
+	if kb.NumElements() < row*kvLen || vb.NumElements() < row*kvLen ||
 		ib.NumElements() < cfg.TotalSel || ob.NumElements() < cfg.SeqLen+1 ||
 		ksb.NumElements() < row*cfg.TotalSel || vsb.NumElements() < row*cfg.TotalSel {
 		return compute.ErrShape
@@ -367,13 +376,114 @@ func (b *Backend) QSAScatter(selIdx, selOff, dKSel, dVSel, dK, dV compute.Buffer
 		return err
 	}
 	row := cfg.HeadDim * cfg.NHeadKV
+	kvLen := qsaKVLen(cfg)
 	if ib.NumElements() < cfg.TotalSel || dksb.NumElements() < row*cfg.TotalSel ||
-		dvsb.NumElements() < row*cfg.TotalSel || dkb.NumElements() < row*cfg.SeqLen ||
-		dvb.NumElements() < row*cfg.SeqLen {
+		dvsb.NumElements() < row*cfg.TotalSel || dkb.NumElements() < row*kvLen ||
+		dvb.NumElements() < row*kvLen {
 		return compute.ErrShape
 	}
 	total := uint32(cfg.TotalSel * row)
 	return b.dispatch1D("qsa_scatter", []*buffer{ib, dksb, dvsb, dkb, dvb}, total, func(base uint32) []byte {
 		return push(uint32(cfg.HeadDim), uint32(cfg.NHeadKV), uint32(cfg.TotalSel), base)
 	})
+}
+
+// KVAppend implements compute.Qwen4KVBackend.
+func (b *Backend) KVAppend(dst, src compute.Buffer, hd, nKV, prefix, chunk int) error {
+	db, err := asBuffer(dst)
+	if err != nil {
+		return err
+	}
+	sb, err := asBuffer(src)
+	if err != nil {
+		return err
+	}
+	row := hd * nKV
+	if hd <= 0 || nKV <= 0 || prefix < 0 || chunk < 0 ||
+		sb.NumElements() < row*chunk || db.NumElements() < row*(prefix+chunk) {
+		return compute.ErrShape
+	}
+	total := uint32(row * chunk)
+	return b.dispatch1D("kv_append_f32", []*buffer{sb, db}, total, func(base uint32) []byte {
+		return push(uint32(hd), uint32(nKV), uint32(chunk), uint32(prefix), base)
+	})
+}
+
+// QSAPoolChunk implements compute.Qwen4QSABackend.
+func (b *Backend) QSAPoolChunk(kRaw, kNorm, raw, pooled, pooledPos compute.Buffer, positions []int32, cfg compute.Qwen4QSAConfig, baseGroup, rawCount int, groupPos int32) (int, int32, error) {
+	if err := qsaDimsOK(cfg); err != nil {
+		return 0, 0, err
+	}
+	if rawCount < 0 || rawCount >= cfg.R || baseGroup < 0 {
+		return 0, 0, compute.ErrShape
+	}
+	kb, err := asBuffer(kRaw)
+	if err != nil {
+		return 0, 0, err
+	}
+	nb, err := asBuffer(kNorm)
+	if err != nil {
+		return 0, 0, err
+	}
+	rb, err := asBuffer(raw)
+	if err != nil {
+		return 0, 0, err
+	}
+	pb, err := asBuffer(pooled)
+	if err != nil {
+		return 0, 0, err
+	}
+	ppb, err := asBuffer(pooledPos)
+	if err != nil {
+		return 0, 0, err
+	}
+	total := rawCount + cfg.SeqLen
+	newGroups := total / cfg.R
+	newRawCount := total % cfg.R
+	if kb.NumElements() < cfg.IdxDim*cfg.SeqLen || nb.NumElements() < cfg.IdxDim ||
+		rb.NumElements() < cfg.IdxDim*cfg.R || pb.NumElements() < cfg.IdxDim*cfg.NGroups ||
+		ppb.NumElements() < cfg.NGroups || baseGroup+newGroups > cfg.NGroups {
+		return 0, 0, compute.ErrShape
+	}
+	if newGroups > 0 {
+		if uint32(newGroups) > maxWorkGroups {
+			return 0, 0, fmt.Errorf("vulkan: QSA chunk pool dispatch too large")
+		}
+		posB, err := b.qsaPositions(positions, cfg.SeqLen)
+		if err != nil {
+			return 0, 0, err
+		}
+		defer b.Free(posB)
+		if err := b.dispatch("qsa_pool_chunk", []*buffer{kb, nb, rb, posB, pb, ppb},
+			push(uint32(cfg.IdxDim), uint32(cfg.R), uint32(cfg.SeqLen), uint32(cfg.NGroups),
+				uint32(baseGroup), uint32(rawCount), uint32(groupPos), uint32(cfg.RotDims),
+				cfg.Eps, float32(cfg.RopeTheta)),
+			[3]uint32{uint32(newGroups), 1, 1}); err != nil {
+			return 0, 0, err
+		}
+	}
+	if newRawCount == 0 {
+		return 0, 0, nil
+	}
+	start := newGroups*cfg.R - rawCount
+	if start < 0 || start+newRawCount > cfg.SeqLen {
+		return 0, 0, compute.ErrShape
+	}
+	idx := make([]int32, newRawCount)
+	for i := range idx {
+		idx[i] = int32(start + i)
+	}
+	tail, err := b.GetRows(kRaw, idx)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer b.Free(tail)
+	rawView, err := b.WeightView(raw, 0, []int{cfg.IdxDim, newRawCount})
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := b.Copy(rawView, tail); err != nil {
+		return 0, 0, err
+	}
+	return newRawCount, positions[start], nil
 }

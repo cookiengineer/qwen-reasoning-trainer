@@ -22,9 +22,6 @@ func qsaCheck(cfg compute.Qwen4QSAConfig) error {
 	if cfg.RotDims <= 0 || cfg.RotDims > cfg.IdxDim || cfg.RotDims%2 != 0 {
 		return fmt.Errorf("cpu: invalid QSA rope dimensions %d", cfg.RotDims)
 	}
-	if cfg.BlockSize <= 0 || cfg.Budget <= 0 {
-		return fmt.Errorf("cpu: invalid QSA block/budget")
-	}
 	return nil
 }
 
@@ -119,6 +116,9 @@ func (b *Backend) QSAPrepareQ(qRaw, qNorm, qIdx compute.Buffer, positions []int3
 func (b *Backend) QSAScore(qIdx, pooled, scores compute.Buffer, positions []int32, cfg compute.Qwen4QSAConfig) error {
 	if err := qsaCheck(cfg); err != nil {
 		return err
+	}
+	if cfg.BlockSize <= 0 {
+		return fmt.Errorf("cpu: invalid QSA block size")
 	}
 	tq, err := tensor(qIdx)
 	if err != nil {
@@ -224,10 +224,18 @@ func (b *Backend) QSATopK(scores, groups, counts compute.Buffer, cfg compute.Qwe
 
 func qsaAttnCheck(cfg compute.Qwen4QSAConfig) error {
 	if cfg.HeadDim <= 0 || cfg.NHead <= 0 || cfg.NHeadKV <= 0 || cfg.NHead%cfg.NHeadKV != 0 ||
-		cfg.SeqLen <= 0 || cfg.TotalSel < 0 {
+		cfg.SeqLen <= 0 || cfg.TotalSel < 0 || cfg.KVCacheLen < 0 ||
+		(cfg.KVCacheLen > 0 && cfg.KVCacheLen < cfg.SeqLen) {
 		return fmt.Errorf("cpu: invalid QSA attention config")
 	}
 	return nil
+}
+
+func qsaKVLen(cfg compute.Qwen4QSAConfig) int {
+	if cfg.KVCacheLen > 0 {
+		return cfg.KVCacheLen
+	}
+	return cfg.SeqLen
 }
 
 // QSAGather implements compute.Qwen4QSABackend.
@@ -260,7 +268,8 @@ func (b *Backend) QSAGather(kc, vc, selIdx, selOff, kSel, vSel compute.Buffer, c
 		return err
 	}
 	row := cfg.HeadDim * cfg.NHeadKV
-	if len(tk.F32) < row*cfg.SeqLen || len(tv.F32) < row*cfg.SeqLen ||
+	kvLen := qsaKVLen(cfg)
+	if len(tk.F32) < row*kvLen || len(tv.F32) < row*kvLen ||
 		len(ti.F32) < cfg.TotalSel || len(to.F32) < cfg.SeqLen+1 ||
 		len(tks.F32) < row*cfg.TotalSel || len(tvs.F32) < row*cfg.TotalSel {
 		return compute.ErrShape
@@ -272,7 +281,7 @@ func (b *Backend) QSAGather(kc, vc, selIdx, selOff, kSel, vSel compute.Buffer, c
 		}
 		for j := start; j < end; j++ {
 			tok := int(ti.F32[j])
-			if tok < 0 || tok >= cfg.SeqLen {
+			if tok < 0 || tok >= kvLen {
 				return compute.ErrShape
 			}
 			copy(tks.F32[j*row:(j+1)*row], tk.F32[tok*row:(tok+1)*row])
@@ -483,9 +492,10 @@ func (b *Backend) QSAScatter(selIdx, selOff, dKSel, dVSel, dK, dV compute.Buffer
 		return err
 	}
 	row := cfg.HeadDim * cfg.NHeadKV
+	kvLen := qsaKVLen(cfg)
 	if len(ti.F32) < cfg.TotalSel || len(to.F32) < cfg.SeqLen+1 ||
 		len(tdks.F32) < row*cfg.TotalSel || len(tdvs.F32) < row*cfg.TotalSel ||
-		len(tdk.F32) < row*cfg.SeqLen || len(tdv.F32) < row*cfg.SeqLen {
+		len(tdk.F32) < row*kvLen || len(tdv.F32) < row*kvLen {
 		return compute.ErrShape
 	}
 	for i := 0; i < cfg.SeqLen; i++ {
@@ -495,7 +505,7 @@ func (b *Backend) QSAScatter(selIdx, selOff, dKSel, dVSel, dK, dV compute.Buffer
 		}
 		for j := start; j < end; j++ {
 			tok := int(ti.F32[j])
-			if tok < 0 || tok >= cfg.SeqLen {
+			if tok < 0 || tok >= kvLen {
 				return compute.ErrShape
 			}
 			for e := 0; e < row; e++ {
@@ -505,4 +515,102 @@ func (b *Backend) QSAScatter(selIdx, selOff, dKSel, dVSel, dK, dV compute.Buffer
 		}
 	}
 	return nil
+}
+
+// KVAppend implements compute.Qwen4KVBackend.
+func (b *Backend) KVAppend(dst, src compute.Buffer, hd, nKV, prefix, chunk int) error {
+	td, err := tensor(dst)
+	if err != nil {
+		return err
+	}
+	ts, err := tensor(src)
+	if err != nil {
+		return err
+	}
+	row := hd * nKV
+	if prefix < 0 || chunk < 0 || len(ts.F32) < row*chunk || len(td.F32) < row*(prefix+chunk) {
+		return compute.ErrShape
+	}
+	copy(td.F32[prefix*row:(prefix+chunk)*row], ts.F32[:chunk*row])
+	return nil
+}
+
+// QSAPoolChunk implements compute.Qwen4QSABackend.
+func (b *Backend) QSAPoolChunk(kRaw, kNorm, raw, pooled, pooledPos compute.Buffer, positions []int32, cfg compute.Qwen4QSAConfig, baseGroup, rawCount int, groupPos int32) (int, int32, error) {
+	if err := qsaCheck(cfg); err != nil {
+		return 0, 0, err
+	}
+	if rawCount < 0 || rawCount >= cfg.R || baseGroup < 0 {
+		return 0, 0, compute.ErrShape
+	}
+	tk, err := tensor(kRaw)
+	if err != nil {
+		return 0, 0, err
+	}
+	tn, err := tensor(kNorm)
+	if err != nil {
+		return 0, 0, err
+	}
+	tr, err := tensor(raw)
+	if err != nil {
+		return 0, 0, err
+	}
+	tp, err := tensor(pooled)
+	if err != nil {
+		return 0, 0, err
+	}
+	tpp, err := tensor(pooledPos)
+	if err != nil {
+		return 0, 0, err
+	}
+	total := rawCount + cfg.SeqLen
+	newGroups := total / cfg.R
+	newRawCount := total % cfg.R
+	if len(positions) < cfg.SeqLen || len(tk.F32) != cfg.IdxDim*cfg.SeqLen ||
+		len(tn.F32) < cfg.IdxDim || len(tr.F32) < cfg.IdxDim*cfg.R ||
+		len(tp.F32) < cfg.IdxDim*cfg.NGroups || len(tpp.F32) < cfg.NGroups ||
+		baseGroup+newGroups > cfg.NGroups {
+		return 0, 0, compute.ErrShape
+	}
+	for g := 0; g < newGroups; g++ {
+		firstChunk := g*cfg.R - rawCount
+		var posv int32
+		if g == 0 && rawCount > 0 {
+			posv = groupPos
+		} else {
+			if firstChunk < 0 || firstChunk >= cfg.SeqLen {
+				return 0, 0, compute.ErrShape
+			}
+			posv = positions[firstChunk]
+		}
+		mean := compute.NewF32(cfg.IdxDim, 1, 1)
+		for d := 0; d < cfg.IdxDim; d++ {
+			var sum float32
+			for j := 0; j < cfg.R; j++ {
+				combined := g*cfg.R + j
+				if combined < rawCount {
+					sum += tr.F32[combined*cfg.IdxDim+d]
+				} else {
+					sum += tk.F32[(combined-rawCount)*cfg.IdxDim+d]
+				}
+			}
+			mean.F32[d] = sum / float32(cfg.R)
+		}
+		mean = compute.RMSNorm(mean, tn.F32, cfg.Eps)
+		mean, err = compute.RoPENeoX(mean, []int32{posv}, cfg.RopeTheta, cfg.RotDims)
+		if err != nil {
+			return 0, 0, err
+		}
+		copy(tp.F32[(baseGroup+g)*cfg.IdxDim:], mean.F32)
+		tpp.F32[baseGroup+g] = float32(posv)
+	}
+	if newRawCount == 0 {
+		return 0, 0, nil
+	}
+	start := newGroups*cfg.R - rawCount
+	if start < 0 || start+newRawCount > cfg.SeqLen {
+		return 0, 0, compute.ErrShape
+	}
+	copy(tr.F32[:newRawCount*cfg.IdxDim], tk.F32[start*cfg.IdxDim:(start+newRawCount)*cfg.IdxDim])
+	return newRawCount, positions[start], nil
 }

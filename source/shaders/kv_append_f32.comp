@@ -1,0 +1,27 @@
+#version 450
+// Append a F32 K/V chunk into a persistent cache at column prefix.
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly buffer Src { float src[]; };
+layout(binding = 1)          buffer Dst { float dst[]; };
+
+layout(push_constant) uniform P {
+    uint hd;
+    uint nKV;
+    uint chunk;
+    uint prefix;
+    uint base;
+} p;
+
+void main() {
+    uint row = p.hd * p.nKV;
+    uint total = row * p.chunk;
+    uint i = gl_GlobalInvocationID.x + p.base;
+    if (i >= total) {
+        return;
+    }
+    uint col = i / row;
+    uint e = i % row;
+    dst[(p.prefix + col) * row + e] = src[i];
+}

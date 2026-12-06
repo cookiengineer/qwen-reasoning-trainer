@@ -228,36 +228,42 @@ func (d *DeviceQwen4Attention) qsaBackward(ctx *qwen4AttentionCtx, dOut compute.
 // devQSAState holds the resident state for the device pool/score/top-k path.
 type devQSAState struct {
 	pooled, pooledPos, qIdx, scores, groups, counts compute.Buffer
+	raw                                             compute.Buffer
 	capacity, seqCap, nGroups, nBlocks, budget      int
+	rawCount                                        int
+	groupPos                                        int32
+	maxGroups                                       int
 }
 
 func (s *devQSAState) release(be compute.Backend) {
 	if s == nil {
 		return
 	}
-	freeBufs(be, &s.pooled, &s.pooledPos, &s.qIdx, &s.scores, &s.groups, &s.counts)
+	freeBufs(be, &s.pooled, &s.pooledPos, &s.qIdx, &s.scores, &s.groups, &s.counts, &s.raw)
 	*s = devQSAState{}
 }
 
-func (d *DeviceQwen4Attention) ensureQSA(T, r, block, budget, idxDim, nIdx int) error {
+func (d *DeviceQwen4Attention) ensureQSA(maxSeq, T, r, block, budget, idxDim, nIdx int, chunked bool) error {
 	if d.qsa == nil {
 		d.qsa = &devQSAState{}
 	}
 	s := d.qsa
-	nGroups := T / r
+	maxGroups := maxSeq/r + 2
 	nBlocks := (T + block - 1) / block
-	if int64(nBlocks)*int64(nGroups) > 64<<20 {
-		return fmt.Errorf("train: QSA device score buffer would need %d elements; set QWEN4_QSA_BLOCK", int64(nBlocks)*int64(nGroups))
+	if int64(nBlocks)*int64(maxGroups) > 64<<20 {
+		return fmt.Errorf("train: QSA device score buffer would need %d elements; set QWEN4_QSA_BLOCK", int64(nBlocks)*int64(maxGroups))
 	}
-	if s.pooled != nil && s.capacity >= nGroups && s.seqCap >= T && s.nBlocks >= nBlocks && s.budget == budget {
-		s.nGroups = nGroups
+	reuse := s.pooled != nil && s.capacity >= maxGroups && s.seqCap >= T &&
+		s.nBlocks >= nBlocks && s.budget == budget && (!chunked || s.raw != nil)
+	if reuse {
+		s.maxGroups = maxGroups
 		s.nBlocks = nBlocks
 		return nil
 	}
 	s.release(d.be)
-	s.capacity = nGroups + 2
+	s.capacity = maxGroups
+	s.maxGroups = maxGroups
 	s.seqCap = T
-	s.nGroups = nGroups
 	s.nBlocks = nBlocks
 	s.budget = budget
 	var err error
@@ -285,6 +291,12 @@ func (d *DeviceQwen4Attention) ensureQSA(T, r, block, budget, idxDim, nIdx int) 
 		s.release(d.be)
 		return err
 	}
+	if chunked {
+		if s.raw, err = d.be.Upload(compute.NewF32(idxDim, r)); err != nil {
+			s.release(d.be)
+			return err
+		}
+	}
 	return nil
 }
 
@@ -304,16 +316,44 @@ func (d *DeviceQwen4Attention) qsaDeviceSelect(qbe compute.Qwen4QSABackend, qRaw
 	if nrot > idxDim {
 		nrot = idxDim
 	}
-	if err := d.ensureQSA(T, r, block, budget, idxDim, nIdx); err != nil {
+	maxSeq := T
+	baseGroup, rawCount, groupPos := 0, 0, int32(0)
+	if d.chunked {
+		maxSeq = d.qsaMaxSeq
+		if maxSeq < T {
+			maxSeq = T
+		}
+		if d.qsa != nil {
+			baseGroup = d.qsa.nGroups
+			rawCount = d.qsa.rawCount
+			groupPos = d.qsa.groupPos
+		}
+	}
+	if err := d.ensureQSA(maxSeq, T, r, block, budget, idxDim, nIdx, d.chunked); err != nil {
 		return nil, err
 	}
-	qc := compute.Qwen4QSAConfig{
-		IdxDim: idxDim, NHead: nIdx, R: r, NGroups: d.qsa.nGroups, SeqLen: T,
+	qcPool := compute.Qwen4QSAConfig{
+		IdxDim: idxDim, NHead: nIdx, R: r, NGroups: d.qsa.maxGroups, SeqLen: T,
 		BlockSize: block, Budget: budget, RotDims: nrot, RopeTheta: cfg.RopeTheta, Eps: cfg.RmsEps,
 	}
-	if err := qbe.QSAPool(kRaw, d.indexerKNormB, d.qsa.pooled, d.qsa.pooledPos, positions, qc, 0); err != nil {
-		return nil, err
+	if d.chunked {
+		newRaw, newPos, err := qbe.QSAPoolChunk(kRaw, d.indexerKNormB, d.qsa.raw, d.qsa.pooled, d.qsa.pooledPos, positions, qcPool, baseGroup, rawCount, groupPos)
+		if err != nil {
+			return nil, err
+		}
+		d.qsa.nGroups = baseGroup + (rawCount+T)/r
+		d.qsa.rawCount = newRaw
+		d.qsa.groupPos = newPos
+	} else {
+		if err := qbe.QSAPool(kRaw, d.indexerKNormB, d.qsa.pooled, d.qsa.pooledPos, positions, qcPool, 0); err != nil {
+			return nil, err
+		}
+		d.qsa.nGroups = T / r
+		d.qsa.rawCount = 0
+		d.qsa.groupPos = 0
 	}
+	qc := qcPool
+	qc.NGroups = d.qsa.nGroups
 	if err := qbe.QSAPrepareQ(qRaw, d.indexerQNormB, d.qsa.qIdx, positions, qc); err != nil {
 		return nil, err
 	}
@@ -420,11 +460,19 @@ func (d *DeviceQwen4Attention) qsaDeviceAttention(ctx *qwen4AttentionCtx, qbe co
 		d.be.Free(vSel)
 		return nil, false, err
 	}
+	kvLen := d.qsaSeqLen
+	if d.chunked {
+		kvLen = d.kvLen
+	}
 	qc := compute.Qwen4QSAConfig{
 		HeadDim: hd, NHead: cfg.NHead, NHeadKV: nKV,
-		SeqLen: d.qsaSeqLen, TotalSel: total, MaxSel: maxSel,
+		SeqLen: d.qsaSeqLen, TotalSel: total, MaxSel: maxSel, KVCacheLen: kvLen,
 	}
-	if err := qbe.QSAGather(ctx.kR, ctx.vn, idxB, offB, kSel, vSel, qc); err != nil {
+	kc, vc := ctx.kR, ctx.vn
+	if ctx.kAttn != nil {
+		kc, vc = ctx.kAttn, ctx.vAttn
+	}
+	if err := qbe.QSAGather(kc, vc, idxB, offB, kSel, vSel, qc); err != nil {
 		d.be.Free(idxB)
 		d.be.Free(offB)
 		d.be.Free(kSel)
@@ -455,9 +503,13 @@ func (d *DeviceQwen4Attention) qsaDeviceAttention(ctx *qwen4AttentionCtx, qbe co
 func (d *DeviceQwen4Attention) qsaDeviceBackward(ctx *qwen4AttentionCtx, qbe compute.Qwen4QSABackend, dOut compute.Buffer) (compute.Buffer, compute.Buffer, compute.Buffer, error) {
 	cfg := d.cfg
 	hd, nKV, T := cfg.HeadDim, cfg.NHeadKV, d.qsaSeqLen
+	kvLen := T
+	if d.chunked {
+		kvLen = d.kvLen
+	}
 	qc := compute.Qwen4QSAConfig{
 		HeadDim: hd, NHead: cfg.NHead, NHeadKV: nKV,
-		SeqLen: T, TotalSel: ctx.qsaTotal, MaxSel: ctx.qsaMaxSel,
+		SeqLen: T, TotalSel: ctx.qsaTotal, MaxSel: ctx.qsaMaxSel, KVCacheLen: kvLen,
 	}
 	dQ, err := d.be.Upload(compute.NewF32(hd, cfg.NHead, T))
 	if err != nil {
@@ -506,4 +558,48 @@ func (d *DeviceQwen4Attention) qsaDeviceBackward(ctx *qwen4AttentionCtx, qbe com
 	d.be.Free(dKSel)
 	d.be.Free(dVSel)
 	return dQ, dK, dV, nil
+}
+
+// qsaDeviceAppendKeys feeds the indexer keys of a dense chunk into the
+// persistent QSA pool state. It mirrors the host path, which appends keys even
+// when the chunk is still on dense attention.
+func (d *DeviceQwen4Attention) qsaDeviceAppendKeys(qbe compute.Qwen4QSABackend, x compute.Buffer, positions []int32) error {
+	cfg := d.cfg
+	T := len(positions)
+	idxDim, nIdx := cfg.IndexerDim, cfg.IndexerNHead
+	r := cfg.CompressRatio(d.il)
+	block := qwen4.QSABlockSize()
+	budget := cfg.IndexerTopK / r
+	if budget <= 0 {
+		budget = 1
+	}
+	nrot := cfg.NRot
+	if nrot > idxDim {
+		nrot = idxDim
+	}
+	maxSeq := d.qsaMaxSeq
+	if maxSeq < T {
+		maxSeq = T
+	}
+	if err := d.ensureQSA(maxSeq, T, r, block, budget, idxDim, nIdx, true); err != nil {
+		return err
+	}
+	baseGroup, rawCount, groupPos := d.qsa.nGroups, d.qsa.rawCount, d.qsa.groupPos
+	kRaw, uK, err := d.indexerK.forward(x)
+	if err != nil {
+		return err
+	}
+	defer d.be.Free(uK)
+	qc := compute.Qwen4QSAConfig{
+		IdxDim: idxDim, NHead: nIdx, R: r, NGroups: d.qsa.maxGroups, SeqLen: T,
+		BlockSize: block, Budget: budget, RotDims: nrot, RopeTheta: cfg.RopeTheta, Eps: cfg.RmsEps,
+	}
+	newRaw, newPos, err := qbe.QSAPoolChunk(kRaw, d.indexerKNormB, d.qsa.raw, d.qsa.pooled, d.qsa.pooledPos, positions, qc, baseGroup, rawCount, groupPos)
+	if err != nil {
+		return err
+	}
+	d.qsa.nGroups = baseGroup + (rawCount+T)/r
+	d.qsa.rawCount = newRaw
+	d.qsa.groupPos = newPos
+	return nil
 }

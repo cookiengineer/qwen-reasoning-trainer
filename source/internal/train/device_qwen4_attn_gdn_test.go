@@ -232,3 +232,193 @@ func testDeviceQwen4QSAttentionGradBackend(t *testing.T, be compute.Backend) {
 		return be.Download(c.o)
 	}, 3e-1)
 }
+
+// TestDeviceQwen4AttentionChunkedMatchesFull checks the persistent KV cache and
+// raw-prefix QSA pool state against a single full-sequence attention pass.
+func TestDeviceQwen4AttentionChunkedMatchesFull(t *testing.T) {
+	t.Setenv("QWEN4_QSA_DEVICE", "1")
+	backends := []struct {
+		name string
+		open func() (compute.Backend, error)
+	}{
+		{"cpu", func() (compute.Backend, error) { return cpu.New(), nil }},
+		{"vulkan", func() (compute.Backend, error) { return vulkan.New() }},
+	}
+	for _, bc := range backends {
+		t.Run(bc.name, func(t *testing.T) {
+			be, err := bc.open()
+			if err != nil {
+				t.Skipf("%s unavailable: %v", bc.name, err)
+			}
+			defer be.Close()
+			cfg, w := tinyQwen4Weights(t)
+			lw := &w.Layers[1]
+			const T, split = 12, 7
+			if T <= cfg.IndexerTopK+cfg.CompressRatio(1)-1 || split <= cfg.IndexerTopK+cfg.CompressRatio(1)-1 {
+				t.Fatalf("test split %d is below the QSA threshold", split)
+			}
+			x := compute.NewF32(cfg.NEmbd, T)
+			for i := range x.F32 {
+				x.F32[i] = float32(i%7)*0.1 - 0.3
+			}
+			positions := make([]int32, T)
+			for i := range positions {
+				positions[i] = int32(i)
+			}
+			lo := Qwen4LoRA()
+			lo.Rank = 2
+			lo.Alpha = 4
+			full, err := NewDeviceQwen4Attention(be, cfg, lw, 1, lo, 9)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer full.Free()
+			chunk, err := NewDeviceQwen4Attention(be, cfg, lw, 1, lo, 9)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer chunk.Free()
+			chunk.SetChunked(true)
+			if err := chunk.SetChunkCapacity(T); err != nil {
+				t.Fatal(err)
+			}
+
+			fctx, err := full.Forward(upTensor(t, be, x), positions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer full.releaseCtx(fctx)
+			fullOut, err := be.Download(fctx.o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pre := &compute.Tensor{Dims: []int{cfg.NEmbd, split}, F32: x.F32[:split*cfg.NEmbd]}
+			suf := &compute.Tensor{Dims: []int{cfg.NEmbd, T - split}, F32: x.F32[split*cfg.NEmbd:]}
+			pctx, err := chunk.Forward(upTensor(t, be, pre), positions[:split])
+			if err != nil {
+				t.Fatal(err)
+			}
+			preOut, err := be.Download(pctx.o)
+			chunk.releaseCtx(pctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sctx, err := chunk.Forward(upTensor(t, be, suf), positions[split:])
+			if err != nil {
+				t.Fatal(err)
+			}
+			sufOut, err := be.Download(sctx.o)
+			chunk.releaseCtx(sctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := cfg.NEmbd
+			for d := 0; d < n; d++ {
+				for tok := 0; tok < split; tok++ {
+					got := preOut.F32[d+tok*n]
+					want := fullOut.F32[d+tok*n]
+					if math.Abs(float64(got-want)) > 2e-2 {
+						t.Fatalf("prefix [%d,%d]: chunked %g full %g", d, tok, got, want)
+					}
+				}
+				for tok := 0; tok < T-split; tok++ {
+					got := sufOut.F32[d+tok*n]
+					want := fullOut.F32[d+(split+tok)*n]
+					if math.Abs(float64(got-want)) > 2e-2 {
+						t.Fatalf("suffix [%d,%d]: chunked %g full %g", d, tok, got, want)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestDeviceQwen4AttentionChunkedDense checks the F32 KV cache with the dense
+// attention path (below the QSA threshold).
+func TestDeviceQwen4AttentionChunkedDense(t *testing.T) {
+	backends := []struct {
+		name string
+		open func() (compute.Backend, error)
+	}{
+		{"cpu", func() (compute.Backend, error) { return cpu.New(), nil }},
+		{"vulkan", func() (compute.Backend, error) { return vulkan.New() }},
+	}
+	for _, bc := range backends {
+		t.Run(bc.name, func(t *testing.T) {
+			be, err := bc.open()
+			if err != nil {
+				t.Skipf("%s unavailable: %v", bc.name, err)
+			}
+			defer be.Close()
+			cfg, w := tinyQwen4Weights(t)
+			const T, split = 5, 2
+			x := compute.NewF32(cfg.NEmbd, T)
+			for i := range x.F32 {
+				x.F32[i] = float32(i%7)*0.1 - 0.3
+			}
+			positions := make([]int32, T)
+			for i := range positions {
+				positions[i] = int32(i)
+			}
+			lo := Qwen4LoRA()
+			lo.Rank = 2
+			lo.Alpha = 4
+			full, err := NewDeviceQwen4Attention(be, cfg, &w.Layers[1], 1, lo, 9)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer full.Free()
+			chunk, err := NewDeviceQwen4Attention(be, cfg, &w.Layers[1], 1, lo, 9)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer chunk.Free()
+			chunk.SetChunked(true)
+			if err := chunk.SetChunkCapacity(T); err != nil {
+				t.Fatal(err)
+			}
+			fctx, err := full.Forward(upTensor(t, be, x), positions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer full.releaseCtx(fctx)
+			fullOut, err := be.Download(fctx.o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pre := &compute.Tensor{Dims: []int{cfg.NEmbd, split}, F32: x.F32[:split*cfg.NEmbd]}
+			suf := &compute.Tensor{Dims: []int{cfg.NEmbd, T - split}, F32: x.F32[split*cfg.NEmbd:]}
+			pctx, err := chunk.Forward(upTensor(t, be, pre), positions[:split])
+			if err != nil {
+				t.Fatal(err)
+			}
+			preOut, err := be.Download(pctx.o)
+			chunk.releaseCtx(pctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sctx, err := chunk.Forward(upTensor(t, be, suf), positions[split:])
+			if err != nil {
+				t.Fatal(err)
+			}
+			sufOut, err := be.Download(sctx.o)
+			chunk.releaseCtx(sctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := cfg.NEmbd
+			for d := 0; d < n; d++ {
+				for tok := 0; tok < split; tok++ {
+					if math.Abs(float64(preOut.F32[d+tok*n]-fullOut.F32[d+tok*n])) > 2e-2 {
+						t.Fatalf("dense prefix [%d,%d]", d, tok)
+					}
+				}
+				for tok := 0; tok < T-split; tok++ {
+					if math.Abs(float64(sufOut.F32[d+tok*n]-fullOut.F32[d+(split+tok)*n])) > 2e-2 {
+						t.Fatalf("dense suffix [%d,%d]", d, tok)
+					}
+				}
+			}
+		})
+	}
+}

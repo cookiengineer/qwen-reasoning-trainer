@@ -192,12 +192,22 @@ Phase 4 (host/reference continuation) is complete:
 - host prefix+suffix forward matches a full pass, including QSA pooling,
   PLE/GDN state and the KV cache
 
-Device chunked attention still needs a persistent device KV cache; the device
-QSA pool currently starts a fresh sequence per forward. The next device step is
-a raw-prefix pool state and a KV-cache-backed chunked attention path.
+Phase 4 device chunking is complete for forward attention:
 
-Next: phase 4 device work (raw-prefix pool + KV cache) and phase 5 (parallel
-top-k, device selection packing, two-level 1M hierarchy).
+- `Qwen4KVBackend.KVAppend` plus the `kv_append_f32` kernel
+- `QSAPoolChunk` plus the `qsa_pool_chunk` kernel carry a raw partial group and
+  `groupPos` across chunks
+- `DeviceQwen4Attention` has a persistent F32 KV cache, `SetChunked`,
+  `SetChunkCapacity` and `ResetChunk`
+- chunked dense and QSA attention both match a full-sequence pass on CPU and
+  Vulkan, including a prefix that ends mid-compression-group
+- chunked QSA requires `QWEN4_QSA_DEVICE=1`; chunked backward is not implemented
+  yet (training still uses full sequences)
+- `SetChunkCapacity` must cover the full sequence; growing it would reallocate
+  the QSA pool and lose the prefix state
+
+Next: device chunk snapshot/serialization, the parallel 1M top-k, device
+selection packing and the two-level hierarchy.
 
 ### Target Design
 
@@ -251,8 +261,9 @@ top-k, device selection packing, two-level 1M hierarchy).
 3. **[DONE, bring-up]** `qsa_gather`, `qsa_attn`, `qsa_attn_back`,
    `qsa_scatter`; gradient checks. MAXSEL is 2304; the selection packing is
    still host-side.
-4. **[PARTIAL]** Host chunked continuation and QSA snapshot/restore done;
-   device chunked attention still needs a KV cache and raw-prefix pool state.
+4. **[DONE, forward]** Host chunked continuation, QSA snapshot/restore, device
+   KV cache and raw-prefix pool state. Chunked backward and device chunk
+   snapshot serialization remain.
 5. Scaling checks at 8k, 32k, 128k, then the 1M acceptance run.
 
 ### Tests

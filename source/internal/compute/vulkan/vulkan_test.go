@@ -1838,3 +1838,91 @@ func TestVulkanQSASelectedAttention(t *testing.T) {
 		compare(t, "scatter-v", down(t, v, vl.dv), down(t, c, cl.dv))
 	}
 }
+
+func TestVulkanKVAppend(t *testing.T) {
+	c, v := newBackends(t)
+	const hd, nKV, prefix, chunk = 4, 2, 3, 5
+	src := qsaRandV(hd*nKV*chunk, 81)
+	mk := func(b compute.Backend) compute.Buffer {
+		dst := make([]float32, hd*nKV*(prefix+chunk))
+		buf, err := b.Upload(&compute.Tensor{Dims: []int{hd, nKV, prefix + chunk}, F32: dst})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return buf
+	}
+	cb, vb := mk(c), mk(v)
+	sb := func(b compute.Backend) compute.Buffer {
+		buf, err := b.Upload(&compute.Tensor{Dims: []int{hd, nKV, chunk}, F32: src})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return buf
+	}
+	cs, vs := sb(c), sb(v)
+	c.(compute.Qwen4KVBackend).KVAppend(cb, cs, hd, nKV, prefix, chunk)
+	v.(compute.Qwen4KVBackend).KVAppend(vb, vs, hd, nKV, prefix, chunk)
+	compare(t, "kvappend", down(t, v, vb), down(t, c, cb))
+}
+
+func TestVulkanQSAChunkPool(t *testing.T) {
+	c, v := newBackends(t)
+	cb := c.(compute.Qwen4QSABackend)
+	vb := v.(compute.Qwen4QSABackend)
+	const idxDim, r, T, split = 4, 2, 11, 3
+	positions := make([]int32, T)
+	for i := range positions {
+		positions[i] = int32(i)
+	}
+	kRaw := qsaRandV(idxDim*T, 83)
+	norm := []float32{1, 1, 1, 1}
+	up := func(t *testing.T, b compute.Backend, dims []int, vals []float32) compute.Buffer {
+		buf, err := b.Upload(&compute.Tensor{Dims: dims, F32: vals})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return buf
+	}
+	type side struct {
+		b           compute.Backend
+		norm        compute.Buffer
+		raw, pooled compute.Buffer
+		pooledPos   compute.Buffer
+		nRaw        int
+		gPos        int32
+	}
+	mk := func(b compute.Backend) side {
+		return side{
+			b:         b,
+			norm:      up(t, b, []int{idxDim}, norm),
+			raw:       up(t, b, []int{idxDim, r}, make([]float32, idxDim*r)),
+			pooled:    up(t, b, []int{idxDim, 6}, make([]float32, idxDim*6)),
+			pooledPos: up(t, b, []int{6}, make([]float32, 6)),
+		}
+	}
+	run := func(t *testing.T, s *side, qsa compute.Qwen4QSABackend) {
+		qc := compute.Qwen4QSAConfig{IdxDim: idxDim, R: r, NGroups: 6, SeqLen: split, RotDims: 2, RopeTheta: 10000, Eps: 1e-6}
+		k1 := up(t, s.b, []int{idxDim, split}, kRaw[:split*idxDim])
+		n, gp, err := qsa.QSAPoolChunk(k1, s.norm, s.raw, s.pooled, s.pooledPos, positions[:split], qc, 0, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := split / r
+		qc.SeqLen = T - split
+		k2 := up(t, s.b, []int{idxDim, T - split}, kRaw[split*idxDim:])
+		n, gp, err = qsa.QSAPoolChunk(k2, s.norm, s.raw, s.pooled, s.pooledPos, positions[split:], qc, base, n, gp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.nRaw, s.gPos = n, gp
+	}
+	cl, vl := mk(c), mk(v)
+	run(t, &cl, cb)
+	run(t, &vl, vb)
+	if cl.nRaw != vl.nRaw || cl.gPos != vl.gPos {
+		t.Fatalf("state cpu (%d,%d) vulkan (%d,%d)", cl.nRaw, cl.gPos, vl.nRaw, vl.gPos)
+	}
+	compare(t, "chunk-pooled", down(t, v, vl.pooled), down(t, c, cl.pooled))
+	compare(t, "chunk-pos", down(t, v, vl.pooledPos), down(t, c, cl.pooledPos))
+	compare(t, "chunk-raw", down(t, v, vl.raw), down(t, c, cl.raw))
+}

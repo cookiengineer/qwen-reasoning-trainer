@@ -1,0 +1,91 @@
+#version 450
+// Pool compression groups for a chunk while carrying a raw partial group from
+// the previous chunk. The Go method updates the raw tail after the dispatch.
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly  buffer K         { float k[];         };
+layout(binding = 1) readonly  buffer Norm      { float norm[];      };
+layout(binding = 2) readonly  buffer Raw       { float raw[];       };
+layout(binding = 3) readonly  buffer Pos       { float pos[];       };
+layout(binding = 4) writeonly buffer Pooled    { float pooled[];    };
+layout(binding = 5) writeonly buffer PooledPos { float pooledPos[]; };
+
+layout(push_constant) uniform P {
+    uint  idxDim;
+    uint  r;
+    uint  seqLen;
+    uint  ngroups;
+    uint  baseGroup;
+    uint  rawCount;
+    uint  groupPos;
+    uint  rotDims;
+    float eps;
+    float theta;
+} p;
+
+#define MAXD 256
+shared float meanv[MAXD];
+shared float ss[64];
+
+void main() {
+    uint newGroups = (p.rawCount + p.seqLen) / p.r;
+    uint g = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    if (g >= newGroups) {
+        return;
+    }
+    uint combinedStart = g * p.r;
+    int firstChunk = int(combinedStart) - int(p.rawCount);
+    float posv = (g == 0u && p.rawCount > 0u) ? float(p.groupPos) : pos[int(firstChunk)];
+    for (uint d = lane; d < p.idxDim && d < MAXD; d += 64u) {
+        float sum = 0.0;
+        for (uint j = 0u; j < p.r; j++) {
+            uint combined = combinedStart + j;
+            if (combined < p.rawCount) {
+                sum += raw[combined * p.idxDim + d];
+            } else {
+                sum += k[(combined - p.rawCount) * p.idxDim + d];
+            }
+        }
+        meanv[d] = sum / float(p.r);
+    }
+    barrier();
+
+    float local = 0.0;
+    for (uint d = lane; d < p.idxDim && d < MAXD; d += 64u) {
+        local += meanv[d] * meanv[d];
+    }
+    ss[lane] = local;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+            ss[lane] += ss[lane + s];
+        }
+        barrier();
+    }
+    float inv = 1.0 / sqrt(ss[0] / float(p.idxDim) + p.eps);
+    uint rotHalf = p.rotDims / 2u;
+    for (uint d = lane; d < p.idxDim && d < MAXD; d += 64u) {
+        float xd = meanv[d] * inv * norm[d];
+        float outv = xd;
+        if (d < p.rotDims) {
+            uint i = d % rotHalf;
+            uint partner = (d < rotHalf) ? d + rotHalf : d - rotHalf;
+            float xp = meanv[partner] * inv * norm[partner];
+            float x0 = (d < rotHalf) ? xd : xp;
+            float x1 = (d < rotHalf) ? xp : xd;
+            float freq = pow(p.theta, -2.0 * float(i) / float(p.rotDims));
+            float ang = posv * freq;
+            float c = cos(ang);
+            float sn = sin(ang);
+            float y0 = x0 * c - x1 * sn;
+            float y1 = x0 * sn + x1 * c;
+            outv = (d < rotHalf) ? y0 : y1;
+        }
+        pooled[(p.baseGroup + g) * p.idxDim + d] = outv;
+    }
+    if (lane == 0u) {
+        pooledPos[p.baseGroup + g] = posv;
+    }
+}

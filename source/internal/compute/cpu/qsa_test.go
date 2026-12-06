@@ -43,7 +43,6 @@ func TestQSAKernelsMatchReference(t *testing.T) {
 	kRaw := &compute.Tensor{Dims: []int{qc.IdxDim, qc.SeqLen}, F32: qsaTestRand(qc.IdxDim*qc.SeqLen, 3)}
 	qRaw := &compute.Tensor{Dims: []int{qc.NHead * qc.IdxDim, qc.SeqLen}, F32: qsaTestRand(qc.NHead*qc.IdxDim*qc.SeqLen, 5)}
 	be := New()
-
 	kB, _ := be.Upload(kRaw)
 	normB, _ := be.Upload(&compute.Tensor{Dims: []int{qc.IdxDim}, F32: []float32{1, 1, 1, 1}})
 	pooledB, _ := be.Upload(compute.NewF32(qc.IdxDim, qc.NGroups))
@@ -248,4 +247,73 @@ func float32Slice(v []int32) []float32 {
 		out[i] = float32(v[i])
 	}
 	return out
+}
+
+func TestQSAChunkPool(t *testing.T) {
+	qc, cfg, lw := qsaTestDims()
+	const T, split = 11, 3
+	qc.SeqLen = T
+	qc.NGroups = 6
+	positions := make([]int32, T)
+	for i := range positions {
+		positions[i] = int32(i)
+	}
+	kRaw := &compute.Tensor{Dims: []int{qc.IdxDim, T}, F32: qsaTestRand(qc.IdxDim*T, 8)}
+	be := New()
+	normB, _ := be.Upload(&compute.Tensor{Dims: []int{qc.IdxDim}, F32: []float32{1, 1, 1, 1}})
+	rawB, _ := be.Upload(compute.NewF32(qc.IdxDim, qc.R))
+	pooledB, _ := be.Upload(compute.NewF32(qc.IdxDim, qc.NGroups))
+	posB, _ := be.Upload(compute.NewF32(qc.NGroups))
+
+	c1 := qc
+	c1.SeqLen = split
+	k1 := &compute.Tensor{Dims: []int{qc.IdxDim, split}, F32: kRaw.F32[:split*qc.IdxDim]}
+	k1B, _ := be.Upload(k1)
+	nRaw, gPos, err := be.QSAPoolChunk(k1B, normB, rawB, pooledB, posB, positions[:split], c1, 0, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseGroups := (0 + split) / qc.R
+	if nRaw != split%qc.R || gPos != positions[split-nRaw] {
+		t.Fatalf("first chunk raw=%d pos=%d", nRaw, gPos)
+	}
+	c2 := qc
+	c2.SeqLen = T - split
+	k2 := &compute.Tensor{Dims: []int{qc.IdxDim, T - split}, F32: kRaw.F32[split*qc.IdxDim:]}
+	k2B, _ := be.Upload(k2)
+	nRaw, gPos, err = be.QSAPoolChunk(k2B, normB, rawB, pooledB, posB, positions[split:], c2, baseGroups, nRaw, gPos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	totalGroups := (split + (T - split)) / qc.R
+	if nRaw != T%qc.R || (nRaw > 0 && gPos != positions[T-nRaw]) {
+		t.Fatalf("second chunk raw=%d pos=%d", nRaw, gPos)
+	}
+	pooled, _ := be.Download(pooledB)
+	pooledPos, _ := be.Download(posB)
+	raw, _ := be.Download(rawB)
+	state := qwen4.NewQSAStateDims(qc.IdxDim, qc.R)
+	if err := state.AppendKeys(cfg, lw, kRaw, positions); err != nil {
+		t.Fatal(err)
+	}
+	if totalGroups != state.Groups() {
+		t.Fatalf("groups %d want %d", totalGroups, state.Groups())
+	}
+	for i := 0; i < totalGroups*qc.IdxDim; i++ {
+		if pooled.F32[i] != state.Pooled[i] {
+			t.Fatalf("pooled[%d]: %g != %g", i, pooled.F32[i], state.Pooled[i])
+		}
+	}
+	for i := 0; i < totalGroups; i++ {
+		if pooledPos.F32[i] != float32(state.PooledPos[i]) {
+			t.Fatalf("pooledPos[%d]: %g != %d", i, pooledPos.F32[i], state.PooledPos[i])
+		}
+	}
+	if nRaw > 0 {
+		for i := 0; i < nRaw*qc.IdxDim; i++ {
+			if raw.F32[i] != state.Raw[i] {
+				t.Fatalf("raw[%d]: %g != %g", i, raw.F32[i], state.Raw[i])
+			}
+		}
+	}
 }

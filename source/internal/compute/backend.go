@@ -375,11 +375,21 @@ type Qwen4QSAConfig struct {
 	RopeTheta float64
 	Eps       float32
 
-	// Selected-attention geometry.
-	HeadDim  int
-	NHeadKV  int
-	TotalSel int
-	MaxSel   int
+	// Selected-attention geometry. KVCacheLen is the full K/V length; SeqLen
+	// is the number of queries in the current chunk. Zero KVCacheLen means
+	// SeqLen.
+	HeadDim    int
+	NHeadKV    int
+	TotalSel   int
+	MaxSel     int
+	KVCacheLen int
+}
+
+// Qwen4KVBackend appends a chunk of F32 K/V rows into a persistent cache.
+type Qwen4KVBackend interface {
+	// KVAppend copies src [HeadDim,NHeadKV,chunk] into dst
+	// [HeadDim,NHeadKV,prefix+chunk] at column prefix.
+	KVAppend(dst, src Buffer, hd, nKV, prefix, chunk int) error
 }
 
 // Qwen4QSABackend implements the device side of Qwen4 sparse-attention
@@ -389,6 +399,11 @@ type Qwen4QSABackend interface {
 	// pooled [IdxDim,NGroups] at baseGroup. pooledPos receives the first
 	// position of each group.
 	QSAPool(kRaw, kNorm, pooled, pooledPos Buffer, positions []int32, cfg Qwen4QSAConfig, baseGroup int) error
+	// QSAPoolChunk appends a chunk to a state that may already hold rawCount
+	// keys of a partial group. raw is [R,IdxDim], groupPos is the position of
+	// raw[0], and baseGroup is the number of complete groups already pooled. It
+	// returns the new raw count and the position of the first new raw key.
+	QSAPoolChunk(kRaw, kNorm, raw, pooled, pooledPos Buffer, positions []int32, cfg Qwen4QSAConfig, baseGroup, rawCount int, groupPos int32) (int, int32, error)
 	// QSAPrepareQ rearranges qRaw [NHead*IdxDim,SeqLen] into qIdx
 	// [IdxDim,NHead,SeqLen], applies RMSNorm and RoPE.
 	QSAPrepareQ(qRaw, qNorm, qIdx Buffer, positions []int32, cfg Qwen4QSAConfig) error
