@@ -117,6 +117,9 @@ func (b *Backend) newF32Buffer(dims ...int) (*buffer, error) {
 	for _, d := range dims {
 		n *= d
 	}
+	if buf, ok := b.scratchAlloc(uint64(n)*4, dims, quant.TypeF32); ok {
+		return buf, nil
+	}
 	buf, err := b.allocBuffer(uint64(n)*4, vkBufferUsageStorage|vkBufferUsageTransferSrc|vkBufferUsageTransferDst)
 	if err != nil {
 		return nil, err
@@ -254,12 +257,19 @@ func (b *Backend) Close() error {
 }
 
 func (b *Backend) uploadInt32(vals []int32) (*buffer, error) {
-	buf, err := b.allocBuffer(uint64(len(vals))*4, vkBufferUsageStorage|vkBufferUsageTransferSrc|vkBufferUsageTransferDst)
+	size := uint64(len(vals)) * 4
+	src := unsafe.Slice((*byte)(unsafe.Pointer(&vals[0])), int(size))
+	if buf, ok := b.scratchAlloc(size, []int{len(vals)}, quant.TypeF32); ok {
+		if err := b.writeBytes(buf, src); err != nil {
+			return nil, err
+		}
+		return buf, nil
+	}
+	buf, err := b.allocBuffer(size, vkBufferUsageStorage|vkBufferUsageTransferSrc|vkBufferUsageTransferDst)
 	if err != nil {
 		return nil, err
 	}
 	buf.dims = []int{len(vals)}
-	src := unsafe.Slice((*byte)(unsafe.Pointer(&vals[0])), len(vals)*4)
 	if err := b.writeBytes(buf, src); err != nil {
 		b.destroyBuffer(buf)
 		return nil, err

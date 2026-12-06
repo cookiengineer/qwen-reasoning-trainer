@@ -116,14 +116,17 @@ graph has an end-to-end parity test against the host graph on the tiny model,
 including every routed-expert adapter gradient, plus checkpoint-resume and
 merged-override parity tests.
 
-A single real 35B device layer forwards in ~0.2 s and backwards in ~0.5 s in
-isolation. Grouping adapter parameters, gradients and AdamW moments into a few
-aligned arenas keeps all 40 forward layers near that speed in a full-model run.
-The backward sweep can still stall intermittently in RADV allocation/fence
-syscalls while the GPU is idle; grouped expert GEMV/GEMM kernels and a proper
-device suballocator are the next performance milestone. The device-resident QSA
-state for long-context training and MTP/speculative decoding remain open as
-well.
+A real 35B one-step device run now completes on `debby` in about 30 seconds of
+training (1m08s wall including model load and graph construction), with loss
+4.4027, a 755 MB adapter checkpoint, and 27.54 GiB peak device memory (seq len
+64, rank 2, one session). Adapter parameters, gradients and AdamW moments are
+staged in aligned arenas, and a 4 GiB scratch arena serves temporary float32
+buffers with a rewind at each checkpointed layer boundary. This removes the
+earlier RADV allocation/fence stalls.
+
+Grouped expert GEMV/GEMM kernels are still the next throughput milestone. The
+device-resident QSA state for long-context training and MTP/speculative
+decoding remain open as well.
 
 ## Verification
 

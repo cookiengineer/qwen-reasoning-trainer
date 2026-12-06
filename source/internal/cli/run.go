@@ -1590,6 +1590,15 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 		return 1
 	}
 	trimBackendPool(be)
+	if o.checkpoint {
+		if sc, ok := be.(interface{ EnableScratch(uint64) error }); ok {
+			if err := sc.EnableScratch(4 << 30); err != nil {
+				fmt.Fprintf(stderr, "warning: device scratch arena unavailable: %v\n", err)
+			} else if cfg.LogLevel != "quiet" {
+				fmt.Fprintln(stderr, "device scratch arena: 4.0 GiB")
+			}
+		}
+	}
 
 	startStep := 0
 	if o.resume != "" {

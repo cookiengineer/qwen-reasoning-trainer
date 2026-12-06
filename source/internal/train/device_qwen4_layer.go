@@ -11,6 +11,13 @@ import (
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen4"
 )
 
+// resetScratch rewinds the backend's temporary arena when supported.
+func resetScratch(be compute.Backend) {
+	if r, ok := be.(interface{ ResetScratch() }); ok {
+		r.ResetScratch()
+	}
+}
+
 // freeBufs releases every non-nil buffer and clears the handle.
 func freeBufs(be compute.Backend, bufs ...*compute.Buffer) {
 	for _, b := range bufs {
@@ -701,6 +708,7 @@ func (m *DeviceQwen4Model) forwardLogits(tokens []int32, positions []int32) (com
 			if err := m.be.Sync(); err != nil {
 				return nil, nil, err
 			}
+			resetScratch(m.be)
 			cur = out
 			continue
 		}
@@ -776,6 +784,7 @@ func (m *DeviceQwen4Model) backwardLogits(ctx *qwen4ModelCtx, dLogits compute.Bu
 			if err := m.be.Sync(); err != nil {
 				return nil, err
 			}
+			resetScratch(m.be)
 			ctx.xs[i] = nil
 		} else {
 			dx, lg, err = m.layers[i].Backward(ctx.layerCtx[i], dX, ctx.positions)

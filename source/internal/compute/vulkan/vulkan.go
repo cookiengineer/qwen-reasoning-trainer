@@ -647,6 +647,13 @@ type Backend struct {
 	scopeMarks  []int
 	scopeLog    []*buffer
 
+	// scratch is a large persistent arena used to carve temporary float32
+	// buffers while a checkpointed training step runs. ResetScratch rewinds it
+	// at layer boundaries after the batch has been flushed.
+	scratchBuf  *buffer
+	scratchSize uint64
+	scratchUsed uint64
+
 	// Optional per-dispatch GPU timing. QWEN38_PROFILE=1 enables a timestamp
 	// query around every dispatch; results are accumulated per shader name at
 	// flush. RADV reports a timestamp period of 1 ns on the target GPU.
@@ -1733,13 +1740,20 @@ func (b *Backend) readBytes(x *buffer, n int) ([]byte, error) {
 }
 
 func (b *Backend) uploadTensor(t *compute.Tensor) (*buffer, error) {
-	buf, err := b.allocBuffer(uint64(len(t.F32))*4, vkBufferUsageStorage|vkBufferUsageTransferSrc|vkBufferUsageTransferDst)
+	size := uint64(len(t.F32)) * 4
+	if buf, ok := b.scratchAlloc(size, t.Dims, t.Type); ok {
+		if err := b.writeBytes(buf, unsafe.Slice((*byte)(unsafe.Pointer(&t.F32[0])), int(size))); err != nil {
+			return nil, err
+		}
+		return buf, nil
+	}
+	buf, err := b.allocBuffer(size, vkBufferUsageStorage|vkBufferUsageTransferSrc|vkBufferUsageTransferDst)
 	if err != nil {
 		return nil, err
 	}
 	buf.dims = append([]int(nil), t.Dims...)
 	buf.typ = t.Type
-	if err := b.writeBytes(buf, unsafe.Slice((*byte)(unsafe.Pointer(&t.F32[0])), len(t.F32)*4)); err != nil {
+	if err := b.writeBytes(buf, unsafe.Slice((*byte)(unsafe.Pointer(&t.F32[0])), int(size))); err != nil {
 		return nil, err
 	}
 	return buf, nil
@@ -1765,6 +1779,49 @@ func (b *Backend) downloadBuffer(x *buffer) (*compute.Tensor, error) {
 func vkCall(fn uintptr, args ...uintptr) uintptr {
 	r, _, _ := purego.SyscallN(fn, args...)
 	return r
+}
+
+// EnableScratch allocates a persistent arena for temporary float32 buffers.
+// Once enabled, newF32Buffer/uploadTensor carve aligned views from it until
+// ResetScratch is called. Persistent weights, parameters and optimizer state
+// must be allocated before enabling scratch.
+func (b *Backend) EnableScratch(bytes uint64) error {
+	if b.scratchBuf != nil {
+		return nil
+	}
+	bytes = (bytes + 255) &^ 255
+	buf, err := b.allocBuffer(bytes, vkBufferUsageStorage|vkBufferUsageTransferSrc|vkBufferUsageTransferDst)
+	if err != nil {
+		return err
+	}
+	b.scratchBuf = buf
+	b.scratchSize = bytes
+	b.scratchUsed = 0
+	return nil
+}
+
+// ResetScratch rewinds the temporary arena. The caller must have flushed all
+// commands and released any views into it.
+func (b *Backend) ResetScratch() { b.scratchUsed = 0 }
+
+// scratchAlloc carves an aligned view from the scratch arena when enabled.
+func (b *Backend) scratchAlloc(size uint64, dims []int, typ quant.Type) (*buffer, bool) {
+	if b.scratchBuf == nil || size == 0 {
+		return nil, false
+	}
+	off := (b.scratchUsed + 255) &^ 255
+	if off+size > b.scratchSize {
+		return nil, false
+	}
+	b.scratchUsed = off + size
+	v := *b.scratchBuf
+	v.offset = b.scratchBuf.offset + off
+	v.size = size
+	v.dims = append([]int(nil), dims...)
+	v.typ = typ
+	v.shared = true
+	v.scopeIdx = -1
+	return &v, true
 }
 
 // TrimPool releases every buffer currently held by the recycle pool. Callers

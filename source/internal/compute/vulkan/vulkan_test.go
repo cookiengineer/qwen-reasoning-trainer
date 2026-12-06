@@ -1439,3 +1439,47 @@ func TestVulkanMatMulTranspose(t *testing.T) {
 	}
 	compare(t, "MatMulTranspose", down(t, v, vo), down(t, c, co))
 }
+
+func TestVulkanScratchArena(t *testing.T) {
+	c, v := newBackends(t)
+	x := up(t, v, []int{4, 2}, []float32{0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8})
+	cx := up(t, c, []int{4, 2}, down(t, v, x))
+	sc, ok := v.(interface{ EnableScratch(uint64) error })
+	if !ok {
+		t.Skip("backend has no scratch arena")
+	}
+	if err := sc.EnableScratch(1 << 20); err != nil {
+		t.Fatal(err)
+	}
+	rs := v.(interface{ ResetScratch() })
+	for i := 0; i < 4; i++ {
+		y, err := v.Unary(compute.UnarySilu, x)
+		if err != nil {
+			t.Fatal(err)
+		}
+		z, err := v.Binary(compute.BinaryAdd, y, x)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cy, err := c.Unary(compute.UnarySilu, cx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cz, err := c.Binary(compute.BinaryAdd, cy, cx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		compare(t, "scratch", down(t, v, z), down(t, c, cz))
+		if err := v.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		rs.ResetScratch()
+	}
+	// The persistent input allocated before scratch must still be valid.
+	y, err := v.Unary(compute.UnarySilu, x)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cy, _ := c.Unary(compute.UnarySilu, cx)
+	compare(t, "persistent", down(t, v, y), down(t, c, cy))
+}
