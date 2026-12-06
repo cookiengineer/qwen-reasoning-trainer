@@ -1,0 +1,75 @@
+#version 450
+// Rearrange qRaw [NHead*IdxDim,SeqLen] into qIdx [IdxDim,NHead,SeqLen],
+// RMS-normalize each head's row and apply RoPE. One workgroup per (token,head).
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly  buffer QRaw  { float qraw[];  };
+layout(binding = 1) readonly  buffer QNorm { float qnorm[]; };
+layout(binding = 2) readonly  buffer Pos   { float pos[];   };
+layout(binding = 3) writeonly buffer QIdx  { float qidx[];  };
+
+layout(push_constant) uniform P {
+    uint  idxDim;
+    uint  nHead;
+    uint  seqLen;
+    uint  rotDims;
+    float eps;
+    float theta;
+    uint  pad0;
+    uint  pad1;
+} p;
+
+#define MAXD 256
+shared float xv[MAXD];
+shared float ss[64];
+
+void main() {
+    uint idx = gl_WorkGroupID.x;
+    uint t = idx / p.nHead;
+    uint h = idx % p.nHead;
+    uint lane = gl_LocalInvocationID.x;
+    if (t >= p.seqLen) {
+        return;
+    }
+    uint baseIn = h * p.idxDim + t * p.nHead * p.idxDim;
+    uint baseOut = t * p.nHead * p.idxDim + h * p.idxDim;
+    for (uint d = lane; d < p.idxDim && d < MAXD; d += 64u) {
+        xv[d] = qraw[baseIn + d];
+    }
+    barrier();
+    float local = 0.0;
+    for (uint d = lane; d < p.idxDim && d < MAXD; d += 64u) {
+        local += xv[d] * xv[d];
+    }
+    ss[lane] = local;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+            ss[lane] += ss[lane + s];
+        }
+        barrier();
+    }
+    float inv = 1.0 / sqrt(ss[0] / float(p.idxDim) + p.eps);
+    uint rotHalf = p.rotDims / 2u;
+    float posv = pos[t];
+    for (uint d = lane; d < p.idxDim && d < MAXD; d += 64u) {
+        float xd = xv[d] * inv * qnorm[d];
+        float outv = xd;
+        if (d < p.rotDims) {
+            uint i = d % rotHalf;
+            uint partner = (d < rotHalf) ? d + rotHalf : d - rotHalf;
+            float xp = xv[partner] * inv * qnorm[partner];
+            float x0 = (d < rotHalf) ? xd : xp;
+            float x1 = (d < rotHalf) ? xp : xd;
+            float freq = pow(p.theta, -2.0 * float(i) / float(p.rotDims));
+            float ang = posv * freq;
+            float c = cos(ang);
+            float sn = sin(ang);
+            float y0 = x0 * c - x1 * sn;
+            float y1 = x0 * sn + x1 * c;
+            outv = (d < rotHalf) ? y0 : y1;
+        }
+        qidx[baseOut + d] = outv;
+    }
+}

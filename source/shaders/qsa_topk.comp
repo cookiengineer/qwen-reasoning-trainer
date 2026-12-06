@@ -1,0 +1,63 @@
+#version 450
+// Select the top Budget indexed groups per query block. This is the
+// correctness-first single-thread-per-block kernel; the blockwise hierarchy and
+// a parallel reduction land in the scaling phase.
+
+layout(local_size_x = 1) in;
+
+layout(binding = 0) readonly  buffer Scores { float scores[]; };
+layout(binding = 1) writeonly buffer Groups { float groups[]; };
+layout(binding = 2) writeonly buffer Counts { float counts[]; };
+
+layout(push_constant) uniform P {
+    uint ngroups;
+    uint budget;
+    uint nBlocks;
+    uint pad;
+} p;
+
+#define MAXK 512
+shared float bestScore[MAXK];
+shared int   bestGroup[MAXK];
+
+void main() {
+    uint b = gl_WorkGroupID.x;
+    if (b >= p.nBlocks) {
+        return;
+    }
+    for (uint k = 0u; k < MAXK; k++) {
+        bestScore[k] = uintBitsToFloat(0xff800000u);
+        bestGroup[k] = -1;
+    }
+    uint count = 0u;
+    for (uint g = 0u; g < p.ngroups; g++) {
+        float s = scores[b * p.ngroups + g];
+        if (s < -3.0e38) {
+            continue;
+        }
+        if (count < p.budget) {
+            uint pos = count;
+            while (pos > 0u && s > bestScore[pos - 1u]) {
+                bestScore[pos] = bestScore[pos - 1u];
+                bestGroup[pos] = bestGroup[pos - 1u];
+                pos--;
+            }
+            bestScore[pos] = s;
+            bestGroup[pos] = int(g);
+            count++;
+        } else if (s > bestScore[p.budget - 1u]) {
+            uint pos = p.budget - 1u;
+            while (pos > 0u && s > bestScore[pos - 1u]) {
+                bestScore[pos] = bestScore[pos - 1u];
+                bestGroup[pos] = bestGroup[pos - 1u];
+                pos--;
+            }
+            bestScore[pos] = s;
+            bestGroup[pos] = int(g);
+        }
+    }
+    for (uint k = 0u; k < count; k++) {
+        groups[b * p.budget + k] = float(bestGroup[k]);
+    }
+    counts[b] = float(count);
+}

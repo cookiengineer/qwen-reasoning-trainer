@@ -1,0 +1,56 @@
+#version 450
+// Blockwise QSA indexer scores. One invocation computes one (block,group)
+// score using the block's first query; groups at or past the causal cutoff are
+// -Inf.
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly  buffer Q      { float q[];      };
+layout(binding = 1) readonly  buffer P      { float pooled[]; };
+layout(binding = 2) readonly  buffer Pos    { float pos[];    };
+layout(binding = 3) writeonly buffer Scores { float scores[]; };
+
+layout(push_constant) uniform P {
+    uint idxDim;
+    uint nHead;
+    uint ngroups;
+    uint seqLen;
+    uint r;
+    uint blockSize;
+    uint nBlocks;
+    uint base;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + p.base;
+    if (i >= p.nBlocks * p.ngroups) {
+        return;
+    }
+    uint b = i / p.ngroups;
+    uint g = i % p.ngroups;
+    uint qi = b * p.blockSize;
+    if (qi >= p.seqLen) {
+        qi = p.seqLen - 1u;
+    }
+    uint nComplete = uint(pos[qi]) / p.r;
+    if (nComplete > p.ngroups) {
+        nComplete = p.ngroups;
+    }
+    float score = uintBitsToFloat(0xff800000u);
+    if (g < nComplete) {
+        float sum = 0.0;
+        for (uint h = 0u; h < p.nHead; h++) {
+            uint qbase = h * p.idxDim + qi * p.nHead * p.idxDim;
+            uint pbase = g * p.idxDim;
+            float dot = 0.0;
+            for (uint d = 0u; d < p.idxDim; d++) {
+                dot += q[qbase + d] * pooled[pbase + d];
+            }
+            if (dot > 0.0) {
+                sum += dot;
+            }
+        }
+        score = sum / sqrt(float(p.idxDim));
+    }
+    scores[b * p.ngroups + g] = score;
+}
