@@ -6,6 +6,21 @@ import (
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
 )
 
+// SpecStats reports MTP draft acceptance for one speculative generation.
+type SpecStats struct {
+	Rounds   int
+	Drafted  int
+	Accepted int
+}
+
+// Rate is the accepted-draft fraction; it is zero when nothing was drafted.
+func (s *SpecStats) Rate() float64 {
+	if s == nil || s.Drafted == 0 {
+		return 0
+	}
+	return float64(s.Accepted) / float64(s.Drafted)
+}
+
 // GenerateOptions controls greedy generation. DraftMax is only used when
 // Speculative is true and the model has an MTP block.
 type GenerateOptions struct {
@@ -13,6 +28,7 @@ type GenerateOptions struct {
 	Speculative bool
 	DraftMax    int
 	IsEOS       func(int32) bool
+	SpecStats   *SpecStats
 }
 
 // Generate runs greedy decoding with optional MTP speculative drafting. The
@@ -141,6 +157,11 @@ func (m *Model) Generate(prompt []int32, opts GenerateOptions) ([]int32, error) 
 				continue
 			}
 			break
+		}
+		if opts.SpecStats != nil {
+			opts.SpecStats.Rounds++
+			opts.SpecStats.Drafted += len(drafts)
+			opts.SpecStats.Accepted += accepted - 1
 		}
 		stop := false
 		if accepted == len(verify) {

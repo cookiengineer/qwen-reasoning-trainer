@@ -8,9 +8,26 @@ import (
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen38"
 )
 
+// OverrideFunc returns a replacement for one tensor. It is called from the
+// writer's data loop, so the returned raw bytes only need to stay live until
+// the writer has consumed them. This is what lets the 35B merge materialize
+// one expert parent at a time instead of all of them at once.
+type OverrideFunc func(name string) (qwen38.Override, bool, error)
+
 // RewriteGGUFSet streams a merged copy of a shard set, replacing the tensors in
 // overrides. Split metadata is removed because the output is one file.
 func RewriteGGUFSet(base *gguf.Set, overrides map[string]qwen38.Override, outPath string) error {
+	return RewriteGGUFSetFunc(base, func(name string) (qwen38.Override, bool, error) {
+		ov, ok := overrides[name]
+		return ov, ok, nil
+	}, outPath)
+}
+
+// RewriteGGUFSetFunc is the streaming form of RewriteGGUFSet. The override
+// provider is called while the tensor data is being written; merged tensors are
+// never all retained at once. LoRA merges and in-place ablations preserve the
+// tensor type and byte size, so the header is built from the source tensor.
+func RewriteGGUFSetFunc(base *gguf.Set, override OverrideFunc, outPath string) error {
 	kvs := make([]gguf.KV, 0, len(base.KVs))
 	for _, kv := range base.KVs {
 		switch kv.Key {
@@ -22,21 +39,29 @@ func RewriteGGUFSet(base *gguf.Set, overrides map[string]qwen38.Override, outPat
 	tensors := make([]gguf.StreamTensor, 0, len(base.Tensors))
 	for _, ti := range base.Tensors {
 		ti := ti
-		if ov, ok := overrides[ti.Name]; ok {
-			raw := ov.Raw
-			tensors = append(tensors, gguf.StreamTensor{
-				Name: ti.Name, Dims: append([]uint64(nil), ti.Dims...), Type: ov.Type, Size: int64(len(raw)),
-				Write: func(w io.Writer) error { _, err := w.Write(raw); return err },
-			})
-			continue
-		}
 		size, err := ti.ByteSize()
 		if err != nil {
 			return err
 		}
 		tensors = append(tensors, gguf.StreamTensor{
 			Name: ti.Name, Dims: append([]uint64(nil), ti.Dims...), Type: ti.Type, Size: size,
-			Write: func(w io.Writer) error { return base.CopyTensor(ti, w) },
+			Write: func(w io.Writer) error {
+				ov, ok, err := override(ti.Name)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return base.CopyTensor(ti, w)
+				}
+				if ov.Type != ti.Type {
+					return fmt.Errorf("qwen4: override type for %s is %s, want %s", ti.Name, ov.Type, ti.Type)
+				}
+				if int64(len(ov.Raw)) != size {
+					return fmt.Errorf("qwen4: override size for %s is %d, want %d", ti.Name, len(ov.Raw), size)
+				}
+				_, err = w.Write(ov.Raw)
+				return err
+			},
 		})
 	}
 	return gguf.WriteStreamToFile(outPath, kvs, tensors)

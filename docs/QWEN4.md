@@ -194,9 +194,20 @@ bank. `loss = trunkLoss + mtpWeight * mtpLoss`, with `mtpWeight` defaulting to
 
 Real 35B with MTP enabled has 31,740 adapters. A one-step run produced a
 combined loss of 9.0793; five steps on the same example reduced it to 8.9106
-(19.7-20.3s/step, 29.05 GiB peak VRAM at seq 64). The base speculative path
-still produces the same greedy sequence as plain decoding
-(`" Au, derived from the Latin word 'aurum'..."` for the gold prompt).
+(19.7-20.3s/step, 29.05 GiB peak VRAM at seq 64).
+
+The adapter merge now streams overrides per tensor instead of materializing
+every routed-expert parent at once, so `--eval-checkpoint` can merge the full
+35B on `debby` (5m58s, 33 GiB output). The CLI reports draft acceptance for
+speculative runs:
+
+```
+speculative: rounds=14 drafted=42 accepted=19 acceptance=0.452
+```
+
+On the gold prompt, one MTP training step raised acceptance from 0.452 (base)
+to 0.487 (merged) and reduced generation time from 59.3s to 56.1s. Merged
+speculative and plain decoding still produce identical greedy token IDs.
 
 Grouped-expert adapters now stay pinned to their `DeviceMoE` arenas rather than
 being copied into the global adapter arenas, so the grouped LoRA kernels and

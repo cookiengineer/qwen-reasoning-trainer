@@ -924,11 +924,13 @@ func runQwen4Host(cfg *Config, path string, tokens []int32, gen int, speculative
 		m.Backend = be
 	}
 	t1 := time.Now()
+	var specStats qwen4.SpecStats
 	generated, err := m.Generate(tokens, qwen4.GenerateOptions{
 		MaxTokens:   gen,
 		Speculative: speculative,
 		DraftMax:    draftMax,
 		IsEOS:       vocab.IsEOS,
+		SpecStats:   &specStats,
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
@@ -936,6 +938,10 @@ func runQwen4Host(cfg *Config, path string, tokens []int32, gen int, speculative
 	}
 	if cfg.LogLevel != "quiet" {
 		fmt.Fprintf(stderr, "generated %d tokens in %s\n", len(generated), time.Since(t1).Round(time.Millisecond))
+		if speculative {
+			fmt.Fprintf(stderr, "speculative: rounds=%d drafted=%d accepted=%d acceptance=%.3f\n",
+				specStats.Rounds, specStats.Drafted, specStats.Accepted, specStats.Rate())
+		}
 	}
 	fmt.Fprintf(stdout, "prompt_tokens: %v\n", tokens)
 	fmt.Fprintf(stdout, "generated_ids: %v\n", generated)

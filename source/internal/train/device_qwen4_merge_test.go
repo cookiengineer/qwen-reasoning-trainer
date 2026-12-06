@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute/cpu"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/gguf"
 )
 
 func TestDeviceQwen4MTPOverridesMatchHost(t *testing.T) {
@@ -55,6 +56,38 @@ func TestDeviceQwen4MTPOverridesMatchHost(t *testing.T) {
 		}
 		if !bytes.Equal(a.Raw, b.Raw) {
 			t.Fatalf("%s bytes differ (%d vs %d)", name, len(a.Raw), len(b.Raw))
+		}
+	}
+
+	buf := tinyQwen4MTPGGUF(t)
+	g, err := gguf.ReadFrom(bytes.NewReader(buf), int64(len(buf)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	set, err := gguf.NewSet([]*gguf.File{g})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir() + "/merged-device-mtp.gguf"
+	if err := dev.WriteMerged(set, out); err != nil {
+		t.Fatal(err)
+	}
+	mg, err := gguf.Open(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mg.Close()
+	for name, want := range do {
+		ti, ok := mg.Tensor(name)
+		if !ok {
+			t.Fatalf("merged tensor %s missing", name)
+		}
+		got, err := mg.ReadTensor(ti)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want.Raw) {
+			t.Fatalf("%s streaming bytes differ from device Overrides", name)
 		}
 	}
 }

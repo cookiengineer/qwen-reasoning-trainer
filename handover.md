@@ -6,9 +6,8 @@ Current state:
 
 - MTP training and adapters: complete.
 - Quantized grouped MoE: complete.
+- 35B streaming merge and trained-MTP acceptance measurement: complete.
 - Remaining feature item: **blockwise / chunked QSA for 1M**.
-- Immediate enabler: **stream the 35B adapter merge** so trained-MTP
-  speculative acceptance can be measured.
 
 Last verified commits:
 
@@ -71,51 +70,52 @@ Real 35B reference points:
 | seq 64, MTP on | loss 9.0793; 19.7s/step; 29.05 GiB peak VRAM |
 | five MTP steps, one example | 9.0793 → 8.9106 |
 
-## Immediate Enablement: 35B Merge Memory
+## Completed Enabler: 35B Merge Memory
 
-### Problem
+### Implementation
 
-`--eval-checkpoint` rebuilds a host `Qwen4Model`, loads the adapter checkpoint,
-and calls `WriteMerged`. The current `Qwen4Model.Overrides()` materializes a map
-of every replacement before writing:
+- `model/qwen4/overrides.go` now has a streaming override API:
+  - `OverrideFunc(name) (qwen38.Override, bool, error)`
+  - `RewriteGGUFSetFunc` calls it from each tensor's write callback, so only one
+    replacement tensor is live at a time.
+  - the map-based `RewriteGGUFSet` remains for small overrides/tests.
+- `train.Qwen4Model` and `DeviceQwen4Model` expose `TensorOverride(name)`:
+  - non-expert adapters merge directly
+  - routed-expert parents copy and merge one parent at a time
+  - the parent copy buffer is reused across tensors
+- Both `WriteMerged` paths now use the streaming writer.
 
-- non-expert tensors: one merged tensor each
-- routed-expert parents: one full copy of the parent 3D tensor each, with every
-  expert merged into it
+### Validation
 
-For the 35B there are ~120 expert parents, and the host model already holds
-~35 GiB of raw weights (23.6 GiB trunk + 11.5 GiB PLE). The map pushes the
-process past the 55 GiB Go limit on `debby`, and the merge is OOM-killed.
+- Tiny-model merges produce byte-identical tensors to the eager `Overrides()`
+  map, including MTP nextn weights and routed-expert parents.
+- Real 35B merge on `debby`:
+  - `--eval-checkpoint /tmp/qwen4-mtp.gob --out /home/cookiengineer/qwen4-eval.gguf`
+  - completed in 5m58s, output 33 GiB, inspect reports 41 blocks
+- Trained-MTP speculative acceptance on the gold prompt
+  (`--generate 32 --draft-max 4`):
 
-### Plan
+  | model | drafted | accepted | acceptance | time |
+  |---|---:|---:|---:|---:|
+  | base 35B | 42 | 19 | 0.452 | 59.3s |
+  | merged (one MTP step) | 39 | 19 | 0.487 | 56.1s |
 
-1. Add a streaming override API to `model/qwen4/overrides.go`:
-   - `OverrideFunc(name string) (qwen38.Override, bool, error)`
-   - `RewriteGGUFSetFunc(base, override, outPath)` builds `StreamTensor`
-     closures that call the provider **during the write loop**, so only one
-     tensor's replacement data is live at a time.
-   - keep the map-based `RewriteGGUFSet` for small overrides/tests.
-2. Add `TensorOverride(name)` providers:
-   - `train.Qwen4Model` uses its adapter-entry index; non-expert entries merge
-     directly, expert parents copy one parent raw at a time.
-   - `DeviceQwen4Model` uses `AdapterLins()` after `SyncAdapters`.
-3. Change `WriteMerged` on both models to use the streaming path.
-4. If streaming alone still exceeds the limit, add an `AfterWrite(name)` hook
-   and release base raw bytes after each tensor is written (PLE table first).
-5. Tests:
-   - streaming merged bytes equal the map-based `Overrides()` output on the
-     tiny model, including MTP and routed-expert parents
-   - real 35B merge completes on `debby`
-   - merged model speculative decode matches the base greedy sequence; measure
-     MTP acceptance/throughput
+- Merged speculative and plain decoding produced identical greedy token IDs.
+
+### Follow-ups
+
+- Train MTP for more than one step and re-measure; the current numbers only show
+  the measurement path and a small one-step improvement.
+- If merge memory is still tight on a smaller host, add an `AfterWrite` hook to
+  release base raw bytes (PLE table first).
 
 ### Files
 
 - `source/internal/model/qwen4/overrides.go`
 - `source/internal/train/qwen4.go`
 - `source/internal/train/device_qwen4_layer.go`
-- `source/internal/cli/run.go` (`runQwen4EvalCheckpoint`)
-- `source/internal/gguf/stream.go` if the writer needs a lazy callback
+- `source/internal/cli/run.go`
+- `source/internal/model/qwen4/generate.go` (acceptance stats)
 
 ## Remaining Work: Blockwise / Chunked QSA for 1M
 
@@ -251,16 +251,16 @@ ssh debby 'cd ~/qwen-reasoning-trainer && QWEN4_MTP_WEIGHT=0 ./build/qwen-traine
   --dataset datasets/reasoning-hydraone \
   --seq-len 64 --steps 5 --rank 2 --alpha 4 --limit 1 --backend vulkan'
 
-# Merge an adapter checkpoint (currently OOMs; target of the streaming merge)
+# Merge an adapter checkpoint (write to /home: /tmp is small)
 ssh debby 'cd ~/qwen-reasoning-trainer && ./build/qwen-trainer train \
   -m ~/Models/qwen4-35b/Qwen4-35B-A3B-UD-Q4_K_M-merged.gguf \
-  --eval-checkpoint /tmp/qwen4-dev.gob --out /tmp/qwen4-eval.gguf \
+  --eval-checkpoint /tmp/qwen4-dev.gob --out /home/cookiengineer/qwen4-eval.gguf \
   --rank 2 --alpha 4 --backend cpu'
 
-# Real speculative parity (base model)
+# The CLI reports drafted/accepted/acceptance for speculative runs
 ssh debby 'cd ~/qwen-reasoning-trainer && ./build/qwen-trainer run \
-  -m ~/Models/qwen4-35b/Qwen4-35B-A3B-UD-Q4_K_M-merged.gguf \
-  --prompt "The chemical symbol for gold is" --raw --generate 24 \
+  -m /home/cookiengineer/qwen4-eval.gguf \
+  --prompt "The chemical symbol for gold is" --raw --generate 32 \
   --backend vulkan --speculative --draft-max 4'
 ```
 

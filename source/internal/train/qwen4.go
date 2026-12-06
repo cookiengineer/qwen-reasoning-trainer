@@ -67,6 +67,10 @@ type Qwen4Model struct {
 	byW     map[*qwen4.Weight]*qwen4LoraEntry
 	params  []*compute.Tensor
 
+	ovOnce   sync.Once
+	ovIndex  *qwen4OverrideIndex
+	mergeBuf []byte
+
 	// Backend, when set, offloads the frozen base matmuls (including expert
 	// forward/backward) to Vulkan while the autograd graph stays on the host.
 	Backend    compute.Backend
@@ -615,55 +619,106 @@ func (m *Qwen4Model) expert(lw *qwen4.LayerWeights, e int, x *autograd.Value) *a
 // Overrides merges every adapter into its frozen base and returns the tensor
 // replacements keyed by GGUF name. Routed expert views are merged into a copy
 // of the parent 3D tensor, so each expert keeps its original quantization type.
-func (m *Qwen4Model) Overrides() (map[string]qwen38.Override, error) {
-	out := map[string]qwen38.Override{}
-	parents := map[string]*qwen4.Weight{}
-	expertEntries := map[string][]*qwen4LoraEntry{}
-	for _, e := range m.entries {
-		if e.expertW {
-			parents[e.parent] = e.parentW
-			expertEntries[e.parent] = append(expertEntries[e.parent], e)
-			continue
+type qwen4OverrideIndex struct {
+	byName  map[string]*qwen4LoraEntry
+	experts map[string][]*qwen4LoraEntry
+	parents map[string]*qwen4.Weight
+}
+
+func (m *Qwen4Model) overrideIndex() *qwen4OverrideIndex {
+	m.ovOnce.Do(func() {
+		idx := &qwen4OverrideIndex{
+			byName:  make(map[string]*qwen4LoraEntry, len(m.entries)),
+			experts: make(map[string][]*qwen4LoraEntry),
+			parents: make(map[string]*qwen4.Weight),
 		}
+		for _, e := range m.entries {
+			if e.expertW {
+				idx.experts[e.parent] = append(idx.experts[e.parent], e)
+				idx.parents[e.parent] = e.parentW
+				continue
+			}
+			idx.byName[e.name] = e
+		}
+		m.ovIndex = idx
+	})
+	return m.ovIndex
+}
+
+// TensorOverride returns the merged replacement for one GGUF tensor. Expert
+// parents are copied and merged one at a time, so a streaming merge never
+// retains every parent at once.
+func (m *Qwen4Model) TensorOverride(name string) (qwen38.Override, bool, error) {
+	idx := m.overrideIndex()
+	if e, ok := idx.byName[name]; ok {
 		t, raw, err := e.l.MergeToQuant(e.w.Typ, e.w.Raw, e.w.Dims)
 		if err != nil {
-			return nil, err
+			return qwen38.Override{}, false, err
 		}
-		out[e.name] = qwen38.Override{Type: t, Raw: raw}
+		return qwen38.Override{Type: t, Raw: raw}, true, nil
 	}
-	for name, list := range expertEntries {
-		parent := parents[name]
-		if parent == nil {
-			return nil, fmt.Errorf("train: qwen4: missing parent for %s", name)
+	list := idx.experts[name]
+	if len(list) == 0 {
+		return qwen38.Override{}, false, nil
+	}
+	parent := idx.parents[name]
+	if parent == nil {
+		return qwen38.Override{}, false, fmt.Errorf("train: qwen4: missing parent for %s", name)
+	}
+	if cap(m.mergeBuf) < len(parent.Raw) {
+		m.mergeBuf = make([]byte, len(parent.Raw))
+	}
+	raw := m.mergeBuf[:len(parent.Raw)]
+	copy(raw, parent.Raw)
+	size, err := parent.Typ.Size(int64(parent.In()) * int64(parent.Out()))
+	if err != nil {
+		return qwen38.Override{}, false, err
+	}
+	for _, e := range list {
+		off := int64(e.expert) * size
+		if off+size > int64(len(raw)) {
+			return qwen38.Override{}, false, fmt.Errorf("train: qwen4: expert %s offset out of range", e.name)
 		}
-		raw := append([]byte(nil), parent.Raw...)
-		size, err := parent.Typ.Size(int64(parent.In()) * int64(parent.Out()))
+		_, merged, err := e.l.MergeToQuant(e.w.Typ, raw[off:off+size], e.w.Dims)
+		if err != nil {
+			return qwen38.Override{}, false, err
+		}
+		copy(raw[off:off+size], merged)
+	}
+	return qwen38.Override{Type: parent.Typ, Raw: raw}, true, nil
+}
+
+func (m *Qwen4Model) Overrides() (map[string]qwen38.Override, error) {
+	idx := m.overrideIndex()
+	out := make(map[string]qwen38.Override, len(idx.byName)+len(idx.experts))
+	for name := range idx.byName {
+		ov, ok, err := m.TensorOverride(name)
 		if err != nil {
 			return nil, err
 		}
-		for _, e := range list {
-			off := int64(e.expert) * size
-			if off+size > int64(len(raw)) {
-				return nil, fmt.Errorf("train: qwen4: expert %s offset out of range", e.name)
-			}
-			_, merged, err := e.l.MergeToQuant(e.w.Typ, raw[off:off+size], e.w.Dims)
-			if err != nil {
-				return nil, err
-			}
-			copy(raw[off:off+size], merged)
+		if ok {
+			ov.Raw = append([]byte(nil), ov.Raw...)
+			out[name] = ov
 		}
-		out[name] = qwen38.Override{Type: parent.Typ, Raw: raw}
+	}
+	for name := range idx.experts {
+		ov, ok, err := m.TensorOverride(name)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			ov.Raw = append([]byte(nil), ov.Raw...)
+			out[name] = ov
+		}
 	}
 	return out, nil
 }
 
-// WriteMerged streams a merged GGUF from a shard set.
+// WriteMerged streams a merged GGUF from a shard set. The override provider is
+// evaluated per tensor while the writer is streaming, keeping peak memory to
+// one merged expert parent at a time.
 func (m *Qwen4Model) WriteMerged(base *gguf.Set, outPath string) error {
-	ov, err := m.Overrides()
-	if err != nil {
-		return err
-	}
-	return qwen4.RewriteGGUFSet(base, ov, outPath)
+	return qwen4.RewriteGGUFSetFunc(base, m.TensorOverride, outPath)
 }
 
 // Logits returns the forward logits [vocab,T] for a token sequence.

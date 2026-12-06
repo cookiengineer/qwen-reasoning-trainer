@@ -3,6 +3,7 @@ package train
 import (
 	"bytes"
 	"math"
+	"reflect"
 	"testing"
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
@@ -241,5 +242,49 @@ func TestQwen4MTPMerge(t *testing.T) {
 	defer mg.Close()
 	if len(mg.Tensors) != len(g.Tensors) {
 		t.Fatalf("merged tensors %d want %d", len(mg.Tensors), len(g.Tensors))
+	}
+	for name, want := range ov {
+		ti, ok := mg.Tensor(name)
+		if !ok {
+			t.Fatalf("merged tensor %s missing", name)
+		}
+		got, err := mg.ReadTensor(ti)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want.Raw) {
+			t.Fatalf("%s streaming bytes differ from Overrides", name)
+		}
+	}
+}
+
+// TestQwen4MTPSpeculativeStats checks that speculative generation reports draft
+// statistics and still matches plain greedy decoding.
+func TestQwen4MTPSpeculativeStats(t *testing.T) {
+	_, w := tinyQwen4MTPWeights(t)
+	m := qwen4.NewModel(w)
+	prompt := []int32{1, 2, 3}
+	var stats qwen4.SpecStats
+	spec, err := m.Generate(prompt, qwen4.GenerateOptions{
+		MaxTokens: 6, Speculative: true, DraftMax: 3, SpecStats: &stats,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := m.Generate(prompt, qwen4.GenerateOptions{MaxTokens: 6})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(spec, plain) {
+		t.Fatalf("speculative %v != plain %v", spec, plain)
+	}
+	if stats.Rounds == 0 || stats.Drafted == 0 {
+		t.Fatalf("no speculative drafts: %+v", stats)
+	}
+	if stats.Accepted < 0 || stats.Accepted > stats.Drafted {
+		t.Fatalf("accepted %d outside drafted %d", stats.Accepted, stats.Drafted)
+	}
+	if stats.Rate() < 0 || stats.Rate() > 1 {
+		t.Fatalf("acceptance rate %g", stats.Rate())
 	}
 }

@@ -3,6 +3,7 @@ package train
 import (
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
@@ -401,6 +402,9 @@ type DeviceQwen4Model struct {
 	mtp        *DeviceQwen4MTP
 	MTPWeight  float32
 	outW       compute.Buffer
+	ovOnce     sync.Once
+	ovIndex    *qwen4DeviceOverrideIndex
+	mergeBuf   []byte
 	paramArena []compute.Buffer
 	paramRefs  []paramRef
 	gradBanks  [][]compute.Buffer
@@ -1289,58 +1293,110 @@ func (m *DeviceQwen4Model) PushAdapters() error {
 // Overrides merges every adapter into its frozen base and returns GGUF tensor
 // replacements keyed by name. Routed expert views are merged into a copy of
 // their parent 3D tensor.
+type qwen4DeviceOverrideIndex struct {
+	byName  map[string]*devLin
+	experts map[string][]*devLin
+	parents map[string]*qwen38.Weight
+}
+
+func (m *DeviceQwen4Model) overrideIndex() *qwen4DeviceOverrideIndex {
+	m.ovOnce.Do(func() {
+		idx := &qwen4DeviceOverrideIndex{
+			byName:  make(map[string]*devLin),
+			experts: make(map[string][]*devLin),
+			parents: make(map[string]*qwen38.Weight),
+		}
+		for _, l := range m.AdapterLins() {
+			if l.expertW {
+				idx.experts[l.parentName] = append(idx.experts[l.parentName], l)
+				idx.parents[l.parentName] = l.parent
+				continue
+			}
+			idx.byName[l.name] = l
+		}
+		m.ovIndex = idx
+	})
+	return m.ovIndex
+}
+
+// TensorOverride returns the merged replacement for one GGUF tensor. Expert
+// parents are copied and merged one at a time for the streaming writer.
+func (m *DeviceQwen4Model) TensorOverride(name string) (qwen38.Override, bool, error) {
+	idx := m.overrideIndex()
+	if l, ok := idx.byName[name]; ok {
+		t, raw, err := l.lora.MergeToQuant(l.w.Typ, l.w.Raw, l.w.Dims)
+		if err != nil {
+			return qwen38.Override{}, false, err
+		}
+		return qwen38.Override{Type: t, Raw: raw}, true, nil
+	}
+	list := idx.experts[name]
+	if len(list) == 0 {
+		return qwen38.Override{}, false, nil
+	}
+	parent := idx.parents[name]
+	if parent == nil {
+		return qwen38.Override{}, false, fmt.Errorf("train: qwen4: missing parent for %s", name)
+	}
+	if cap(m.mergeBuf) < len(parent.Raw) {
+		m.mergeBuf = make([]byte, len(parent.Raw))
+	}
+	raw := m.mergeBuf[:len(parent.Raw)]
+	copy(raw, parent.Raw)
+	size, err := parent.Typ.Size(int64(parent.In()) * int64(parent.Out()))
+	if err != nil {
+		return qwen38.Override{}, false, err
+	}
+	for _, l := range list {
+		off := int64(l.expert) * size
+		if off+size > int64(len(raw)) {
+			return qwen38.Override{}, false, fmt.Errorf("train: qwen4: expert %s offset out of range", l.name)
+		}
+		_, merged, err := l.lora.MergeToQuant(l.w.Typ, raw[off:off+size], l.w.Dims)
+		if err != nil {
+			return qwen38.Override{}, false, err
+		}
+		copy(raw[off:off+size], merged)
+	}
+	return qwen38.Override{Type: parent.Typ, Raw: raw}, true, nil
+}
+
 func (m *DeviceQwen4Model) Overrides() (map[string]qwen38.Override, error) {
 	if err := m.SyncAdapters(); err != nil {
 		return nil, err
 	}
-	out := map[string]qwen38.Override{}
-	parents := map[string]*qwen38.Weight{}
-	expertLins := map[string][]*devLin{}
-	for _, l := range m.AdapterLins() {
-		if l.expertW {
-			parents[l.parentName] = l.parent
-			expertLins[l.parentName] = append(expertLins[l.parentName], l)
-			continue
-		}
-		t, raw, err := l.lora.MergeToQuant(l.w.Typ, l.w.Raw, l.w.Dims)
+	idx := m.overrideIndex()
+	out := make(map[string]qwen38.Override, len(idx.byName)+len(idx.experts))
+	for name := range idx.byName {
+		ov, ok, err := m.TensorOverride(name)
 		if err != nil {
 			return nil, err
 		}
-		out[l.name] = qwen38.Override{Type: t, Raw: raw}
+		if ok {
+			ov.Raw = append([]byte(nil), ov.Raw...)
+			out[name] = ov
+		}
 	}
-	for name, list := range expertLins {
-		parent := parents[name]
-		if parent == nil {
-			return nil, fmt.Errorf("train: qwen4: missing parent for %s", name)
-		}
-		raw := append([]byte(nil), parent.Raw...)
-		size, err := parent.Typ.Size(int64(parent.In()) * int64(parent.Out()))
+	for name := range idx.experts {
+		ov, ok, err := m.TensorOverride(name)
 		if err != nil {
 			return nil, err
 		}
-		for _, l := range list {
-			off := int64(l.expert) * size
-			if off+size > int64(len(raw)) {
-				return nil, fmt.Errorf("train: qwen4: expert %s offset out of range", l.name)
-			}
-			_, merged, err := l.lora.MergeToQuant(l.w.Typ, raw[off:off+size], l.w.Dims)
-			if err != nil {
-				return nil, err
-			}
-			copy(raw[off:off+size], merged)
+		if ok {
+			ov.Raw = append([]byte(nil), ov.Raw...)
+			out[name] = ov
 		}
-		out[name] = qwen38.Override{Type: parent.Typ, Raw: raw}
 	}
 	return out, nil
 }
 
-// WriteMerged streams a merged GGUF from a shard set.
+// WriteMerged streams a merged GGUF from a shard set without retaining every
+// expert-parent override.
 func (m *DeviceQwen4Model) WriteMerged(base *gguf.Set, outPath string) error {
-	ov, err := m.Overrides()
-	if err != nil {
+	if err := m.SyncAdapters(); err != nil {
 		return err
 	}
-	return qwen4.RewriteGGUFSet(base, ov, outPath)
+	return qwen4.RewriteGGUFSetFunc(base, m.TensorOverride, outPath)
 }
 
 // SaveDeviceState streams the adapters, AdamW moments and step counter to path.

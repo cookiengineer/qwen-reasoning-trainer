@@ -354,4 +354,22 @@ func TestQwen4Merge(t *testing.T) {
 	if len(mg.Tensors) != len(g.Tensors) {
 		t.Fatalf("merged tensors %d want %d", len(mg.Tensors), len(g.Tensors))
 	}
+	// The streaming writer must emit exactly the same bytes as the eager
+	// Overrides map.
+	for name, want := range ov {
+		ti, ok := mg.Tensor(name)
+		if !ok {
+			t.Fatalf("merged tensor %s missing", name)
+		}
+		if ti.Type != want.Type {
+			t.Fatalf("%s type %v want %v", name, ti.Type, want.Type)
+		}
+		got, err := mg.ReadTensor(ti)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want.Raw) {
+			t.Fatalf("%s streaming bytes differ from Overrides (%d vs %d)", name, len(got), len(want.Raw))
+		}
+	}
 }
