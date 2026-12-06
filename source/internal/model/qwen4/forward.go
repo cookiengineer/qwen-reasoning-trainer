@@ -516,7 +516,7 @@ func (m *Model) fullAttn(lw *LayerWeights, h *compute.Tensor, positions []int32,
 	if cfg.Indexed(il) && lw.IndexerQProj != nil && total > cfg.IndexerTopK+cfg.CompressRatio(il)-1 {
 		attn, err = m.qsaAttention(lw, h, positions, st, il, q, kc, vc, nHead, cfg.NHeadKV, hd, T)
 	} else {
-		attn, err = compute.Attention(q, kc, vc, nHead, cfg.NHeadKV, scale, T == total)
+		attn, err = compute.Attention(q, kc, vc, nHead, cfg.NHeadKV, scale, true)
 	}
 	if err != nil {
 		return nil, err

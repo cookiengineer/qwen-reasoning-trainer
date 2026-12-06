@@ -66,6 +66,8 @@ func (m *Model) Generate(prompt []int32, opts GenerateOptions) ([]int32, error) 
 		}
 	}
 	prevNext := lastNextN(res.NextN, n, hc)
+	stMTP := NewState(m.Cfg)
+	rebuildMTP := spec
 	appendStep := func(t int32) error {
 		generated = append(generated, t)
 		pos++
@@ -93,11 +95,14 @@ func (m *Model) Generate(prompt []int32, opts GenerateOptions) ([]int32, error) 
 			}
 			continue
 		}
-		stMTP := NewState(m.Cfg)
-		for _, h := range history {
-			if _, err := m.ForwardMTP(h.tok, hiddenHC(h.prev, n, hc), h.pos, stMTP); err != nil {
-				return nil, err
+		if rebuildMTP {
+			stMTP = NewState(m.Cfg)
+			for _, h := range history {
+				if _, err := m.ForwardMTP(h.tok, hiddenHC(h.prev, n, hc), h.pos, stMTP); err != nil {
+					return nil, err
+				}
 			}
+			rebuildMTP = false
 		}
 		drafts := make([]int32, 0, draftMax)
 		curTok, curPos := next, pos
@@ -114,25 +119,89 @@ func (m *Model) Generate(prompt []int32, opts GenerateOptions) ([]int32, error) 
 			drafts = append(drafts, cand)
 			curTok, curPos, curHidden = cand, curPos+1, mr.NextN
 		}
-		// First provisional token.
-		history = append(history, mtpStep{tok: next, prev: append([]float32(nil), prevNext...), pos: int32(pos)})
-		if err := appendStep(next); err != nil {
-			return nil, err
+		draftTok, draftPos, draftHidden := curTok, curPos, curHidden
+		verify := append([]int32{next}, drafts...)
+		verifyPos := make([]int32, len(verify))
+		for i := range verifyPos {
+			verifyPos[i] = int32(pos + i)
 		}
-		if isEOS(next) || len(generated) >= opts.MaxTokens {
+		verifySt := st.Clone()
+		verifyRes, verr := m.Forward(verify, ForwardOptions{
+			State:         verifySt,
+			Positions:     verifyPos,
+			CaptureHidden: true,
+		})
+		if verr != nil {
+			return nil, verr
+		}
+		accepted := 1
+		for i, d := range drafts {
+			if argmaxColumn(verifyRes.Logits, i, m.Cfg.NVocab) == d {
+				accepted++
+				continue
+			}
 			break
 		}
-		for _, d := range drafts {
-			if argmaxTensor(res.Logits) != d {
-				break
+		stop := false
+		if accepted == len(verify) {
+			st = verifySt
+			if len(drafts) > 0 {
+				if _, merr := m.ForwardMTP(draftTok, draftHidden, int32(draftPos), stMTP); merr != nil {
+					return nil, merr
+				}
+			} else {
+				rebuildMTP = true
 			}
-			history = append(history, mtpStep{tok: d, prev: append([]float32(nil), prevNext...), pos: int32(pos)})
-			if err := appendStep(d); err != nil {
-				return nil, err
+			for i, t := range verify {
+				if len(generated) >= opts.MaxTokens {
+					stop = true
+					break
+				}
+				generated = append(generated, t)
+				prev := prevNext
+				if i > 0 {
+					prev = columnNextN(verifyRes.NextN, n, hc, i-1)
+				}
+				history = append(history, mtpStep{tok: t, prev: append([]float32(nil), prev...), pos: int32(pos + i)})
+				if isEOS(t) {
+					stop = true
+					break
+				}
 			}
-			if isEOS(d) || len(generated) >= opts.MaxTokens {
-				break
+			prevNext = lastNextN(verifyRes.NextN, n, hc)
+			res = verifyRes
+			res.Logits = lastColumn(verifyRes.Logits, m.Cfg.NVocab, len(verify)-1)
+			pos += accepted
+		} else {
+			rebuildMTP = true
+			acceptedTokens := verify[:accepted]
+			for i, t := range acceptedTokens {
+				if len(generated) >= opts.MaxTokens {
+					stop = true
+					break
+				}
+				generated = append(generated, t)
+				history = append(history, mtpStep{tok: t, prev: append([]float32(nil), prevNext...), pos: int32(pos + i)})
+				r, ferr := m.Forward([]int32{t}, ForwardOptions{
+					State:         st,
+					Positions:     []int32{int32(pos + i)},
+					LastTokenOnly: true,
+					CaptureHidden: true,
+				})
+				if ferr != nil {
+					return nil, ferr
+				}
+				res = r
+				prevNext = lastNextN(r.NextN, n, hc)
+				if isEOS(t) {
+					stop = true
+					break
+				}
 			}
+			pos += accepted
+		}
+		if stop {
+			break
 		}
 	}
 	return generated, nil
@@ -147,6 +216,22 @@ func argmaxTensor(t *compute.Tensor) int32 {
 		}
 	}
 	return best
+}
+
+func argmaxColumn(t *compute.Tensor, col, vocab int) int32 {
+	row := t.F32[col*vocab : (col+1)*vocab]
+	var best int32
+	var bestV float32
+	for i, v := range row {
+		if i == 0 || v > bestV {
+			best, bestV = int32(i), v
+		}
+	}
+	return best
+}
+
+func lastColumn(t *compute.Tensor, vocab, col int) *compute.Tensor {
+	return &compute.Tensor{Dims: []int{vocab, 1}, Type: t.Type, F32: t.F32[col*vocab : (col+1)*vocab]}
 }
 
 func lastNextN(t *compute.Tensor, n, hc int) []float32 {

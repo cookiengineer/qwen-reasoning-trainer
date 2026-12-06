@@ -6,6 +6,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute/vulkan"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/gguf"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen4"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/modelcfg"
@@ -30,6 +31,14 @@ func TestQwen4RealBatchSequential(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := qwen4.NewModel(w)
+	if os.Getenv("QWEN4_REAL_BACKEND") != "" {
+		be, err := vulkan.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer be.Close()
+		m.Backend = be
+	}
 	st := qwen4.NewState(m.Cfg)
 	prompt := []int32{760, 11153, 7489, 364, 6414, 369}
 	if _, err := m.Forward(prompt, qwen4.ForwardOptions{State: st, CaptureHidden: true}); err != nil {
@@ -50,12 +59,19 @@ func TestQwen4RealBatchSequential(t *testing.T) {
 		t.Fatal(err)
 	}
 	var a *qwen4.ForwardResult
+	seqArgs := make([]int, len(batch))
 	for i, tok := range batch {
 		a, err = m.Forward([]int32{tok}, qwen4.ForwardOptions{State: st, Positions: []int32{pos + int32(i)}, LastTokenOnly: true})
 		if err != nil {
 			t.Fatal(err)
 		}
-		fmt.Printf("seq after %d: argmax=%d\n", i, argmax32(a.Logits.F32))
+		seqArgs[i] = argmax32(a.Logits.F32)
+		fmt.Printf("seq after %d: argmax=%d\n", i, seqArgs[i])
+	}
+	v := m.Cfg.NVocab
+	for i := range batch {
+		col := b.Logits.F32[i*v : (i+1)*v]
+		fmt.Printf("batch col %d: argmax=%d (seq %d)\n", i, argmax32(col), seqArgs[i])
 	}
 	off := len(b.Logits.F32) - len(a.Logits.F32)
 	var maxErr float64

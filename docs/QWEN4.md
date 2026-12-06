@@ -159,12 +159,12 @@ run path:
 
 The speculative path is available in both `run` and Qwen4 refusal evaluation
 (`evaluate --speculative`). It produces the same greedy token sequence as
-normal decoding. MTP drafts are checked against the live trunk one token at a
-time and the first disagreement ends the round. This correctness-first implementation
-rebuilds the MTP KV from the accepted history each round and does not yet batch
-the verification forward, so it is not faster than plain decoding for short
-runs. Batched verification, rollback/prefix reuse and incremental MTP state
-carry-over are the next optimization step.
+normal decoding. Drafts are verified with a batched causal forward using an
+offset-aware attention mask; accepted rounds reuse the verification state and
+MTP KV, while rejected rounds rebuild from the accepted history. Prefix
+rollback and incremental MTP carry-over are implemented. MTP acceptance is
+still data-dependent, so speculative decoding can be slower than plain
+decoding for some prompts.
 
 ## Verification
 

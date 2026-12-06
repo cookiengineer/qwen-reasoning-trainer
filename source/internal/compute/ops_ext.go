@@ -197,8 +197,10 @@ func Attention(q, k, v *Tensor, nHead, nHeadKV int, scale float32, causal bool) 
 		for i := 0; i < nQ; i++ {
 			qOff := qBase(h, i)
 			maxJ := nKV
-			if causal && nQ == nKV {
-				maxJ = i + 1
+			if causal && nQ <= nKV {
+				// Queries occupy the last nQ positions of the key sequence when
+				// the cache already holds a prefix, so offset the causal mask.
+				maxJ = nKV - nQ + i + 1
 			}
 			max := math.Inf(-1)
 			for j := 0; j < maxJ; j++ {
