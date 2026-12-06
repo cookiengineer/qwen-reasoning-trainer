@@ -12,6 +12,7 @@ Current state:
 Last verified commits:
 
 ```
+a7f47c9 :sparkles: Add device KV cache and chunked QSA pool state
 05d9e89 :sparkles: Add chunked QSA continuation and state snapshots
 9a17867 :zap: Add device QSA selected-attention kernels
 a6c160c :zap: Add device QSA pooling and block selection kernels
@@ -28,7 +29,7 @@ f525f82 :zap: Fix cached causal attention and batch speculative verification
 03c0a40 :zap: Stage Qwen4 gradients per accumulation microstep
 ```
 
-`make check` on `debby` is green at `05d9e89`.
+`make check` on `debby` is green at `a7f47c9`.
 
 ## Working Rules
 
