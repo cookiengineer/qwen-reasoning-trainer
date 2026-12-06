@@ -185,7 +185,9 @@ instead of allocating full-cache dK/dV; prefix K/V gradients are truncated at
 the chunk boundary. Chunked QSA requires `QWEN4_QSA_DEVICE=1` and device
 scatter, and `SetChunkCapacity` must cover the full sequence. Device chunk
 snapshot serialization, device-side selection packing and the parallel 1M
-top-k remain.
+top-k remain. Chunks should stay the same size (the final chunk may be smaller);
+a larger chunk reallocates the resident score/query buffers and resets the
+prefix state.
 
 ### MTP / speculative decoding
 

@@ -12,6 +12,7 @@ Current state:
 Last verified commits:
 
 ```
+c5970a3 :zap: Add truncation-aware chunked attention backward
 a7f47c9 :sparkles: Add device KV cache and chunked QSA pool state
 05d9e89 :sparkles: Add chunked QSA continuation and state snapshots
 9a17867 :zap: Add device QSA selected-attention kernels
@@ -29,7 +30,7 @@ f525f82 :zap: Fix cached causal attention and batch speculative verification
 03c0a40 :zap: Stage Qwen4 gradients per accumulation microstep
 ```
 
-`make check` on `debby` is green at `a7f47c9`.
+`make check` on `debby` is green at `c5970a3`.
 
 ## Working Rules
 
@@ -367,6 +368,11 @@ ssh debby 'cd ~/qwen-reasoning-trainer && ./build/qwen-trainer run \
 - The selected-attention kernel handles at most 2304 keys per query. Longer
   selections fall back to the host loop. Vulkan scatter needs
   VK_EXT_shader_atomic_float; without it the backward falls back to host.
+  Chunked QSA cannot use these host fallbacks and errors instead.
+- Chunked attention keeps the pool/state across a sequence. Keep chunks the same
+  size (the final chunk may be smaller); a larger chunk reallocates the QSA
+  score/query buffers and resets the prefix state. Prefix K/V gradients are
+  truncated at the chunk boundary.
 - `QWEN4_MOE_QUANT` and `QWEN4_TRACE_MOE` are debugging aids.
 - Grouped-expert adapters are pinned to `DeviceMoE` arenas; do not copy them
   into the global adapter arenas or the grouped kernels will use stale values.
