@@ -384,7 +384,48 @@ func (b *Backend) QSAScatter(selIdx, selOff, dKSel, dVSel, dK, dV compute.Buffer
 	}
 	total := uint32(cfg.TotalSel * row)
 	return b.dispatch1D("qsa_scatter", []*buffer{ib, dksb, dvsb, dkb, dvb}, total, func(base uint32) []byte {
-		return push(uint32(cfg.HeadDim), uint32(cfg.NHeadKV), uint32(cfg.TotalSel), base)
+		return push(uint32(cfg.HeadDim), uint32(cfg.NHeadKV), uint32(cfg.TotalSel), 0, uint32(kvLen), base)
+	})
+}
+
+// QSAScatterChunk implements compute.Qwen4QSABackend. It drops selected
+// tokens that belong to the cache prefix and scatters chunk-local tokens.
+func (b *Backend) QSAScatterChunk(selIdx, selOff, dKSel, dVSel, dK, dV compute.Buffer, cfg compute.Qwen4QSAConfig, tokenBase int) error {
+	if err := qsaAttnCheck(cfg); err != nil {
+		return err
+	}
+	if !b.caps.Float32Atomics {
+		return fmt.Errorf("vulkan: QSA scatter needs VK_EXT_shader_atomic_float")
+	}
+	ib, err := asBuffer(selIdx)
+	if err != nil {
+		return err
+	}
+	dksb, err := asBuffer(dKSel)
+	if err != nil {
+		return err
+	}
+	dvsb, err := asBuffer(dVSel)
+	if err != nil {
+		return err
+	}
+	dkb, err := asBuffer(dK)
+	if err != nil {
+		return err
+	}
+	dvb, err := asBuffer(dV)
+	if err != nil {
+		return err
+	}
+	row := cfg.HeadDim * cfg.NHeadKV
+	if tokenBase < 0 || ib.NumElements() < cfg.TotalSel ||
+		dksb.NumElements() < row*cfg.TotalSel || dvsb.NumElements() < row*cfg.TotalSel ||
+		dkb.NumElements() < row*cfg.SeqLen || dvb.NumElements() < row*cfg.SeqLen {
+		return compute.ErrShape
+	}
+	total := uint32(cfg.TotalSel * row)
+	return b.dispatch1D("qsa_scatter", []*buffer{ib, dksb, dvsb, dkb, dvb}, total, func(base uint32) []byte {
+		return push(uint32(cfg.HeadDim), uint32(cfg.NHeadKV), uint32(cfg.TotalSel), uint32(tokenBase), uint32(cfg.SeqLen), base)
 	})
 }
 

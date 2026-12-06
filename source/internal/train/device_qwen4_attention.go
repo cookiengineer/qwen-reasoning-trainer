@@ -177,6 +177,7 @@ type qwen4AttentionCtx struct {
 	qsaTotal, qsaMaxSel                                              int
 	qsaDevice                                                        bool
 	kAttn, vAttn                                                     compute.Buffer
+	kvPrefix                                                         int
 }
 
 type qwen4AttentionGrads struct {
@@ -189,6 +190,7 @@ func (d *DeviceQwen4Attention) Forward(x compute.Buffer, positions []int32) (*qw
 	cfg := d.cfg
 	hd := cfg.HeadDim
 	T := x.Dims()[1]
+	d.qsaSeqLen = T
 	ctx := &qwen4AttentionCtx{x: x}
 	var err error
 	if ctx.qg, ctx.uQ, err = d.q.forward(x); err != nil {
@@ -231,6 +233,7 @@ func (d *DeviceQwen4Attention) Forward(x compute.Buffer, positions []int32) (*qw
 	}
 	if d.chunked {
 		prefix := int(positions[0])
+		ctx.kvPrefix = prefix
 		if prefix == 0 {
 			d.ResetChunk()
 		}
@@ -302,9 +305,6 @@ func (d *DeviceQwen4Attention) Forward(x compute.Buffer, positions []int32) (*qw
 }
 
 func (d *DeviceQwen4Attention) Backward(ctx *qwen4AttentionCtx, dY compute.Buffer, positions []int32) (*qwen4AttentionGrads, error) {
-	if d.chunked {
-		return nil, fmt.Errorf("train: chunked attention backward is not implemented")
-	}
 	be := d.be
 	cfg := d.cfg
 	hd := cfg.HeadDim
@@ -336,6 +336,8 @@ func (d *DeviceQwen4Attention) Backward(ctx *qwen4AttentionCtx, dY compute.Buffe
 	var dQR, dKR, dV compute.Buffer
 	if ctx.qsaSel != nil {
 		dQR, dKR, dV, err = d.qsaBackward(ctx, dAttn0)
+	} else if d.chunked {
+		dQR, dKR, dV, err = d.denseBackwardChunked(ctx, dAttn0)
 	} else {
 		dQR, dKR, dV, err = be.AttentionBackward(ctx.qR, ctx.kR, ctx.vn, dAttn0, cfg.NHead, cfg.NHeadKV, d.scale, true)
 	}
@@ -426,4 +428,59 @@ func (d *DeviceQwen4Attention) Free() {
 	d.qsa.release(d.be)
 	d.releaseKV()
 	d.be = nil
+}
+
+// chunkColumns extracts the current chunk's columns from a full-cache gradient.
+// When the chunk covers the whole cache the input is returned unchanged.
+func chunkColumns(be compute.Backend, full compute.Buffer, prefix, T, hd, nKV int) (compute.Buffer, error) {
+	dims := full.Dims()
+	if len(dims) != 3 {
+		return nil, fmt.Errorf("train: chunk gradient has %d dims", len(dims))
+	}
+	kvLen := dims[2]
+	if prefix == 0 && kvLen == T {
+		return full, nil
+	}
+	view, err := be.Reshape(full, []int{hd * nKV, kvLen})
+	if err != nil {
+		return nil, err
+	}
+	idx := make([]int32, T)
+	for i := range idx {
+		idx[i] = int32(prefix + i)
+	}
+	got, err := be.GetRows(view, idx)
+	if err != nil {
+		return nil, err
+	}
+	be.Free(full)
+	return be.Reshape(got, []int{hd, nKV, T})
+}
+
+// denseBackwardChunked backpropagates dense attention through the persistent
+// cache and returns gradients for the current chunk's Q/K/V only. Prefix K/V
+// gradients are intentionally truncated at the chunk boundary.
+func (d *DeviceQwen4Attention) denseBackwardChunked(ctx *qwen4AttentionCtx, dAttn0 compute.Buffer) (compute.Buffer, compute.Buffer, compute.Buffer, error) {
+	be := d.be
+	cfg := d.cfg
+	T := d.qsaSeqLen
+	hd, nKV := cfg.HeadDim, cfg.NHeadKV
+	if cb, ok := be.(compute.Qwen4ChunkAttnBackend); ok {
+		return cb.AttentionBackwardChunk(ctx.qR, ctx.kAttn, ctx.vAttn, dAttn0, cfg.NHead, nKV, d.scale)
+	}
+	// Fallback for backends without the chunk-aware kernel: run the full
+	// backward and keep only the chunk's K/V columns.
+	dQ, dKFull, dVFull, err := be.AttentionBackward(ctx.qR, ctx.kAttn, ctx.vAttn, dAttn0, cfg.NHead, nKV, d.scale, true)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	dK, err := chunkColumns(be, dKFull, ctx.kvPrefix, T, hd, nKV)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	dV, err := chunkColumns(be, dVFull, ctx.kvPrefix, T, hd, nKV)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return dQ, dK, dV, nil
 }

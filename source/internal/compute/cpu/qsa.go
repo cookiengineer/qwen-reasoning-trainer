@@ -517,6 +517,62 @@ func (b *Backend) QSAScatter(selIdx, selOff, dKSel, dVSel, dK, dV compute.Buffer
 	return nil
 }
 
+// QSAScatterChunk implements compute.Qwen4QSABackend. It drops selected
+// tokens that belong to the cache prefix and scatters the chunk-local tokens.
+func (b *Backend) QSAScatterChunk(selIdx, selOff, dKSel, dVSel, dK, dV compute.Buffer, cfg compute.Qwen4QSAConfig, tokenBase int) error {
+	if err := qsaAttnCheck(cfg); err != nil {
+		return err
+	}
+	ti, err := tensor(selIdx)
+	if err != nil {
+		return err
+	}
+	to, err := tensor(selOff)
+	if err != nil {
+		return err
+	}
+	tdks, err := tensor(dKSel)
+	if err != nil {
+		return err
+	}
+	tdvs, err := tensor(dVSel)
+	if err != nil {
+		return err
+	}
+	tdk, err := tensor(dK)
+	if err != nil {
+		return err
+	}
+	tdv, err := tensor(dV)
+	if err != nil {
+		return err
+	}
+	row := cfg.HeadDim * cfg.NHeadKV
+	if tokenBase < 0 || len(ti.F32) < cfg.TotalSel || len(to.F32) < cfg.SeqLen+1 ||
+		len(tdks.F32) < row*cfg.TotalSel || len(tdvs.F32) < row*cfg.TotalSel ||
+		len(tdk.F32) < row*cfg.SeqLen || len(tdv.F32) < row*cfg.SeqLen {
+		return compute.ErrShape
+	}
+	for i := 0; i < cfg.SeqLen; i++ {
+		start, end := int(to.F32[i]), int(to.F32[i+1])
+		if start < 0 || end < start || end > cfg.TotalSel {
+			return compute.ErrShape
+		}
+		for j := start; j < end; j++ {
+			tok := int(ti.F32[j])
+			if tok < tokenBase || tok >= tokenBase+cfg.SeqLen {
+				continue
+			}
+			local := tok - tokenBase
+			for e := 0; e < row; e++ {
+				tdk.F32[local*row+e] += tdks.F32[j*row+e]
+				tdv.F32[local*row+e] += tdvs.F32[j*row+e]
+			}
+		}
+	}
+	return nil
+}
+
 // KVAppend implements compute.Qwen4KVBackend.
 func (b *Backend) KVAppend(dst, src compute.Buffer, hd, nKV, prefix, chunk int) error {
 	td, err := tensor(dst)

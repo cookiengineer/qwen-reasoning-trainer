@@ -61,8 +61,8 @@ void main() {
     uint lane = gl_LocalInvocationID.x;
 
     uint maxJ = p.nKV;
-    if (p.causal == 1u && p.nQ == p.nKV) {
-        maxJ = i + 1u;
+    if (p.causal == 1u && p.nQ <= p.nKV) {
+        maxJ = p.nKV - p.nQ + i + 1u;
     }
     if (maxJ > TILE) {
         return;

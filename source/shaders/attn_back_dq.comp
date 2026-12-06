@@ -8,7 +8,7 @@
 // stats[0*N + h*nQ+i] = m, stats[1*N + ...] = l, stats[2*N + ...] = pd, N = nHead*nQ.
 //
 // Matches compute.Attention / autograd.AttentionBackward: GQA (nHead query heads
-// share nHeadKV KV heads) and causal masking when causal && nQ == nKV.
+// share nHeadKV KV heads) and causal masking when causal && nQ <= nKV (queries are the last nQ positions).
 
 layout(local_size_x = 1) in;
 
@@ -27,6 +27,7 @@ layout(push_constant) uniform P {
     uint  nHeadKV;
     uint  causal;
     float scale;
+    uint  base;
 } p;
 
 float qdotk(uint h, uint kv, uint i, uint j) {
@@ -50,7 +51,7 @@ float dOutDotV(uint h, uint kv, uint i, uint j) {
 }
 
 void main() {
-    uint gid = gl_GlobalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x + p.base;
     uint n = p.nHead * p.nQ;
     if (gid >= n) {
         return;
@@ -61,8 +62,8 @@ void main() {
     uint kv = h / group;
 
     uint maxJ = p.nKV;
-    if (p.causal == 1u && p.nQ == p.nKV) {
-        maxJ = i + 1u;
+    if (p.causal == 1u && p.nQ <= p.nKV) {
+        maxJ = p.nKV - p.nQ + i + 1u;
     }
 
     float m = -1e30;

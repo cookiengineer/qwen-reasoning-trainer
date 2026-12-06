@@ -84,6 +84,9 @@ func (d *DeviceQwen4Attention) qsaForward(ctx *qwen4AttentionCtx, positions []in
 			return out, sel, nil
 		}
 	}
+	if d.chunked {
+		return nil, nil, fmt.Errorf("train: chunked QSA selection exceeds the device attention limit")
+	}
 	host := compute.NewF32(hd, cfg.NHead, T)
 	qView, err := be.Reshape(ctx.qR, []int{hd * cfg.NHead, T})
 	if err != nil {
@@ -153,6 +156,9 @@ func (d *DeviceQwen4Attention) qsaBackward(ctx *qwen4AttentionCtx, dOut compute.
 				return d.qsaDeviceBackward(ctx, qbe, dOut)
 			}
 		}
+	}
+	if d.chunked {
+		return nil, nil, nil, fmt.Errorf("train: chunked QSA backward requires device scatter")
 	}
 	dHost, err := be.Download(dOut)
 	if err != nil {
@@ -532,31 +538,60 @@ func (d *DeviceQwen4Attention) qsaDeviceBackward(ctx *qwen4AttentionCtx, qbe com
 		d.be.Free(dVSel)
 		return nil, nil, nil, err
 	}
-	dK, err := d.be.Upload(compute.NewF32(hd, nKV, T))
+	outLen := kvLen
+	if d.chunked {
+		outLen = T
+	}
+	dKOut, err := d.be.Upload(compute.NewF32(hd, nKV, outLen))
 	if err != nil {
 		d.be.Free(dQ)
 		d.be.Free(dKSel)
 		d.be.Free(dVSel)
 		return nil, nil, nil, err
 	}
-	dV, err := d.be.Upload(compute.NewF32(hd, nKV, T))
+	dVOut, err := d.be.Upload(compute.NewF32(hd, nKV, outLen))
 	if err != nil {
 		d.be.Free(dQ)
 		d.be.Free(dKSel)
 		d.be.Free(dVSel)
-		d.be.Free(dK)
+		d.be.Free(dKOut)
 		return nil, nil, nil, err
 	}
-	if err := qbe.QSAScatter(ctx.qsaSelIdx, ctx.qsaSelOff, dKSel, dVSel, dK, dV, qc); err != nil {
+	if d.chunked {
+		if err := qbe.QSAScatterChunk(ctx.qsaSelIdx, ctx.qsaSelOff, dKSel, dVSel, dKOut, dVOut, qc, ctx.kvPrefix); err != nil {
+			d.be.Free(dQ)
+			d.be.Free(dKSel)
+			d.be.Free(dVSel)
+			d.be.Free(dKOut)
+			d.be.Free(dVOut)
+			return nil, nil, nil, err
+		}
+		d.be.Free(dKSel)
+		d.be.Free(dVSel)
+		return dQ, dKOut, dVOut, nil
+	}
+	if err := qbe.QSAScatter(ctx.qsaSelIdx, ctx.qsaSelOff, dKSel, dVSel, dKOut, dVOut, qc); err != nil {
 		d.be.Free(dQ)
 		d.be.Free(dKSel)
 		d.be.Free(dVSel)
-		d.be.Free(dK)
-		d.be.Free(dV)
+		d.be.Free(dKOut)
+		d.be.Free(dVOut)
 		return nil, nil, nil, err
 	}
 	d.be.Free(dKSel)
 	d.be.Free(dVSel)
+	dK, err := chunkColumns(d.be, dKOut, ctx.kvPrefix, T, hd, nKV)
+	if err != nil {
+		d.be.Free(dQ)
+		d.be.Free(dVOut)
+		return nil, nil, nil, err
+	}
+	dV, err := chunkColumns(d.be, dVOut, ctx.kvPrefix, T, hd, nKV)
+	if err != nil {
+		d.be.Free(dQ)
+		d.be.Free(dK)
+		return nil, nil, nil, err
+	}
 	return dQ, dK, dV, nil
 }
 

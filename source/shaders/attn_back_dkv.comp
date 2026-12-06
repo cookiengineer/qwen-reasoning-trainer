@@ -25,10 +25,11 @@ layout(push_constant) uniform P {
     uint  nHeadKV;
     uint  causal;
     float scale;
+    uint  base;
 } p;
 
 void main() {
-    uint gid = gl_GlobalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x + p.base;
     if (gid >= p.nHeadKV * p.nKV || p.hd > MAX_HD) {
         return;
     }
@@ -49,8 +50,8 @@ void main() {
         uint h = kv * group + hi;
         for (uint i = 0u; i < p.nQ; i++) {
             uint maxJ = p.nKV;
-            if (p.causal == 1u && p.nQ == p.nKV) {
-                maxJ = i + 1u;
+            if (p.causal == 1u && p.nQ <= p.nKV) {
+                maxJ = p.nKV - p.nQ + i + 1u;
             }
             if (j >= maxJ) {
                 continue;

@@ -27,9 +27,11 @@ func AttentionBackward(q, k, v, dOut *compute.Tensor, nHead, nHeadKV int, scale 
 		kv := h / group
 		for i := 0; i < nQ; i++ {
 			qOff := (i*nHead + h) * headDim
+			// When queries occupy the last nQ positions of a longer key
+			// sequence, offset the causal mask (matches compute.Attention).
 			maxJ := nKV
-			if causal && nQ == nKV {
-				maxJ = i + 1
+			if causal && nQ <= nKV {
+				maxJ = nKV - nQ + i + 1
 			}
 
 			// Recompute the attention probabilities.

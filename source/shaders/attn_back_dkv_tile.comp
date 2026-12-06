@@ -37,8 +37,10 @@ void main() {
     uint kv = gid / p.nKV;
     uint group = p.nHead / p.nHeadKV;
     uint strideQ = p.nHead * p.nQ;
-    uint mask = (p.causal == 1u && p.nQ == p.nKV) ? 1u : 0u;
-    uint iStart = (mask == 1u) ? j : 0u;
+    // Query i sees key j when j < nKV - nQ + i + 1.
+    uint mask = (p.causal == 1u && p.nQ <= p.nKV) ? 1u : 0u;
+    uint offset = p.nKV - p.nQ;
+    uint iStart = (mask == 1u && j > offset) ? j - offset : 0u;
     uint lane = gl_LocalInvocationID.x;
 
     float accK[4];

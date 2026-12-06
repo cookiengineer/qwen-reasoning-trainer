@@ -193,7 +193,7 @@ Phase 4 (host/reference continuation) is complete:
 - host prefix+suffix forward matches a full pass, including QSA pooling,
   PLE/GDN state and the KV cache
 
-Phase 4 device chunking is complete for forward attention:
+Phase 4 device chunking is complete for forward and backward attention:
 
 - `Qwen4KVBackend.KVAppend` plus the `kv_append_f32` kernel
 - `QSAPoolChunk` plus the `qsa_pool_chunk` kernel carry a raw partial group and
@@ -202,8 +202,14 @@ Phase 4 device chunking is complete for forward attention:
   `SetChunkCapacity` and `ResetChunk`
 - chunked dense and QSA attention both match a full-sequence pass on CPU and
   Vulkan, including a prefix that ends mid-compression-group
-- chunked QSA requires `QWEN4_QSA_DEVICE=1`; chunked backward is not implemented
-  yet (training still uses full sequences)
+- `Qwen4ChunkAttnBackend.AttentionBackwardChunk` plus
+  `attn_back_dkv_chunk` compute dQ over the full cache but materialise dK/dV
+  only for the query chunk; the dense fallback keeps the full-backward path
+- `QSAScatterChunk` plus the extended `qsa_scatter` kernel truncate prefix
+  contributions and scatter into a chunk-sized gradient buffer
+- prefix K/V gradients are truncated at the chunk boundary (no full-cache
+  gradient buffers), so chunked training is BPTT-truncated
+- chunked QSA requires `QWEN4_QSA_DEVICE=1` and device scatter
 - `SetChunkCapacity` must cover the full sequence; growing it would reallocate
   the QSA pool and lose the prefix state
 
@@ -262,9 +268,9 @@ selection packing and the two-level hierarchy.
 3. **[DONE, bring-up]** `qsa_gather`, `qsa_attn`, `qsa_attn_back`,
    `qsa_scatter`; gradient checks. MAXSEL is 2304; the selection packing is
    still host-side.
-4. **[DONE, forward]** Host chunked continuation, QSA snapshot/restore, device
-   KV cache and raw-prefix pool state. Chunked backward and device chunk
-   snapshot serialization remain.
+4. **[DONE]** Host chunked continuation, QSA snapshot/restore, device KV cache,
+   raw-prefix pool state and truncation-aware chunked backward. Device chunk
+   snapshot serialization remains.
 5. Scaling checks at 8k, 32k, 128k, then the 1M acceptance run.
 
 ### Tests

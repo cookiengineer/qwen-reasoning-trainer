@@ -172,7 +172,7 @@ func L2Norm(x *Tensor, eps float32) *Tensor {
 
 // Attention computes scaled dot-product attention with grouped-query support.
 // q has Dims [headDim, nHead, nQ], k and v have [headDim, nHeadKV, nKV]. scale
-// is applied to the logits before softmax. When causal is true and nQ == nKV,
+// is applied to the logits before softmax. When causal is true and nQ <= nKV,
 // query token i attends only to key token j <= i. When nQ != nKV (incremental
 // decode against a cache) every query attends to every key. The result has
 // Dims [headDim, nHead, nQ].

@@ -422,3 +422,155 @@ func TestDeviceQwen4AttentionChunkedDense(t *testing.T) {
 		})
 	}
 }
+
+func TestDeviceQwen4AttentionChunkedBackward(t *testing.T) {
+	cases := []struct {
+		name  string
+		T     int
+		split int
+		qsa   bool
+	}{
+		{name: "dense", T: 5, split: 2},
+		{name: "qsa", T: 12, split: 7, qsa: true},
+	}
+	backends := []struct {
+		name string
+		open func() (compute.Backend, error)
+	}{
+		{"cpu", func() (compute.Backend, error) { return cpu.New(), nil }},
+		{"vulkan", func() (compute.Backend, error) { return vulkan.New() }},
+	}
+	for _, tc := range cases {
+		for _, bc := range backends {
+			t.Run(tc.name+"/"+bc.name, func(t *testing.T) {
+				if tc.qsa {
+					t.Setenv("QWEN4_QSA_DEVICE", "1")
+				}
+				be, err := bc.open()
+				if err != nil {
+					t.Skipf("%s unavailable: %v", bc.name, err)
+				}
+				defer be.Close()
+				testDeviceQwen4ChunkedBackward(t, be, tc.T, tc.split)
+			})
+		}
+	}
+}
+
+func testDeviceQwen4ChunkedBackward(t *testing.T, be compute.Backend, T, split int) {
+	cfg, w := tinyQwen4Weights(t)
+	lw := &w.Layers[1]
+	n := cfg.NEmbd
+	x := compute.NewF32(n, T)
+	for i := range x.F32 {
+		x.F32[i] = float32(i%7)*0.1 - 0.3
+	}
+	positions := make([]int32, T)
+	for i := range positions {
+		positions[i] = int32(i)
+	}
+	lo := Qwen4LoRA()
+	lo.Rank = 2
+	lo.Alpha = 4
+	full, err := NewDeviceQwen4Attention(be, cfg, lw, 1, lo, 9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer full.Free()
+	chunk, err := NewDeviceQwen4Attention(be, cfg, lw, 1, lo, 9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chunk.Free()
+	chunk.SetChunked(true)
+	if err := chunk.SetChunkCapacity(T); err != nil {
+		t.Fatal(err)
+	}
+
+	dYFull := compute.NewF32(n, T)
+	for tok := split; tok < T; tok++ {
+		for d := 0; d < n; d++ {
+			dYFull.F32[d+tok*n] = float32((d+tok)%5)*0.2 - 0.3
+		}
+	}
+	fctx, err := full.Forward(upTensor(t, be, x), positions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gFull, err := full.Backward(fctx, upTensor(t, be, dYFull), positions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dxFull, err := be.Download(gFull.DX)
+	full.releaseCtx(fctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pre := &compute.Tensor{Dims: []int{n, split}, F32: x.F32[:split*n]}
+	suf := &compute.Tensor{Dims: []int{n, T - split}, F32: x.F32[split*n:]}
+	pctx, err := chunk.Forward(upTensor(t, be, pre), positions[:split])
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk.releaseCtx(pctx)
+	sctx, err := chunk.Forward(upTensor(t, be, suf), positions[split:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	dYChunk := &compute.Tensor{Dims: []int{n, T - split}, F32: append([]float32(nil), dYFull.F32[split*n:]...)}
+	gChunk, err := chunk.Backward(sctx, upTensor(t, be, dYChunk), positions[split:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	dxChunk, err := be.Download(gChunk.DX)
+	chunk.releaseCtx(sctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for d := 0; d < n; d++ {
+		for tok := 0; tok < T-split; tok++ {
+			want := dxFull.F32[d+(split+tok)*n]
+			got := dxChunk.F32[d+tok*n]
+			if math.Abs(float64(got-want)) > 3e-2*math.Max(1, math.Abs(float64(want))) {
+				t.Fatalf("dX suffix [%d,%d]: chunked %g full %g", d, tok, got, want)
+			}
+		}
+	}
+
+	// Finite difference of the selected output against the chunked dX.
+	obj := func(v []float32) float64 {
+		xx := &compute.Tensor{Dims: []int{n, T}, F32: v}
+		c, err := full.Forward(upTensor(t, be, xx), positions)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer full.releaseCtx(c)
+		o, err := be.Download(c.o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sum float64
+		for i := range o.F32 {
+			sum += float64(o.F32[i]) * float64(dYFull.F32[i])
+		}
+		return sum
+	}
+	base := append([]float32(nil), x.F32...)
+	eps := float32(1e-3)
+	for d := 0; d < n; d++ {
+		for tok := 0; tok < T-split; tok++ {
+			idx := d + (split+tok)*n
+			v := append([]float32(nil), base...)
+			v[idx] += eps
+			fp := obj(v)
+			v[idx] = base[idx] - eps
+			fm := obj(v)
+			num := (fp - fm) / (2 * float64(eps))
+			got := float64(dxChunk.F32[d+tok*n])
+			if math.Abs(num-got) > 5e-2*math.Max(1, math.Abs(num)) {
+				t.Fatalf("finite diff [%d,%d]: analytic %g numeric %g", d, tok, got, num)
+			}
+		}
+	}
+}

@@ -385,6 +385,13 @@ type Qwen4QSAConfig struct {
 	KVCacheLen int
 }
 
+// Qwen4ChunkAttnBackend computes attention gradients for a query chunk that
+// causally attends to a longer F32 KV cache. dK/dV cover only the chunk (the
+// last nQ cache positions); prefix K/V gradients are truncated.
+type Qwen4ChunkAttnBackend interface {
+	AttentionBackwardChunk(q, k, v, dOut Buffer, nHead, nHeadKV int, scale float32) (dQ, dK, dV Buffer, err error)
+}
+
 // Qwen4KVBackend appends a chunk of F32 K/V rows into a persistent cache.
 type Qwen4KVBackend interface {
 	// KVAppend copies src [HeadDim,NHeadKV,chunk] into dst
@@ -426,4 +433,8 @@ type Qwen4QSABackend interface {
 	// QSAScatter adds dKSel/dVSel into dK/dV [HeadDim,NHeadKV,SeqLen] at the
 	// selected token positions. dK/dV must be zeroed by the caller.
 	QSAScatter(selIdx, selOff, dKSel, dVSel, dK, dV Buffer, cfg Qwen4QSAConfig) error
+	// QSAScatterChunk is the chunked variant: selected tokens below tokenBase
+	// are ignored (their gradients are truncated) and the rest are scattered
+	// into dK/dV [HeadDim,NHeadKV,SeqLen] at token-tokenBase.
+	QSAScatterChunk(selIdx, selOff, dKSel, dVSel, dK, dV Buffer, cfg Qwen4QSAConfig, tokenBase int) error
 }

@@ -177,9 +177,15 @@ Host inference supports prefix+suffix continuation and `QSAState`
 snapshot/restore. The device attention has a persistent F32 KV cache
 (`SetChunked`, `SetChunkCapacity`, `ResetChunk`) and a raw-prefix QSA pool
 state; chunked dense and QSA forward match a full pass on CPU and Vulkan.
-Chunked QSA requires `QWEN4_QSA_DEVICE=1`, chunked backward is not implemented,
-and `SetChunkCapacity` must cover the full sequence. Device chunk snapshot
-serialization, device-side selection packing and the parallel 1M top-k remain.
+
+Chunked backward is truncation-aware: `AttentionBackwardChunk` computes dQ
+against the full cache but dK/dV only for the query chunk, and
+`QSAScatterChunk` drops prefix slots. This keeps gradient buffers chunk-sized
+instead of allocating full-cache dK/dV; prefix K/V gradients are truncated at
+the chunk boundary. Chunked QSA requires `QWEN4_QSA_DEVICE=1` and device
+scatter, and `SetChunkCapacity` must cover the full sequence. Device chunk
+snapshot serialization, device-side selection packing and the parallel 1M
+top-k remain.
 
 ### MTP / speculative decoding
 

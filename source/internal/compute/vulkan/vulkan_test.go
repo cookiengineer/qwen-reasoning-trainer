@@ -1153,6 +1153,20 @@ func TestVulkanAttentionBackward(t *testing.T) {
 	compare(t, "attn_back dK noncausal", vk2, ck2)
 	compare(t, "attn_back dV noncausal", vv2, cv2)
 
+	// Causal with a KV-cache prefix: queries occupy the last nQ of nKV keys.
+	cq3, ck3, cv3 := run(c, 2, 2, 1, 2, 4, true)
+	vq3, vk3, vv3 := run(v, 2, 2, 1, 2, 4, true)
+	compare(t, "attn_back dQ causal offset", vq3, cq3)
+	compare(t, "attn_back dK causal offset", vk3, ck3)
+	compare(t, "attn_back dV causal offset", vv3, cv3)
+
+	// Same case on the non-tiled shaders (nKV above the 1024-key tile).
+	cq4, ck4, cv4 := run(c, 2, 2, 1, 2, 1030, true)
+	vq4, vk4, vv4 := run(v, 2, 2, 1, 2, 1030, true)
+	compare(t, "attn_back dQ causal offset naive", vq4, cq4)
+	compare(t, "attn_back dK causal offset naive", vk4, ck4)
+	compare(t, "attn_back dV causal offset naive", vv4, cv4)
+
 	// Independent oracle: autograd.AttentionBackward on the same causal inputs
 	// (seeds match the first run above).
 	q := autograd.Random(50, 1.0, 3, 2, 3)
@@ -1163,6 +1177,17 @@ func TestVulkanAttentionBackward(t *testing.T) {
 	if maxAbsDiffLocal(vq, hdq.F32) > 1e-4 || maxAbsDiffLocal(vk, hdk.F32) > 1e-4 || maxAbsDiffLocal(vv, hdv.F32) > 1e-4 {
 		t.Fatalf("device attention backward disagrees with autograd oracle: dQ %g dK %g dV %g",
 			maxAbsDiffLocal(vq, hdq.F32), maxAbsDiffLocal(vk, hdk.F32), maxAbsDiffLocal(vv, hdv.F32))
+	}
+
+	// Offset-causal oracle (same seeds as the nQ=2, nKV=4 case above).
+	oq := autograd.Random(50, 1.0, 2, 2, 2)
+	ok := autograd.Random(51, 1.0, 2, 1, 4)
+	ov := autograd.Random(52, 1.0, 2, 1, 4)
+	od := autograd.Random(53, 1.0, 2, 2, 2)
+	hoq, hok, hov := autograd.AttentionBackward(oq, ok, ov, od, 2, 1, scale, true)
+	if maxAbsDiffLocal(vq3, hoq.F32) > 1e-4 || maxAbsDiffLocal(vk3, hok.F32) > 1e-4 || maxAbsDiffLocal(vv3, hov.F32) > 1e-4 {
+		t.Fatalf("offset-causal backward disagrees with autograd oracle: dQ %g dK %g dV %g",
+			maxAbsDiffLocal(vq3, hoq.F32), maxAbsDiffLocal(vk3, hok.F32), maxAbsDiffLocal(vv3, hov.F32))
 	}
 }
 
@@ -1178,6 +1203,55 @@ func maxAbsDiffLocal(a, b []float32) float64 {
 		}
 	}
 	return m
+}
+
+func TestVulkanAttentionBackwardChunk(t *testing.T) {
+	c, v := newBackends(t)
+	scale := float32(1.0 / math.Sqrt(3))
+	const hd, nHead, nHeadKV, nQ, nKV = 3, 2, 1, 2, 5
+	q := autograd.Random(70, 1.0, hd, nHead, nQ)
+	k := autograd.Random(71, 1.0, hd, nHeadKV, nKV)
+	vv := autograd.Random(72, 1.0, hd, nHeadKV, nKV)
+	dO := autograd.Random(73, 1.0, hd, nHead, nQ)
+
+	fullQ, fullK, fullV, err := c.AttentionBackward(
+		up(t, c, q.Dims, q.F32), up(t, c, k.Dims, k.F32),
+		up(t, c, vv.Dims, vv.F32), up(t, c, dO.Dims, dO.F32),
+		nHead, nHeadKV, scale, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fq, fk, fv := down(t, c, fullQ), down(t, c, fullK), down(t, c, fullV)
+
+	run := func(be compute.Backend) (dq, dk, dv []float32) {
+		a, b, d, err := be.(compute.Qwen4ChunkAttnBackend).AttentionBackwardChunk(
+			up(t, be, q.Dims, q.F32), up(t, be, k.Dims, k.F32),
+			up(t, be, vv.Dims, vv.F32), up(t, be, dO.Dims, dO.F32),
+			nHead, nHeadKV, scale)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(b.Dims()) != 3 || b.Dims()[2] != nQ || d.Dims()[2] != nQ {
+			t.Fatalf("chunk dK/dV shape %v/%v, want last dim %d", b.Dims(), d.Dims(), nQ)
+		}
+		return down(t, be, a), down(t, be, b), down(t, be, d)
+	}
+	cq, ck, cv := run(c)
+	vq, vk, vv2 := run(v)
+	compare(t, "chunk dQ", vq, cq)
+	compare(t, "chunk dK", vk, ck)
+	compare(t, "chunk dV", vv2, cv)
+	compare(t, "chunk dQ vs full", cq, fq)
+	// The chunk columns are the tail of the full K/V gradient.
+	row := hd * nHeadKV
+	wantK := make([]float32, len(ck))
+	wantV := make([]float32, len(cv))
+	for local := 0; local < nQ; local++ {
+		copy(wantK[local*row:(local+1)*row], fk[(nKV-nQ+local)*row:(nKV-nQ+local+1)*row])
+		copy(wantV[local*row:(local+1)*row], fv[(nKV-nQ+local)*row:(nKV-nQ+local+1)*row])
+	}
+	compare(t, "chunk dK vs full", ck, wantK)
+	compare(t, "chunk dV vs full", cv, wantV)
 }
 
 func TestVulkanGatedDeltaNetBackward(t *testing.T) {
@@ -1836,6 +1910,72 @@ func TestVulkanQSASelectedAttention(t *testing.T) {
 		}
 		compare(t, "scatter-k", down(t, v, vl.dk), down(t, c, cl.dk))
 		compare(t, "scatter-v", down(t, v, vl.dv), down(t, c, cl.dv))
+
+		// Chunked scatter: six queries see a ten-token cache and drop the
+		// first four tokens, matching the tail of a full scatter.
+		const chunkLen, prefix, cacheLen = 6, 4, 10
+		cIdx := make([]float32, 0)
+		cOff := make([]float32, chunkLen+1)
+		for i := 0; i < chunkLen; i++ {
+			for j := 0; j <= prefix+i && j < cacheLen; j++ {
+				cIdx = append(cIdx, float32(j))
+			}
+			cOff[i+1] = float32(len(cIdx))
+		}
+		cTotal := len(cIdx)
+		cSlotK := qsaRandV(hd*nKV*cTotal, 91)
+		cSlotV := qsaRandV(hd*nKV*cTotal, 92)
+		chunkCfg := cfg
+		chunkCfg.SeqLen = chunkLen
+		chunkCfg.TotalSel = cTotal
+		chunkCfg.MaxSel = prefix + chunkLen
+		chunkCfg.KVCacheLen = cacheLen
+		mkCfg := func(b compute.Backend, slotK, slotV []float32) (compute.Buffer, compute.Buffer, compute.Buffer, compute.Buffer) {
+			return up(t, b, []int{cTotal}, cIdx), up(t, b, []int{chunkLen + 1}, cOff),
+				up(t, b, []int{hd, nKV, cTotal}, slotK), up(t, b, []int{hd, nKV, cTotal}, slotV)
+		}
+		ci, co, cks, cvs := mkCfg(c, cSlotK, cSlotV)
+		vi, vo, vks, vvs := mkCfg(v, cSlotK, cSlotV)
+		cfk, _ := c.Upload(compute.NewF32(hd, nKV, cacheLen))
+		cfv, _ := c.Upload(compute.NewF32(hd, nKV, cacheLen))
+		vfk, _ := v.Upload(compute.NewF32(hd, nKV, cacheLen))
+		vfv, _ := v.Upload(compute.NewF32(hd, nKV, cacheLen))
+		if err := cb.QSAScatter(ci, co, cks, cvs, cfk, cfv, chunkCfg); err != nil {
+			t.Fatal(err)
+		}
+		if err := vb.QSAScatter(vi, vo, vks, vvs, vfk, vfv, chunkCfg); err != nil {
+			t.Fatal(err)
+		}
+		compare(t, "scatter-cache-k", down(t, v, vfk), down(t, c, cfk))
+		cdk, _ := c.Upload(compute.NewF32(hd, nKV, chunkLen))
+		cdv, _ := c.Upload(compute.NewF32(hd, nKV, chunkLen))
+		vdk, _ := v.Upload(compute.NewF32(hd, nKV, chunkLen))
+		vdv, _ := v.Upload(compute.NewF32(hd, nKV, chunkLen))
+		if err := cb.QSAScatterChunk(ci, co, cks, cvs, cdk, cdv, chunkCfg, prefix); err != nil {
+			t.Fatal(err)
+		}
+		if err := vb.QSAScatterChunk(vi, vo, vks, vvs, vdk, vdv, chunkCfg, prefix); err != nil {
+			t.Fatal(err)
+		}
+		compare(t, "scatter-chunk-k", down(t, v, vdk), down(t, c, cdk))
+		compare(t, "scatter-chunk-v", down(t, v, vdv), down(t, c, cdv))
+		fullK := down(t, c, cfk)
+		fullV := down(t, c, cfv)
+		gotK := down(t, c, cdk)
+		gotV := down(t, c, cdv)
+		row := hd * nKV
+		for local := 0; local < chunkLen; local++ {
+			for e := 0; e < row; e++ {
+				wantK := fullK[(local+prefix)*row+e]
+				wantV := fullV[(local+prefix)*row+e]
+				if math.Abs(float64(gotK[local*row+e]-wantK)) > 1e-4 {
+					t.Fatalf("scatter-chunk-k [%d,%d]: got %g want %g", local, e, gotK[local*row+e], wantK)
+				}
+				if math.Abs(float64(gotV[local*row+e]-wantV)) > 1e-4 {
+					t.Fatalf("scatter-chunk-v [%d,%d]: got %g want %g", local, e, gotV[local*row+e], wantV)
+				}
+			}
+		}
 	}
 }
 

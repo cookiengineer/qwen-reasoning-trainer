@@ -55,3 +55,24 @@ func TestAttentionBackwardNonCausalGQA(t *testing.T) {
 	dQ, dK, dV := AttentionBackward(q, k, v, Ones(headDim, nHead, nQ), nHead, nKV, scale, false)
 	check(t, []*compute.Tensor{q, k, v}, []*compute.Tensor{dQ, dK, dV}, obj, 5e-3)
 }
+
+func TestAttentionBackwardCausalOffsetGQA(t *testing.T) {
+	// The queries are the last nQ positions of a longer causal key sequence,
+	// as in a chunked prefill with a KV-cache prefix.
+	headDim, nHead, nKV := 2, 2, 1
+	nQ, nKVLen := 2, 4
+	q := Random(47, 1.0, headDim, nHead, nQ)
+	k := Random(48, 1.0, headDim, nKV, nKVLen)
+	v := Random(49, 1.0, headDim, nKV, nKVLen)
+	scale := float32(1 / math.Sqrt(float64(headDim)))
+
+	obj := func(in []*compute.Tensor) float64 {
+		out, err := compute.Attention(in[0], in[1], in[2], nHead, nKV, scale, true)
+		if err != nil {
+			panic(err)
+		}
+		return sumTensors(out)
+	}
+	dQ, dK, dV := AttentionBackward(q, k, v, Ones(headDim, nHead, nQ), nHead, nKV, scale, true)
+	check(t, []*compute.Tensor{q, k, v}, []*compute.Tensor{dQ, dK, dV}, obj, 5e-3)
+}

@@ -673,13 +673,47 @@ func (b *Backend) AttentionBackward(q, k, v, dOut compute.Buffer, nHead, nHeadKV
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	nKV := tk.Ne(2)
+	dQ, dK, dV := attentionBackwardRef(tq, tk, tv, td, nHead, nHeadKV, scale, causal, 0, nKV)
+	return wrap(dQ), wrap(dK), wrap(dV), nil
+}
+
+// AttentionBackwardChunk implements compute.Qwen4ChunkAttnBackend. The queries
+// are the last nQ positions of the key sequence; dK/dV are computed only for
+// those positions (prefix K/V gradients are truncated).
+func (b *Backend) AttentionBackwardChunk(q, k, v, dOut compute.Buffer, nHead, nHeadKV int, scale float32) (compute.Buffer, compute.Buffer, compute.Buffer, error) {
+	tq, err := tensor(q)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	tk, err := tensor(k)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	tv, err := tensor(v)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	td, err := tensor(dOut)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	nQ, nKV := tq.Ne(2), tk.Ne(2)
+	if nQ <= 0 || nQ > nKV {
+		return nil, nil, nil, compute.ErrShape
+	}
+	dQ, dK, dV := attentionBackwardRef(tq, tk, tv, td, nHead, nHeadKV, scale, true, nKV-nQ, nQ)
+	return wrap(dQ), wrap(dK), wrap(dV), nil
+}
+
+func attentionBackwardRef(tq, tk, tv, td *compute.Tensor, nHead, nHeadKV int, scale float32, causal bool, outStart, outCount int) (*compute.Tensor, *compute.Tensor, *compute.Tensor) {
 	hd := tq.Ne(0)
 	nQ := tq.Ne(2)
 	nKV := tk.Ne(2)
 	group := nHead / nHeadKV
 	dQ := compute.NewF32(hd, nHead, nQ)
-	dK := compute.NewF32(hd, nHeadKV, nKV)
-	dV := compute.NewF32(hd, nHeadKV, nKV)
+	dK := compute.NewF32(hd, nHeadKV, outCount)
+	dV := compute.NewF32(hd, nHeadKV, outCount)
 	logits := make([]float64, nKV)
 	dp := make([]float64, nKV)
 	for h := 0; h < nHead; h++ {
@@ -687,8 +721,8 @@ func (b *Backend) AttentionBackward(q, k, v, dOut compute.Buffer, nHead, nHeadKV
 		for i := 0; i < nQ; i++ {
 			qb := (i*nHead + h) * hd
 			maxJ := nKV
-			if causal && nQ == nKV {
-				maxJ = i + 1
+			if causal && nQ <= nKV {
+				maxJ = nKV - nQ + i + 1
 			}
 			best := math.Inf(-1)
 			for j := 0; j < maxJ; j++ {
@@ -727,13 +761,19 @@ func (b *Backend) AttentionBackward(q, k, v, dOut compute.Buffer, nHead, nHeadKV
 				dDot := logits[j] * (dp[j] - pd) * float64(scale)
 				for d := 0; d < hd; d++ {
 					dQ.F32[qb+d] += float32(dDot * float64(tk.F32[vb+d]))
-					dK.F32[vb+d] += float32(dDot * float64(tq.F32[qb+d]))
-					dV.F32[vb+d] += float32(logits[j] * float64(td.F32[qb+d]))
+				}
+				if j < outStart || j >= outStart+outCount {
+					continue
+				}
+				ob := ((j-outStart)*nHeadKV + kv) * hd
+				for d := 0; d < hd; d++ {
+					dK.F32[ob+d] += float32(dDot * float64(tq.F32[qb+d]))
+					dV.F32[ob+d] += float32(logits[j] * float64(td.F32[qb+d]))
 				}
 			}
 		}
 	}
-	return wrap(dQ), wrap(dK), wrap(dV), nil
+	return dQ, dK, dV
 }
 
 // GatedDeltaNetBackward implements compute.Backend. Naive (one state snapshot

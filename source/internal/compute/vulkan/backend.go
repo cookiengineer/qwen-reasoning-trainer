@@ -2037,13 +2037,118 @@ func (b *Backend) AttentionBackward(q, k, v, dOut compute.Buffer, nHead, nHeadKV
 		}
 		return dQ, dK, dV, nil
 	}
-	pc := push(uint32(hd), uint32(nQ), uint32(nKV), uint32(nHead), uint32(nHeadKV), c, scale)
-	if err := b.dispatch("attn_back_dq", []*buffer{qb, kb, vb, db, stats, dQ}, pc, [3]uint32{uint32(nHead * nQ), 1, 1}); err != nil {
+	if err := b.dispatch1DUnit("attn_back_dq", []*buffer{qb, kb, vb, db, stats, dQ}, uint32(nHead*nQ), func(base uint32) []byte {
+		return push(uint32(hd), uint32(nQ), uint32(nKV), uint32(nHead), uint32(nHeadKV), c, scale, base)
+	}); err != nil {
 		freeOut()
 		return nil, nil, nil, err
 	}
-	if err := b.dispatch("attn_back_dkv", []*buffer{qb, kb, vb, db, stats, dK, dV}, pc, [3]uint32{uint32(nHeadKV * nKV), 1, 1}); err != nil {
+	if err := b.dispatch1DUnit("attn_back_dkv", []*buffer{qb, kb, vb, db, stats, dK, dV}, uint32(nHeadKV*nKV), func(base uint32) []byte {
+		return push(uint32(hd), uint32(nQ), uint32(nKV), uint32(nHead), uint32(nHeadKV), c, scale, base)
+	}); err != nil {
 		freeOut()
+		return nil, nil, nil, err
+	}
+	return dQ, dK, dV, nil
+}
+
+// AttentionBackwardChunk implements compute.Qwen4ChunkAttnBackend. Queries are
+// the last nQ positions of the KV cache, so dK/dV are only materialised for
+// the chunk and prefix gradients are truncated.
+func (b *Backend) AttentionBackwardChunk(q, k, v, dOut compute.Buffer, nHead, nHeadKV int, scale float32) (compute.Buffer, compute.Buffer, compute.Buffer, error) {
+	qb, err := asBuffer(q)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	kb, err := asBuffer(k)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	vb, err := asBuffer(v)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	db, err := asBuffer(dOut)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	hd := qb.Ne0()
+	nQ := dimOr1(qb.dims, 2)
+	nKV := dimOr1(kb.dims, 2)
+	if nHeadKV <= 0 || nHead%nHeadKV != 0 || nQ <= 0 || nQ > nKV {
+		return nil, nil, nil, compute.ErrShape
+	}
+	if hd > 256 {
+		// Shared accumulators are bounded at 256; fall back to the full pass
+		// and keep the chunk columns.
+		dQ, dKFull, dVFull, err := b.AttentionBackward(q, k, v, dOut, nHead, nHeadKV, scale, true)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		idx := make([]int32, nQ)
+		for i := range idx {
+			idx[i] = int32(nKV - nQ + i)
+		}
+		slice := func(full compute.Buffer) (compute.Buffer, error) {
+			view, err := b.Reshape(full, []int{hd * nHeadKV, nKV})
+			if err != nil {
+				return nil, err
+			}
+			got, err := b.GetRows(view, idx)
+			if err != nil {
+				return nil, err
+			}
+			b.Free(full)
+			return b.Reshape(got, []int{hd, nHeadKV, nQ})
+		}
+		dK, err := slice(dKFull)
+		if err != nil {
+			b.Free(dQ)
+			b.Free(dVFull)
+			return nil, nil, nil, err
+		}
+		dV, err := slice(dVFull)
+		if err != nil {
+			b.Free(dQ)
+			b.Free(dK)
+			return nil, nil, nil, err
+		}
+		return dQ, dK, dV, nil
+	}
+	stats, err := b.newF32Buffer(3 * nHead * nQ)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer b.Free(stats)
+	dQ, err := b.newF32Buffer(hd, nHead, nQ)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	dK, err := b.newF32Buffer(hd, nHeadKV, nQ)
+	if err != nil {
+		b.Free(dQ)
+		return nil, nil, nil, err
+	}
+	dV, err := b.newF32Buffer(hd, nHeadKV, nQ)
+	if err != nil {
+		b.Free(dQ)
+		b.Free(dK)
+		return nil, nil, nil, err
+	}
+	if err := b.dispatch1DUnit("attn_back_dq", []*buffer{qb, kb, vb, db, stats, dQ}, uint32(nHead*nQ), func(base uint32) []byte {
+		return push(uint32(hd), uint32(nQ), uint32(nKV), uint32(nHead), uint32(nHeadKV), uint32(1), scale, base)
+	}); err != nil {
+		b.Free(dQ)
+		b.Free(dK)
+		b.Free(dV)
+		return nil, nil, nil, err
+	}
+	if err := b.dispatch1DUnit("attn_back_dkv_chunk", []*buffer{qb, kb, vb, db, stats, dK, dV}, uint32(nHeadKV*nQ), func(base uint32) []byte {
+		return push(uint32(hd), uint32(nQ), uint32(nKV), uint32(nHead), uint32(nHeadKV), uint32(1), scale, uint32(nKV-nQ), uint32(nQ), base)
+	}); err != nil {
+		b.Free(dQ)
+		b.Free(dK)
+		b.Free(dV)
 		return nil, nil, nil, err
 	}
 	return dQ, dK, dV, nil
@@ -3294,6 +3399,21 @@ func (b *Backend) dispatch1D(name string, bindings []*buffer, total uint32, push
 			n = per
 		}
 		if err := b.dispatch(name, bindings, pushFn(base), [3]uint32{ceilDiv(n, 64), 1, 1}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// dispatch1DUnit is dispatch1D for local_size_x = 1 shaders that index with
+// base + gl_GlobalInvocationID.x.
+func (b *Backend) dispatch1DUnit(name string, bindings []*buffer, total uint32, pushFn func(base uint32) []byte) error {
+	for base := uint32(0); base < total; base += maxWorkGroups {
+		n := total - base
+		if n > maxWorkGroups {
+			n = maxWorkGroups
+		}
+		if err := b.dispatch(name, bindings, pushFn(base), [3]uint32{n, 1, 1}); err != nil {
 			return err
 		}
 	}

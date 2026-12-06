@@ -1,5 +1,7 @@
 #version 450
-// Scatter-add the per-slot K/V gradients back into the full dK/dV buffers.
+// Scatter-add the per-slot K/V gradients back into dK/dV.
+// Chunked mode sets tokenBase > 0 and tokenCount = SeqLen: selected tokens
+// outside [tokenBase, tokenBase+tokenCount) are truncated.
 
 #extension GL_EXT_shader_atomic_float : require
 
@@ -15,6 +17,8 @@ layout(push_constant) uniform P {
     uint hd;
     uint nKV;
     uint totalSel;
+    uint tokenBase;
+    uint tokenCount;
     uint base;
 } p;
 
@@ -27,6 +31,10 @@ void main() {
     uint slot = i / row;
     uint e = i % row;
     uint tok = uint(selIdx[slot]);
-    atomicAdd(dk[tok * row + e], dkSel[slot * row + e]);
-    atomicAdd(dv[tok * row + e], dvSel[slot * row + e]);
+    if (tok < p.tokenBase || tok >= p.tokenBase + p.tokenCount) {
+        return;
+    }
+    uint local = tok - p.tokenBase;
+    atomicAdd(dk[local * row + e], dkSel[slot * row + e]);
+    atomicAdd(dv[local * row + e], dvSel[slot * row + e]);
 }
