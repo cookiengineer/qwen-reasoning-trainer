@@ -117,10 +117,11 @@ including every routed-expert adapter gradient, plus checkpoint-resume and
 merged-override parity tests.
 
 A single real 35B device layer forwards in ~0.2 s and backwards in ~0.5 s in
-isolation, but the current per-expert dispatch path degrades after roughly 27
-trunk layers in a full-model run: RADV spends minutes in allocation/fence
-syscalls even though the GPU is idle. Grouped expert GEMV/GEMM kernels and a
-device memory arena are the next performance milestone. The device-resident QSA
+isolation. Grouping adapter parameters, gradients and AdamW moments into a few
+aligned arenas keeps all 40 forward layers near that speed in a full-model run.
+The backward sweep can still stall intermittently in RADV allocation/fence
+syscalls while the GPU is idle; grouped expert GEMV/GEMM kernels and a proper
+device suballocator are the next performance milestone. The device-resident QSA
 state for long-context training and MTP/speculative decoding remain open as
 well.
 

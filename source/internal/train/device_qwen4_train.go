@@ -53,6 +53,10 @@ func (t *DeviceQwen4Trainer) Run(data []Example, sched func(step int) float32, o
 	if accum < 1 {
 		accum = 1
 	}
+	// Staged gradients share a persistent arena and are only safe when one
+	// example produces the step's gradients. Multi-example accumulation keeps
+	// the per-example temporaries instead.
+	t.Model.StageGrads = accum == 1
 	be := t.Model.be
 	var history []float32
 	start := t.Cfg.StartStep

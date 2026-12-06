@@ -2,6 +2,8 @@ package train
 
 import (
 	"fmt"
+	"os"
+	"time"
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/gguf"
@@ -217,6 +219,9 @@ func (d *DeviceQwen4Layer) Forward(table *qwen4.Weight, x *compute.Tensor, token
 	ctx := &qwen4LayerCtx{x: x}
 	cur := x
 	var err error
+	phase := os.Getenv("QWEN4_TRACE_PHASE") != ""
+	var tPle, tHcA, tMix, tHcF, tMoe time.Duration
+	start := time.Now()
 	if d.ple != nil {
 		ids, err := qwen4.PLEIndices(d.cfg, tokens)
 		if err != nil {
@@ -236,11 +241,15 @@ func (d *DeviceQwen4Layer) Forward(table *qwen4.Weight, x *compute.Tensor, token
 		if err != nil {
 			return nil, nil, fmt.Errorf("layer %d ple: %w", d.il, err)
 		}
+		tPle = time.Since(start)
 	}
+	start = time.Now()
 	ctx.mixedA, ctx.injA, err = d.hcA.Forward(cur)
 	if err != nil {
 		return nil, nil, fmt.Errorf("layer %d hc attn: %w", d.il, err)
 	}
+	tHcA = time.Since(start)
+	start = time.Now()
 	var y *compute.Tensor
 	if d.attn != nil {
 		xb, err := d.be.Upload(ctx.mixedA)
@@ -275,17 +284,27 @@ func (d *DeviceQwen4Layer) Forward(table *qwen4.Weight, x *compute.Tensor, token
 		ctx.gdn = gctx
 		ctx.mixerIn = xb
 	}
+	tMix = time.Since(start)
 	ctx.y = y
 	ctx.x1 = combineHost(cur, y, ctx.injA, d.cfg.HC)
+	start = time.Now()
 	ctx.mixedF, ctx.injF, err = d.hcF.Forward(ctx.x1)
 	if err != nil {
 		return nil, nil, fmt.Errorf("layer %d hc ffn: %w", d.il, err)
 	}
+	tHcF = time.Since(start)
+	start = time.Now()
 	ctx.ffn, err = d.moe.Forward(ctx.mixedF)
 	if err != nil {
 		return nil, nil, fmt.Errorf("layer %d moe: %w", d.il, err)
 	}
+	tMoe = time.Since(start)
 	ctx.x2 = combineHost(ctx.x1, ctx.ffn, ctx.injF, d.cfg.HC)
+	if phase {
+		fmt.Fprintf(os.Stderr, "layer %d: ple=%s hcA=%s mix=%s hcF=%s moe=%s\n",
+			d.il, tPle.Round(time.Millisecond), tHcA.Round(time.Millisecond), tMix.Round(time.Millisecond),
+			tHcF.Round(time.Millisecond), tMoe.Round(time.Millisecond))
+	}
 	return ctx, ctx.x2, nil
 }
 
@@ -362,6 +381,10 @@ type DeviceQwen4Model struct {
 	layers     []*DeviceQwen4Layer
 	hcHead     *DeviceHCMix
 	outW       compute.Buffer
+	paramArena []compute.Buffer
+	gradArena  []compute.Buffer
+	gradViews  map[*devLin][2]compute.Buffer
+	StageGrads bool
 	Checkpoint bool
 }
 
@@ -389,7 +412,227 @@ func NewDeviceQwen4Model(be compute.Backend, cfg *qwen4.Config, w *qwen4.Weights
 		m.Free()
 		return nil, err
 	}
+	// Group the tens of thousands of tiny adapter parameter buffers into a few
+	// aligned arenas. This keeps the Vulkan heap compact and avoids the severe
+	// allocation slowdown seen with one buffer per expert factor.
+	if err := m.consolidateAdapters(); err != nil {
+		m.Free()
+		return nil, err
+	}
+	if err := m.consolidateGrads(); err != nil {
+		m.Free()
+		return nil, err
+	}
 	return m, nil
+}
+
+// consolidateGrads allocates one aligned arena for adapter gradients and a
+// shared view per factor. Staging each layer's gradients here keeps the Vulkan
+// heap compact during the long backward sweep.
+func (m *DeviceQwen4Model) consolidateGrads() error {
+	viewer, ok := m.be.(compute.WeightViewBackend)
+	if !ok {
+		return nil
+	}
+	nElems := func(dims []int) int {
+		n := 1
+		for _, d := range dims {
+			n *= d
+		}
+		return n
+	}
+	type bucket struct{ count, stride int }
+	buckets := map[int]*bucket{}
+	lins := m.AdapterLins()
+	for _, l := range lins {
+		for _, dims := range [][]int{l.lora.A.Dims, l.lora.B.Dims} {
+			n := nElems(dims)
+			b := buckets[n]
+			if b == nil {
+				bytes := (n*4 + 255) &^ 255
+				b = &bucket{stride: bytes / 4}
+				buckets[n] = b
+			}
+			b.count++
+		}
+	}
+	arenas := map[int]compute.Buffer{}
+	for n, b := range buckets {
+		arena, err := m.be.Upload(compute.NewF32(b.count * b.stride))
+		if err != nil {
+			return err
+		}
+		arenas[n] = arena
+		m.gradArena = append(m.gradArena, arena)
+	}
+	pos := map[int]int{}
+	m.gradViews = make(map[*devLin][2]compute.Buffer, len(lins))
+	for _, l := range lins {
+		var views [2]compute.Buffer
+		for i, dims := range [][]int{l.lora.A.Dims, l.lora.B.Dims} {
+			n := nElems(dims)
+			b := buckets[n]
+			idx := pos[n]
+			pos[n] = idx + 1
+			off := int64(idx * b.stride * 4)
+			v, err := viewer.WeightView(arenas[n], off, dims)
+			if err != nil {
+				return err
+			}
+			views[i] = v
+		}
+		m.gradViews[l] = views
+	}
+	return nil
+}
+
+// stageGrads copies a layer's freshly allocated gradient buffers into the
+// persistent arena and frees the temporaries, then rewrites the layer result to
+// point at the shared views.
+func (m *DeviceQwen4Model) stageGrads(d *DeviceQwen4Layer, g *qwen4LayerGrads) error {
+	pair := func(lin *devLin, a, b *compute.Buffer) error {
+		if a == nil || b == nil {
+			return nil
+		}
+		views := m.gradViews[lin]
+		if views[0] == nil {
+			return fmt.Errorf("train: missing gradient view")
+		}
+		if err := m.be.Copy(views[0], *a); err != nil {
+			return err
+		}
+		if err := m.be.Copy(views[1], *b); err != nil {
+			return err
+		}
+		m.be.Free(*a)
+		m.be.Free(*b)
+		*a, *b = views[0], views[1]
+		return nil
+	}
+	if g.Attn != nil {
+		for _, e := range []struct {
+			l    *devLin
+			a, b *compute.Buffer
+		}{
+			{&d.attn.q, &g.Attn.DQ[0], &g.Attn.DQ[1]},
+			{&d.attn.k, &g.Attn.DK[0], &g.Attn.DK[1]},
+			{&d.attn.v, &g.Attn.DV[0], &g.Attn.DV[1]},
+			{&d.attn.o, &g.Attn.DO[0], &g.Attn.DO[1]},
+		} {
+			if err := pair(e.l, e.a, e.b); err != nil {
+				return err
+			}
+		}
+	}
+	if g.GDN != nil {
+		for _, e := range []struct {
+			l    *devLin
+			a, b *compute.Buffer
+		}{
+			{&d.gdn.qkvz, &g.GDN.DQKV[0], &g.GDN.DQKV[1]},
+			{&d.gdn.out, &g.GDN.DOUT[0], &g.GDN.DOUT[1]},
+		} {
+			if err := pair(e.l, e.a, e.b); err != nil {
+				return err
+			}
+		}
+	}
+	if g.MoE != nil {
+		for _, e := range []struct {
+			l *devLin
+			g *Qwen4LinearGrad
+		}{
+			{&d.moe.sharedGate, &g.MoE.SharedGate},
+			{&d.moe.sharedUp, &g.MoE.SharedUp},
+			{&d.moe.sharedDown, &g.MoE.SharedDown},
+		} {
+			if err := pair(e.l, &e.g.DA, &e.g.DB); err != nil {
+				return err
+			}
+		}
+		for i := range g.MoE.GateExps {
+			if g.MoE.GateExps[i].DA == nil {
+				continue
+			}
+			if err := pair(&d.moe.gateExps[i], &g.MoE.GateExps[i].DA, &g.MoE.GateExps[i].DB); err != nil {
+				return err
+			}
+			if err := pair(&d.moe.upExps[i], &g.MoE.UpExps[i].DA, &g.MoE.UpExps[i].DB); err != nil {
+				return err
+			}
+			if err := pair(&d.moe.downExps[i], &g.MoE.DownExps[i].DA, &g.MoE.DownExps[i].DB); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// consolidateAdapters replaces each adapter factor buffer with a shared view
+// into one of a few large arenas, copying the initialized values first.
+func (m *DeviceQwen4Model) consolidateAdapters() error {
+	viewer, ok := m.be.(compute.WeightViewBackend)
+	if !ok {
+		return nil
+	}
+	type bucket struct{ count, stride int }
+	buckets := map[int]*bucket{}
+	nElems := func(dims []int) int {
+		n := 1
+		for _, d := range dims {
+			n *= d
+		}
+		return n
+	}
+	lins := m.AdapterLins()
+	for _, l := range lins {
+		for _, dims := range [][]int{l.lora.A.Dims, l.lora.B.Dims} {
+			n := nElems(dims)
+			b := buckets[n]
+			if b == nil {
+				bytes := (n*4 + 255) &^ 255
+				b = &bucket{stride: bytes / 4}
+				buckets[n] = b
+			}
+			b.count++
+		}
+	}
+	arenas := map[int]compute.Buffer{}
+	for n, b := range buckets {
+		arena, err := m.be.Upload(compute.NewF32(b.count * b.stride))
+		if err != nil {
+			return err
+		}
+		arenas[n] = arena
+		m.paramArena = append(m.paramArena, arena)
+	}
+	pos := map[int]int{}
+	replace := func(l *devLin, old compute.Buffer, dims []int, dst *compute.Buffer) error {
+		n := nElems(dims)
+		b := buckets[n]
+		idx := pos[n]
+		pos[n] = idx + 1
+		off := int64(idx * b.stride * 4)
+		v, err := viewer.WeightView(arenas[n], off, dims)
+		if err != nil {
+			return err
+		}
+		if err := m.be.Copy(v, old); err != nil {
+			return err
+		}
+		m.be.Free(old)
+		*dst = v
+		return nil
+	}
+	for _, l := range lins {
+		if err := replace(l, l.a, l.lora.A.Dims, &l.a); err != nil {
+			return err
+		}
+		if err := replace(l, l.b, l.lora.B.Dims, &l.b); err != nil {
+			return err
+		}
+	}
+	return m.be.Sync()
 }
 
 func (m *DeviceQwen4Model) Free() {
@@ -405,6 +648,17 @@ func (m *DeviceQwen4Model) Free() {
 	if m.be != nil && m.outW != nil {
 		m.be.Free(m.outW)
 	}
+	for _, b := range m.paramArena {
+		if m.be != nil {
+			m.be.Free(b)
+		}
+	}
+	for _, b := range m.gradArena {
+		if m.be != nil {
+			m.be.Free(b)
+		}
+	}
+	m.paramArena, m.gradArena = nil, nil
 }
 
 type qwen4ModelCtx struct {
@@ -530,6 +784,11 @@ func (m *DeviceQwen4Model) backwardLogits(ctx *qwen4ModelCtx, dLogits compute.Bu
 			}
 			m.layers[i].Release(ctx.layerCtx[i])
 			ctx.layerCtx[i] = nil
+		}
+		if m.StageGrads {
+			if err := m.stageGrads(m.layers[i], lg); err != nil {
+				return nil, err
+			}
 		}
 		grads[i] = lg
 		dX = dx
