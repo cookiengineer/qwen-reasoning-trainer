@@ -395,3 +395,42 @@ func AttentionSelected(q, kc, vc *compute.Tensor, sel [][]int32, nHead, nKV, hd 
 	}
 	return out, nil
 }
+
+// QSAStateSnapshot is a host-side, checkpointable copy of one QSA layer state.
+type QSAStateSnapshot struct {
+	IdxDim    int
+	R         int
+	RawCount  int
+	GroupPos  int32
+	Raw       []float32
+	Pooled    []float32
+	PooledPos []int32
+}
+
+// Snapshot deep-copies the state for checkpointing or continuation.
+func (s *QSAState) Snapshot() QSAStateSnapshot {
+	if s == nil {
+		return QSAStateSnapshot{}
+	}
+	return QSAStateSnapshot{
+		IdxDim: s.IdxDim, R: s.R, RawCount: s.RawCount, GroupPos: s.GroupPos,
+		Raw:       append([]float32(nil), s.Raw...),
+		Pooled:    append([]float32(nil), s.Pooled...),
+		PooledPos: append([]int32(nil), s.PooledPos...),
+	}
+}
+
+// RestoreQSAState rebuilds a state from a snapshot.
+func RestoreQSAState(d QSAStateSnapshot) *QSAState {
+	s := &QSAState{
+		IdxDim: d.IdxDim, R: d.R, RawCount: d.RawCount, GroupPos: d.GroupPos,
+		Raw:       append([]float32(nil), d.Raw...),
+		Pooled:    append([]float32(nil), d.Pooled...),
+		PooledPos: append([]int32(nil), d.PooledPos...),
+	}
+	if s.IdxDim > 0 && s.R > 0 && len(s.Raw) != s.R*s.IdxDim {
+		s.Raw = make([]float32, s.R*s.IdxDim)
+		s.RawCount = 0
+	}
+	return s
+}

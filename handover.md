@@ -185,9 +185,18 @@ Phase 3 (device selected attention) is complete:
 - tests cover CPU finite-difference gradients, Vulkan kernel parity, and the
   full QSA attention block gradient on CPU and Vulkan for both selectors
 
-Next: phase 4, chunked device QSA state and continuation; phase 5 replaces the
-single-thread top-k, removes the host selection packing, and adds the two-level
-1M hierarchy.
+Phase 4 (host/reference continuation) is complete:
+
+- `QSAState.Snapshot`/`RestoreQSAState` for checkpointable pooled state
+- host prefix+suffix forward matches a full pass, including QSA pooling,
+  PLE/GDN state and the KV cache
+
+Device chunked attention still needs a persistent device KV cache; the device
+QSA pool currently starts a fresh sequence per forward. The next device step is
+a raw-prefix pool state and a KV-cache-backed chunked attention path.
+
+Next: phase 4 device work (raw-prefix pool + KV cache) and phase 5 (parallel
+top-k, device selection packing, two-level 1M hierarchy).
 
 ### Target Design
 
@@ -241,7 +250,8 @@ single-thread top-k, removes the host selection packing, and adds the two-level
 3. **[DONE, bring-up]** `qsa_gather`, `qsa_attn`, `qsa_attn_back`,
    `qsa_scatter`; gradient checks. MAXSEL is 2304; the selection packing is
    still host-side.
-4. Chunked integration, checkpoint state, multi-chunk continuation parity.
+4. **[PARTIAL]** Host chunked continuation and QSA snapshot/restore done;
+   device chunked attention still needs a KV cache and raw-prefix pool state.
 5. Scaling checks at 8k, 32k, 128k, then the 1M acceptance run.
 
 ### Tests

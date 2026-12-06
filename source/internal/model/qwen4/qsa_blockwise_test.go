@@ -272,3 +272,37 @@ func TestQSAAttentionChunked(t *testing.T) {
 		}
 	}
 }
+
+// TestQSAStateSnapshot checks that snapshot/restore is lossless across a chunk
+// boundary, including a partial compression group.
+func TestQSAStateSnapshot(t *testing.T) {
+	cfg, lw := qsaTestConfig()
+	positions := qsaSeq(12)
+	kRaw := &compute.Tensor{Dims: []int{cfg.IndexerDim, 12}, F32: qsaRand(cfg.IndexerDim*12, 71)}
+	const split = 5 // mid-group for r=2
+	first := &compute.Tensor{Dims: []int{cfg.IndexerDim, split}, F32: kRaw.F32[:split*cfg.IndexerDim]}
+	second := &compute.Tensor{Dims: []int{cfg.IndexerDim, 12 - split}, F32: kRaw.F32[split*cfg.IndexerDim:]}
+
+	live := NewQSAState(cfg, 0)
+	if err := live.AppendKeys(cfg, lw, first, positions[:split]); err != nil {
+		t.Fatal(err)
+	}
+	snap := live.Snapshot()
+	restored := RestoreQSAState(snap)
+	if err := live.AppendKeys(cfg, lw, second, positions[split:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := restored.AppendKeys(cfg, lw, second, positions[split:]); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(live.Pooled, restored.Pooled) || !reflect.DeepEqual(live.PooledPos, restored.PooledPos) {
+		t.Fatal("restored state differs from the live continuation")
+	}
+	single := NewQSAState(cfg, 0)
+	if err := single.AppendKeys(cfg, lw, kRaw, positions); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(single.Pooled, live.Pooled) || !reflect.DeepEqual(single.PooledPos, live.PooledPos) {
+		t.Fatal("chunked state differs from single pass")
+	}
+}

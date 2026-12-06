@@ -171,8 +171,10 @@ remains the default/fallback. `QWEN4_QSA_BLOCK` sets the block size (default
 1). The current top-k kernel is correctness-first (one thread per block), the
 selected attention handles up to 2304 keys per query, and long runs need a
 raised block size so the `[nBlocks,NGroups]` score buffer fits. The host still
-packs the selection into the compact gather buffer; device-side packing,
-chunked state and the parallel 1M top-k remain.
+packs the selection into the compact gather buffer. Host inference supports
+prefix+suffix continuation and `QSAState` snapshot/restore; device chunked
+attention still needs a persistent KV cache. Device-side selection packing, a
+raw-prefix QSA pool state and the parallel 1M top-k remain.
 
 ### MTP / speculative decoding
 
