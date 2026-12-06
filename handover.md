@@ -12,6 +12,7 @@ Current state:
 Last verified commits:
 
 ```
+1f7fed9 :sparkles: Add checkpointable chunk state
 766172d :white_check_mark: Cover the chunked trainer loop
 90166f9 :sparkles: Add model-level chunked training loop
 c5970a3 :zap: Add truncation-aware chunked attention backward
@@ -32,7 +33,7 @@ f525f82 :zap: Fix cached causal attention and batch speculative verification
 03c0a40 :zap: Stage Qwen4 gradients per accumulation microstep
 ```
 
-`make check` on `debby` is green at `766172d`.
+`make check` on `debby` is green at `1f7fed9`.
 
 ## Working Rules
 
