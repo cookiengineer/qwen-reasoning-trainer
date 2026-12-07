@@ -12,6 +12,7 @@ Current state:
 Last verified commits:
 
 ```
+3f0ad88 :zap: Fit chunked Qwen4 training in 48 GiB
 ae87dcd :sparkles: Resume long-context training at chunk boundaries
 1f7fed9 :sparkles: Add checkpointable chunk state
 766172d :white_check_mark: Cover the chunked trainer loop
@@ -34,7 +35,7 @@ f525f82 :zap: Fix cached causal attention and batch speculative verification
 03c0a40 :zap: Stage Qwen4 gradients per accumulation microstep
 ```
 
-`make check` on `debby` is green at `ae87dcd`.
+`make check` on `debby` is green at `3f0ad88`.
 
 ## Working Rules
 
