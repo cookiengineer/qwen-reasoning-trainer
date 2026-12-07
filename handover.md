@@ -12,6 +12,7 @@ Current state:
 Last verified commits:
 
 ```
+828748c :sparkles: Refine hierarchy candidate groups
 0ab2288 :sparkles: Wire coarse hierarchical selection
 72fa9d1 :construction: Add hierarchy selection scratch and config
 15d99a8 :sparkles: Add hierarchy super state and checkpointing
@@ -44,7 +45,7 @@ f525f82 :zap: Fix cached causal attention and batch speculative verification
 03c0a40 :zap: Stage Qwen4 gradients per accumulation microstep
 ```
 
-`make check` on `debby` is green at `0ab2288`.
+`make check` on `debby` is green at `828748c`.
 
 ## Working Rules
 
