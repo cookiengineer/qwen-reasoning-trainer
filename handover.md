@@ -12,6 +12,7 @@ Current state:
 Last verified commits:
 
 ```
+72fa9d1 :construction: Add hierarchy selection scratch and config
 15d99a8 :sparkles: Add hierarchy super state and checkpointing
 f4102ac :white_check_mark: Isolate host-KV chunked test backend lifetimes
 c046129 :bug: Handle partial raw groups larger than a chunk
@@ -42,7 +43,7 @@ f525f82 :zap: Fix cached causal attention and batch speculative verification
 03c0a40 :zap: Stage Qwen4 gradients per accumulation microstep
 ```
 
-`make check` on `debby` is green at `15d99a8`.
+`make check` on `debby` is green at `72fa9d1`.
 
 ## Working Rules
 
