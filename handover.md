@@ -12,6 +12,7 @@ Current state:
 Last verified commits:
 
 ```
+717987f :chart_with_upwards_trend: Trace per-chunk device peaks
 af67987 :chart_with_upwards_trend: Add device memory accounting
 2163ec6 :zap: Add indexed QSA selected attention
 244aed3 :sparkles: Add host-offloaded KV cache option
@@ -38,7 +39,7 @@ f525f82 :zap: Fix cached causal attention and batch speculative verification
 03c0a40 :zap: Stage Qwen4 gradients per accumulation microstep
 ```
 
-`make check` on `debby` is green at `af67987`.
+`make check` on `debby` is green at `717987f`.
 
 ## Working Rules
 
