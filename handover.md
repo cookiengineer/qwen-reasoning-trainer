@@ -12,6 +12,7 @@ Current state:
 Last verified commits:
 
 ```
+f4102ac :white_check_mark: Isolate host-KV chunked test backend lifetimes
 c046129 :bug: Handle partial raw groups larger than a chunk
 717987f :chart_with_upwards_trend: Trace per-chunk device peaks
 af67987 :chart_with_upwards_trend: Add device memory accounting
@@ -40,7 +41,7 @@ f525f82 :zap: Fix cached causal attention and batch speculative verification
 03c0a40 :zap: Stage Qwen4 gradients per accumulation microstep
 ```
 
-`make check` on `debby` is green at `c046129`.
+`make check` on `debby` is green at `f4102ac`.
 
 ## Working Rules
 
