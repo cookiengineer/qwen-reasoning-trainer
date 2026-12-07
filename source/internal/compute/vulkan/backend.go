@@ -174,6 +174,13 @@ func (b *Backend) Free(buf compute.Buffer) {
 	if !ok || x == nil || x.shared {
 		return
 	}
+	if os.Getenv("QWEN4_TRACE_FREE") != "" {
+		if x.freed {
+			fmt.Fprintf(os.Stderr, "double free: buf=%p size=%d dims=%v\n", x, x.size, x.dims)
+			panic("double free")
+		}
+		x.freed = true
+	}
 	// Drop the buffer from its allocation-scope log so EndScope does not free a
 	// buffer the owning op already released.
 	if x.scopeIdx >= 0 && x.scopeIdx < len(b.scopeLog) && b.scopeLog[x.scopeIdx] == x {

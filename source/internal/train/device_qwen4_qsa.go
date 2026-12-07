@@ -234,18 +234,21 @@ func (d *DeviceQwen4Attention) qsaBackward(ctx *qwen4AttentionCtx, dOut compute.
 // devQSAState holds the resident state for the device pool/score/top-k path.
 type devQSAState struct {
 	pooled, pooledPos, qIdx, scores, groups, counts compute.Buffer
-	raw                                             compute.Buffer
+	raw, superPooled, superPos, superRaw            compute.Buffer
 	capacity, seqCap, nGroups, nBlocks, budget      int
 	rawCount                                        int
 	groupPos                                        int32
 	maxGroups                                       int
+	nSupers, superRawCount, maxSupers               int
+	superGroupPos                                   int32
 }
 
 func (s *devQSAState) release(be compute.Backend) {
 	if s == nil {
 		return
 	}
-	freeBufs(be, &s.pooled, &s.pooledPos, &s.qIdx, &s.scores, &s.groups, &s.counts, &s.raw)
+	freeBufs(be, &s.pooled, &s.pooledPos, &s.qIdx, &s.scores, &s.groups, &s.counts, &s.raw,
+		&s.superPooled, &s.superPos, &s.superRaw)
 	*s = devQSAState{}
 }
 
@@ -260,7 +263,7 @@ func (d *DeviceQwen4Attention) ensureQSA(maxSeq, T, r, block, budget, idxDim, nI
 		return fmt.Errorf("train: QSA device score buffer would need %d elements; set QWEN4_QSA_BLOCK", int64(nBlocks)*int64(maxGroups))
 	}
 	reuse := s.pooled != nil && s.capacity >= maxGroups && s.seqCap >= T &&
-		s.nBlocks >= nBlocks && s.budget == budget && (!chunked || s.raw != nil)
+		s.nBlocks >= nBlocks && s.budget == budget && (!chunked || (s.raw != nil && s.superRaw != nil))
 	if reuse {
 		s.maxGroups = maxGroups
 		s.nBlocks = nBlocks
@@ -299,6 +302,20 @@ func (d *DeviceQwen4Attention) ensureQSA(maxSeq, T, r, block, budget, idxDim, nI
 	}
 	if chunked {
 		if s.raw, err = d.be.Upload(compute.NewF32(idxDim, r)); err != nil {
+			s.release(d.be)
+			return err
+		}
+		superR := r * 64
+		s.maxSupers = maxSeq/superR + 2
+		if s.superPooled, err = d.be.Upload(compute.NewF32(idxDim, s.maxSupers)); err != nil {
+			s.release(d.be)
+			return err
+		}
+		if s.superPos, err = d.be.Upload(compute.NewF32(s.maxSupers)); err != nil {
+			s.release(d.be)
+			return err
+		}
+		if s.superRaw, err = d.be.Upload(compute.NewF32(idxDim, superR)); err != nil {
 			s.release(d.be)
 			return err
 		}
@@ -350,6 +367,9 @@ func (d *DeviceQwen4Attention) qsaDeviceSelect(qbe compute.Qwen4QSABackend, qRaw
 		d.qsa.nGroups = baseGroup + (rawCount+T)/r
 		d.qsa.rawCount = newRaw
 		d.qsa.groupPos = newPos
+		if err := d.superPool(qbe, kRaw, positions, qcPool); err != nil {
+			return nil, err
+		}
 	} else {
 		if err := qbe.QSAPool(kRaw, d.indexerKNormB, d.qsa.pooled, d.qsa.pooledPos, positions, qcPool, 0); err != nil {
 			return nil, err
@@ -519,6 +539,27 @@ func (d *DeviceQwen4Attention) qsaDeviceBackward(ctx *qwen4AttentionCtx, qbe com
 	return dQ, dK, dV, nil
 }
 
+func (d *DeviceQwen4Attention) superPool(qbe compute.Qwen4QSABackend, kRaw compute.Buffer, positions []int32, qc compute.Qwen4QSAConfig) error {
+	r := qc.R
+	superR := r * qwen4.QSASuperSize()
+	if len(positions) < superR {
+		return nil
+	}
+	superCfg := qc
+	superCfg.R = superR
+	superCfg.NGroups = d.qsa.maxSupers
+	newRaw, newPos, err := qbe.QSAPoolChunk(kRaw, d.indexerKNormB, d.qsa.superRaw,
+		d.qsa.superPooled, d.qsa.superPos, positions, superCfg, d.qsa.nSupers,
+		d.qsa.superRawCount, d.qsa.superGroupPos)
+	if err != nil {
+		return err
+	}
+	d.qsa.nSupers += (d.qsa.superRawCount + len(positions)) / superR
+	d.qsa.superRawCount = newRaw
+	d.qsa.superGroupPos = newPos
+	return nil
+}
+
 // qsaDeviceAppendKeys feeds the indexer keys of a dense chunk into the
 // persistent QSA pool state. It mirrors the host path, which appends keys even
 // when the chunk is still on dense attention.
@@ -560,5 +601,5 @@ func (d *DeviceQwen4Attention) qsaDeviceAppendKeys(qbe compute.Qwen4QSABackend, 
 	d.qsa.nGroups = baseGroup + (rawCount+T)/r
 	d.qsa.rawCount = newRaw
 	d.qsa.groupPos = newPos
-	return nil
+	return d.superPool(qbe, kRaw, positions, qc)
 }

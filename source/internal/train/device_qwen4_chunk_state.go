@@ -16,9 +16,9 @@ import (
 // qwen4ChunkStateVersion is bumped whenever the chunk-state layout changes.
 const (
 	qwen4ChunkStateMagic      = "QWCHNK1\n"
-	qwen4ChunkStateVersion    = 2
+	qwen4ChunkStateVersion    = 3
 	qwen4ChunkTrainingMagic   = "QWCHKT1\n"
-	qwen4ChunkTrainingVersion = 2
+	qwen4ChunkTrainingVersion = 3
 
 	chunkKindNone = 0
 	chunkKindAttn = 1
@@ -262,6 +262,28 @@ func saveChunkAttention(w *chunkStateWriter, d *DeviceQwen4Attention) {
 		return
 	}
 	w.f32s(raw)
+	superR := d.cfg.CompressRatio(d.il) * qwen4.QSASuperSize()
+	w.u32(uint32(qsa.nSupers))
+	w.u32(uint32(qsa.superRawCount))
+	w.i32(qsa.superGroupPos)
+	superPooled, err := chunkDownloadView(d.be, qsa.superPooled, []int{idxDim, qsa.nSupers})
+	if err != nil {
+		w.err = err
+		return
+	}
+	w.f32s(superPooled)
+	superPos, err := chunkDownloadView(d.be, qsa.superPos, []int{qsa.nSupers})
+	if err != nil {
+		w.err = err
+		return
+	}
+	w.f32s(superPos)
+	superRaw, err := chunkDownloadView(d.be, qsa.superRaw, []int{idxDim, superR})
+	if err != nil {
+		w.err = err
+		return
+	}
+	w.f32s(superRaw)
 }
 
 func saveChunkGDN(w *chunkStateWriter, d *DeviceQwen4GDN) {
@@ -404,6 +426,27 @@ func loadChunkAttention(r *chunkStateReader, d *DeviceQwen4Attention, graphT, ma
 			return fmt.Errorf("train: QSA raw state size %d", len(raw))
 		}
 	}
+	var nSupers, superRawCount int
+	var superGroupPos int32
+	var superPooled, superPos, superRaw []float32
+	superR := d.cfg.CompressRatio(d.il) * qwen4.QSASuperSize()
+	if hasQSA {
+		nSupers = int(r.u32())
+		superRawCount = int(r.u32())
+		superGroupPos = r.i32()
+		superPooled = r.f32s()
+		if len(superPooled) != d.cfg.IndexerDim*nSupers {
+			return fmt.Errorf("train: QSA super pooled size %d", len(superPooled))
+		}
+		superPos = r.f32s()
+		if len(superPos) != nSupers {
+			return fmt.Errorf("train: QSA super position size %d", len(superPos))
+		}
+		superRaw = r.f32s()
+		if len(superRaw) != d.cfg.IndexerDim*superR {
+			return fmt.Errorf("train: QSA super raw size %d", len(superRaw))
+		}
+	}
 	if r.err != nil {
 		return r.err
 	}
@@ -475,9 +518,24 @@ func loadChunkAttention(r *chunkStateReader, d *DeviceQwen4Attention, graphT, ma
 	if err := chunkUploadView(d.be, d.qsa.raw, []int{rv, idxDim}, raw); err != nil {
 		return err
 	}
+	if nSupers > d.qsa.maxSupers {
+		return fmt.Errorf("train: QSA super count %d exceeds capacity %d", nSupers, d.qsa.maxSupers)
+	}
+	if err := chunkUploadView(d.be, d.qsa.superPooled, []int{idxDim, nSupers}, superPooled); err != nil {
+		return err
+	}
+	if err := chunkUploadView(d.be, d.qsa.superPos, []int{nSupers}, superPos); err != nil {
+		return err
+	}
+	if err := chunkUploadView(d.be, d.qsa.superRaw, []int{idxDim, superR}, superRaw); err != nil {
+		return err
+	}
 	d.qsa.nGroups = nGroups
 	d.qsa.rawCount = rawCount
 	d.qsa.groupPos = groupPos
+	d.qsa.nSupers = nSupers
+	d.qsa.superRawCount = superRawCount
+	d.qsa.superGroupPos = superGroupPos
 	return nil
 }
 

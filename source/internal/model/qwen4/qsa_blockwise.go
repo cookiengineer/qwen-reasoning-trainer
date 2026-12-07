@@ -434,3 +434,14 @@ func RestoreQSAState(d QSAStateSnapshot) *QSAState {
 	}
 	return s
 }
+
+// QSASuperSize returns how many compression groups form one hierarchy
+// super-group. QWEN4_QSA_SUPER overrides the default of 64.
+func QSASuperSize() int {
+	if v := os.Getenv("QWEN4_QSA_SUPER"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 64
+}

@@ -731,6 +731,7 @@ type buffer struct {
 	// when it is not tracked. Free clears the slot so EndScope does not free a
 	// buffer the owning op already released.
 	scopeIdx int
+	freed    bool
 	size     uint64
 	// offset is the byte offset of this (possibly shared) view inside the
 	// underlying Vulkan buffer. Descriptors bind at this offset and shaders see
@@ -1298,6 +1299,7 @@ func (b *Backend) poolGet(key poolKey) (*buffer, bool) {
 	buf := list[len(list)-1]
 	b.pool[key] = list[:len(list)-1]
 	b.poolBytes -= buf.size
+	buf.freed = false
 	b.stats.PoolHits++
 	return buf, true
 }

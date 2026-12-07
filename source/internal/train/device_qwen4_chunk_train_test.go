@@ -1047,3 +1047,76 @@ func TestDeviceQwen4HostKVCheckpoint(t *testing.T) {
 	}
 	compareChunkGradMaps(t, be, chunkGradByName(full, wantGrads, wantMTP), chunkGradByName(dst, gotGrads, gotMTP))
 }
+
+func TestDeviceQwen4SuperPoolState(t *testing.T) {
+	t.Setenv("QWEN4_QSA_DEVICE", "1")
+	backends := []struct {
+		name string
+		open func() (compute.Backend, error)
+	}{
+		{"cpu", func() (compute.Backend, error) { return cpu.New(), nil }},
+		{"vulkan", func() (compute.Backend, error) { return vulkan.New() }},
+	}
+	const T, chunk, super = 256, 128, 128
+	tokens, targets, positions := qwen4ChunkExample(T)
+	for _, bc := range backends {
+		t.Run(bc.name, func(t *testing.T) {
+			be, err := bc.open()
+			if err != nil {
+				t.Skipf("%s unavailable: %v", bc.name, err)
+			}
+			defer be.Close()
+			cfg, w := tinyQwen4Weights(t)
+			lo := Qwen4LoRA()
+			lo.Rank = 16
+			lo.Alpha = 32
+			m, err := NewDeviceQwen4Model(be, cfg, w, chunk, lo, 31)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Free()
+			m.SetQSA(true)
+			if err := m.SetChunkSize(chunk); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.PrepareChunked(T); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, _, err := m.ForwardBackward(tokens, targets, positions); err != nil {
+				t.Fatal(err)
+			}
+			qsa := m.layers[1].attn.qsa
+			if qsa == nil {
+				t.Fatal("no QSA state")
+			}
+			if qsa.nSupers != T/super {
+				t.Fatalf("super groups %d, want %d", qsa.nSupers, T/super)
+			}
+			if qsa.superRawCount != 0 {
+				t.Fatalf("unexpected super raw count %d", qsa.superRawCount)
+			}
+			path := filepath.Join(t.TempDir(), "super.state")
+			if err := m.SaveChunkState(path); err != nil {
+				t.Fatal(err)
+			}
+			m2, err := NewDeviceQwen4Model(be, cfg, w, chunk, lo, 32)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m2.Free()
+			m2.SetQSA(true)
+			if err := m2.SetChunkSize(chunk); err != nil {
+				t.Fatal(err)
+			}
+			if err := m2.PrepareChunked(T); err != nil {
+				t.Fatal(err)
+			}
+			if err := m2.LoadChunkStateFor(path, T); err != nil {
+				t.Fatal(err)
+			}
+			if m2.layers[1].attn.qsa.nSupers != qsa.nSupers {
+				t.Fatalf("restored super groups %d != %d", m2.layers[1].attn.qsa.nSupers, qsa.nSupers)
+			}
+		})
+	}
+}
