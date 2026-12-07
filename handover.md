@@ -12,6 +12,7 @@ Current state:
 Last verified commits:
 
 ```
+2163ec6 :zap: Add indexed QSA selected attention
 244aed3 :sparkles: Add host-offloaded KV cache option
 3f0ad88 :zap: Fit chunked Qwen4 training in 48 GiB
 ae87dcd :sparkles: Resume long-context training at chunk boundaries
@@ -36,7 +37,7 @@ f525f82 :zap: Fix cached causal attention and batch speculative verification
 03c0a40 :zap: Stage Qwen4 gradients per accumulation microstep
 ```
 
-`make check` on `debby` is green at `244aed3`.
+`make check` on `debby` is green at `2163ec6`.
 
 ## Working Rules
 
