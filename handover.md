@@ -137,6 +137,100 @@ only by run-to-run GPU variation (the tiny-model parity tests match at 1e-5).
 Host Q8 removes the 10.9 GiB device prefix entirely; only the compact selection
 staging buffer stays in VRAM.
 
+## Findings and Rationale
+
+### Q8 K/V caches
+
+- The QSA cache is token-major `[token][nKV][headDim]` in both device and host
+  modes. Token-major makes resizing a prefix copy and lets the dense, indexed
+  and host-staging kernels share one addressing scheme.
+- Q8 encoding happens on the host. An earlier device append shader used `1/d`
+  and `packHalf2x16` and occasionally differed from the Go encoder because
+  Vulkan FP32 division is not correctly rounded. `KVAppend` now downloads the
+  F32 chunk, encodes with the shared `EncodeQ8_0KV` routine and `WriteKV`s the
+  bytes, so CPU, device and checkpoint caches are byte-identical.
+- `headDim % 64 == 0` is required: 34-byte blocks are assembled into 4-byte
+  words and each head's byte region must be word-aligned. The real model's 128
+  satisfies this.
+- Device Q8 uses the indexed selected-attention path. Host Q8 uses a compact
+  per-block union because the indexed kernel cannot read host memory. The union
+  is exactly the last query's selection: groups are block-shared and the causal
+  tail only grows, so every earlier query's list is a prefix of it.
+- Host Q8's dense bootstrap uploads the whole prefix (≤2051 tokens). The sparse
+  phase uploads only the per-block union (~9 MB/layer/chunk at 1M).
+- Q8 loss drift vs F32 is under 0.4% at 4096 tokens. Host vs device Q8 spreads
+  more (1.1495 vs 1.1570) because Q8 rounding near int8 ties amplifies
+  run-to-run kernel differences; tiny-model parity is exact at 1e-5.
+- Device and host Q8 are checkpoint kinds 2 and 3 but store identical raw
+  bytes. Chunk-state version is 4, so older checkpoints are rejected.
+
+### Transient, replay and the gradient bank
+
+- The old ~18 GiB per-chunk peak was the un-checkpointed activation graph, not
+  the K/V cache. Checkpointing keeps only the per-layer HC inputs and replays
+  the layer in backward. With the bank the 512-token peak is flat at
+  26.3–26.6 GiB.
+- Replay must not re-apply stateful work:
+  - attention replay skips KV append and QSA pooling; selection still uses the
+    post-chunk pool and the causal cutoff.
+  - GDN rotates two persistent recurrent buffers: the forward writes the new
+    state into the alternate buffer and swaps; replay swaps back so backward
+    sees the chunk-start state. Conv history is snapshotted.
+  - PLE snapshots `prev`/`convHist`; replay restores them.
+  - MTP is not replayed, so its activations stay resident. Trunk-only runs skip
+    the MTP attention in chunk state and `chunkSeqLen`.
+- Naive per-adapter `Scale` copies of checkpointed grads allocated thousands of
+  tiny Vulkan buffers; one seq-1024 run did not finish in 60 minutes. Gradients
+  now go into a preallocated per-adapter bank with in-place `AddInto`/`FillZero`
+  before each scratch reset. The same bank serves stream and non-stream modes.
+- `addGradBank` used to append one bank entry per size bucket, so
+  `ResetGradBank` zeroed only the first bucket and B-factor grads accumulated
+  across steps. Banks are now one slice per bank containing every bucket arena.
+- Scratch hazards found and fixed: gradient accumulators and optimizer moment
+  arenas must be allocated with scratch suspended, otherwise `ResetScratch`
+  invalidates them. Stage buffers and GDN/PLE state are allocated before
+  scratch for the same reason.
+- Persistent stage/cache/state buffers must be in the chunk scope keep list;
+  otherwise `EndScope` frees them between chunks and the Vulkan heap corrupts.
+
+### Selection, hierarchy and speed
+
+- Selection is block-shared: the device scores compressed groups per query
+  block, top-k selects groups, and each query expands groups plus its causal
+  tail. Hierarchy scores super-groups, expands members and refines with a host
+  scoring pass.
+- Host packing downloads block counts and expands to `[][]int32`. That is only
+  a few MB per chunk at 4096 and is not the dominant cost.
+- The dominant cost is that one workgroup handles one `(query, head)` and
+  re-reads the selected K/V union. Every query in a 128-token block shares the
+  union, so K/V is re-read ~128×. Block-shared tiling is the highest-value next
+  speedup; packing and top-k are secondary.
+- Flat top-k is single-thread per block; hierarchy reduces it to
+  `nBlocks × nSupers`. The local window is still absent from the device
+  selector.
+- A 1024-token graph is ~9% faster but peaks at 48.2 GiB, above the card
+  budget; 512 remains the safe default.
+
+### 1M
+
+- The 1M allocation-only run succeeds: 24.32 GiB device plus a 10.62 GiB host
+  Q8 cache, about 17 GiB of VRAM headroom. The F32 estimate is 40 GiB and does
+  not fit.
+- Time, not memory, is the 1M limiter: 14m27s for 4096 tokens at the safe
+  settings. A full 1M step is multi-day without further attention tiling or
+  larger-graph efficiency.
+- Host-Q8 checkpoints are ~10.9 GiB at 1M; save cadence and I/O still need
+  measuring.
+
+### Verification
+
+- CPU reference comes first: Q8 encode/decode, compact and indexed attention,
+  checkpoint kinds, host/device selection and chunk-stream bank parity.
+- `make check` on debby is green at `55c5d7e`. Real-model results are in the
+  table above. CPU checkpoint tests are exact; Vulkan comparisons use
+  tolerances for GPU reduction order, and plain Vulkan was confirmed
+  deterministic across repeat runs.
+
 ## Safe Debby Defaults
 
 - `QWEN4_CHUNK=512`
@@ -168,23 +262,59 @@ staging buffer stays in VRAM.
 
 ## Remaining Work
 
-1. **Per-chunk transient.** Activation checkpointing plus the preallocated
-   gradient bank removes the transient at seq 1024 (26.33 GiB peak). Extend the
-   measurement to 512k/1M; the 1M device estimate is now ~28 GiB. The remaining
-   cost at 1M is step time, not memory.
-2. **Device-side selection packing.** Replace host `[][]int32` expansion with
-   count/offset/pack kernels and keep only `selIdx`/`selOff` device buffers.
-3. **Parallel top-k.** Exact candidate-buffer merge for super/refined candidates;
-   deterministic tie-break by group index.
-4. **Quantized K/V cache.** Done for Q8_0 on device and host; checkpoints carry
-   raw bytes. Add Q4_K/other cache kinds only if Q8 still exceeds the VRAM
-   budget after the transient work.
-5. **1M acceptance.** Memory is validated: 24.32 GiB device plus a 10.62 GiB
-   host Q8 cache at 1M. Step time is the remaining limiter (~14.5 min at 4k
-   scales to days at 1M). A 1024-token graph is ~9% faster but peaks at 48.2 GiB
-   (over the card budget), so 512 remains the safe default. The next real
-   speedup is block-shared tiled attention (K/V reuse across a query block);
-   selection packing and parallel top-k are secondary.
+Priority order after `55c5d7e`. Numbers in parentheses are the measured
+baselines to beat.
+
+1. **Block-shared tiled attention (highest impact).** The selected-attention
+   kernels launch one workgroup per `(query, head)` and re-read the selected
+   K/V union for every query. Every query in a 128-token block shares the same
+   groups, so the current indexed/compact paths re-read K/V roughly 128 times.
+   - Add a forward/backward pair that tiles a query block against the shared
+     union, stages K/V tiles once, keeps an online-softmax state per query,
+     and applies each query's causal tail mask.
+   - Target both the device indexed path and the host compact path; keep the
+     per-query kernels as the reference.
+   - Acceptance: tiny-model and real seq-4096 loss/grad parity, deterministic
+     repeats, and a material 32k step-time reduction (goal ≥25% vs 14m27s at
+     4096).
+2. **Device-side selection packing.** Replace the host `[][]int32` expansion
+   and `packQSASelection` upload with count/offset/pack kernels; keep only
+   `selIdx`/`selOff` device buffers and download only the block counts.
+   - Hierarchy: upload the refined groups/counts into the pack input buffer.
+   - Keep the host compact path working from the same packed representation
+     (or add a union-gather kernel).
+   - Acceptance: selection parity with `QSASelectionFromGroups`, no host
+     per-query expansion, lower 32k host CPU/memory and PCIe traffic.
+3. **Parallel top-k and device refine.** Replace the single-thread-per-block
+   top-k with an exact parallel candidate merge, deterministic tie-break by
+   group index, and move `refineGroups` scoring to device if profiling shows
+   it dominates at 32k+.
+   - Acceptance: identical group sets/counts to the current kernels on random
+     and real data; stable repeated results.
+4. **Graph-size and scratch tuning.** A 1024-token graph is ~9% faster
+   (13m13s vs 14m27s) but peaks at 48.2 GiB. Try a chunk-scaled scratch budget
+   (`QWEN4_SCRATCH_GB=4/6/8`) and checkpoint granularity so 1024 stays under
+   ~42 GiB; keep 512 as the default if it cannot.
+   - Acceptance: 1024 peak ≤42 GiB, time below the 512 baseline, loss parity;
+     otherwise document 512 as the safe default.
+5. **Long-context time ladder and 1M target.** Memory is validated at 1M
+   (24.32 GiB device + 10.62 GiB host Q8). Run 32k → 128k → 512k with the
+   final attention/packing changes and record time, peak VRAM and host RSS.
+   - Define a practical 1M target (e.g. hours per step) and use the ladder to
+     decide between larger graphs, more streaming, or further attention tiling.
+6. **Hierarchy recall on real data.** Compare hierarchy selection against flat
+   and full attention at 32k/128k on the reasoning dataset; record selection
+   recall and loss/ppl deltas. Hierarchy is approximate and currently has no
+   real-data recall number.
+7. **MTP checkpointing when enabled.** `QWEN4_MTP_WEIGHT>0` still keeps MTP
+   activations resident during chunk replay. Add replay/snapshot support (or
+   document the MTP transient) before long-context MTP runs.
+8. **1M checkpoint I/O.** A host-Q8 chunk checkpoint is ~10.9 GiB. Measure
+   save/load time and consider chunked/lazy cache writes or a save cadence
+   that does not stall long runs.
+
+Q8_0 K/V is complete on device and host; Q4_K/Q5_K are only worth adding if Q8
+still misses the VRAM budget after items 1–4.
 
 ## Known Limits
 
@@ -193,13 +323,22 @@ staging buffer stays in VRAM.
   feeds QSA through a small compact staging buffer instead.
 - Host Q8 dense chunks upload the whole prefix (≤2051 tokens) each chunk; the
   sparse phase uploads only the per-block selection union.
-- Selection packing and group expansion are still host-side.
+- Selection packing and group expansion are still host-side; hierarchy refine
+  scoring is host-side too.
+- Selected attention launches one workgroup per `(query, head)` and re-reads
+  the block-shared K/V union for every query; block-shared tiling is not
+  implemented.
+- A 1024-token graph is ~9% faster but peaks at 48.2 GiB; 512 is the safe
+  default.
+- Q8 cache encoding is host-side to keep CPU/device/checkpoint bytes identical.
+- Chunk checkpoints use version 4; device Q8 is kind 2 and host Q8 kind 3.
 - Flat top-k is single-thread per block; hierarchy avoids the worst scans.
 - Local window is not included in the device selector.
 - Indexer Q/K gradients are zero because selection is non-differentiable.
-- Chunked checkpoint replay is per layer; MTP activations are still kept.
-- Scratch-arena allocations are suspended while gradient accumulators are
-  built, so accumulated grads survive `ResetScratch`.
+- Chunked checkpoint replay is per layer; MTP activations are still kept when
+  `QWEN4_MTP_WEIGHT>0`.
+- Scratch-arena allocations are suspended while gradient accumulators and
+  optimizer moments are built, so they survive `ResetScratch`.
 - Hierarchy is approximate; selection recall must be measured on real data.
 
 ## Files
