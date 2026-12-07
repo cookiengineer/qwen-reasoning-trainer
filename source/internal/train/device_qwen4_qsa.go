@@ -445,18 +445,57 @@ func (d *DeviceQwen4Attention) qsaDeviceAttention(ctx *qwen4AttentionCtx, qbe co
 	}
 	cfg := d.cfg
 	hd, nKV := cfg.HeadDim, cfg.NHeadKV
-	kSel, err := d.be.Upload(compute.NewF32(hd, nKV, total))
-	if err != nil {
-		d.be.Free(idxB)
-		d.be.Free(offB)
-		return nil, false, err
-	}
-	vSel, err := d.be.Upload(compute.NewF32(hd, nKV, total))
-	if err != nil {
-		d.be.Free(idxB)
-		d.be.Free(offB)
-		d.be.Free(kSel)
-		return nil, false, err
+	var kSel, vSel compute.Buffer
+	if d.kvHost {
+		row := hd * nKV
+		kh := make([]float32, total*row)
+		vh := make([]float32, total*row)
+		slot := 0
+		for _, list := range sel {
+			for _, tok := range list {
+				if tok < 0 || int(tok) >= d.kvLen {
+					d.be.Free(idxB)
+					d.be.Free(offB)
+					return nil, false, compute.ErrShape
+				}
+				src := int(tok) * row
+				copy(kh[slot*row:(slot+1)*row], d.kHost[src:src+row])
+				copy(vh[slot*row:(slot+1)*row], d.vHost[src:src+row])
+				slot++
+			}
+		}
+		if slot != total {
+			d.be.Free(idxB)
+			d.be.Free(offB)
+			return nil, false, fmt.Errorf("train: host KV selection %d != %d slots", slot, total)
+		}
+		kSel, err = d.be.Upload(&compute.Tensor{Dims: []int{hd, nKV, total}, F32: kh})
+		if err != nil {
+			d.be.Free(idxB)
+			d.be.Free(offB)
+			return nil, false, err
+		}
+		vSel, err = d.be.Upload(&compute.Tensor{Dims: []int{hd, nKV, total}, F32: vh})
+		if err != nil {
+			d.be.Free(idxB)
+			d.be.Free(offB)
+			d.be.Free(kSel)
+			return nil, false, err
+		}
+	} else {
+		kSel, err = d.be.Upload(compute.NewF32(hd, nKV, total))
+		if err != nil {
+			d.be.Free(idxB)
+			d.be.Free(offB)
+			return nil, false, err
+		}
+		vSel, err = d.be.Upload(compute.NewF32(hd, nKV, total))
+		if err != nil {
+			d.be.Free(idxB)
+			d.be.Free(offB)
+			d.be.Free(kSel)
+			return nil, false, err
+		}
 	}
 	out, err := d.be.Upload(compute.NewF32(hd, cfg.NHead, d.qsaSeqLen))
 	if err != nil {
@@ -474,17 +513,19 @@ func (d *DeviceQwen4Attention) qsaDeviceAttention(ctx *qwen4AttentionCtx, qbe co
 		HeadDim: hd, NHead: cfg.NHead, NHeadKV: nKV,
 		SeqLen: d.qsaSeqLen, TotalSel: total, MaxSel: maxSel, KVCacheLen: kvLen,
 	}
-	kc, vc := ctx.kR, ctx.vn
-	if ctx.kAttn != nil {
-		kc, vc = ctx.kAttn, ctx.vAttn
-	}
-	if err := qbe.QSAGather(kc, vc, idxB, offB, kSel, vSel, qc); err != nil {
-		d.be.Free(idxB)
-		d.be.Free(offB)
-		d.be.Free(kSel)
-		d.be.Free(vSel)
-		d.be.Free(out)
-		return nil, false, err
+	if !d.kvHost {
+		kc, vc := ctx.kR, ctx.vn
+		if ctx.kAttn != nil {
+			kc, vc = ctx.kAttn, ctx.vAttn
+		}
+		if err := qbe.QSAGather(kc, vc, idxB, offB, kSel, vSel, qc); err != nil {
+			d.be.Free(idxB)
+			d.be.Free(offB)
+			d.be.Free(kSel)
+			d.be.Free(vSel)
+			d.be.Free(out)
+			return nil, false, err
+		}
 	}
 	if err := qbe.QSAAttn(ctx.qR, kSel, vSel, offB, out, qc, d.scale); err != nil {
 		d.be.Free(idxB)

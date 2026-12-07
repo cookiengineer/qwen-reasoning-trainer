@@ -347,6 +347,13 @@ func (d *DeviceQwen4MTP) assignNames(w *qwen4.Weights, loCfg LoRAConfig) error {
 	return nil
 }
 
+// SetHostKV uses a host-resident MTP K/V prefix cache.
+func (d *DeviceQwen4MTP) SetHostKV(on bool) {
+	if d.attn != nil {
+		d.attn.SetHostKV(on)
+	}
+}
+
 // SetChunked enables the persistent KV cache on the MTP attention block.
 func (d *DeviceQwen4MTP) SetChunked(on bool) {
 	if d.attn != nil {

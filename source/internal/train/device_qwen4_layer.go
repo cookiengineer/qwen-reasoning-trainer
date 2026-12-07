@@ -1031,6 +1031,19 @@ func (m *DeviceQwen4Model) SetChunkSize(n int) error {
 	return nil
 }
 
+// SetHostKV selects host-resident F32 K/V prefix caches for chunked attention.
+// Call before PrepareChunked so no device K/V cache is allocated.
+func (m *DeviceQwen4Model) SetHostKV(on bool) {
+	for _, l := range m.layers {
+		if l.attn != nil {
+			l.attn.SetHostKV(on)
+		}
+	}
+	if m.mtp != nil {
+		m.mtp.SetHostKV(on)
+	}
+}
+
 // PrepareChunked allocates the persistent chunk state before the scratch arena
 // is enabled. KV caches and QSA/GDN state must not be carved from the scratch
 // arena, because ResetScratch rewinds it between chunks.

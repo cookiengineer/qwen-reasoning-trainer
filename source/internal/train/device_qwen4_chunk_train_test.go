@@ -910,3 +910,132 @@ func TestDeviceQwen4ChunkedScratchStability(t *testing.T) {
 		t.Fatalf("scratch gradient shape mismatch")
 	}
 }
+
+func TestDeviceQwen4HostKVChunked(t *testing.T) {
+	t.Setenv("QWEN4_QSA_DEVICE", "1")
+	backends := []struct {
+		name string
+		open func() (compute.Backend, error)
+	}{
+		{"cpu", func() (compute.Backend, error) { return cpu.New(), nil }},
+		{"vulkan", func() (compute.Backend, error) { return vulkan.New() }},
+	}
+	const T, chunk = 12, 6
+	tokens, targets, positions := qwen4ChunkExample(T)
+	for _, bc := range backends {
+		t.Run(bc.name, func(t *testing.T) {
+			be, err := bc.open()
+			if err != nil {
+				t.Skipf("%s unavailable: %v", bc.name, err)
+			}
+			defer be.Close()
+			cfg, w := tinyQwen4Weights(t)
+			lo := Qwen4LoRA()
+			lo.Rank = 16
+			lo.Alpha = 32
+			run := func(hostKV bool) (*DeviceQwen4Model, float32, []*qwen4LayerGrads, *qwen4MTPGrads) {
+				m, err := NewDeviceQwen4Model(be, cfg, w, chunk, lo, 21)
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.SetQSA(false)
+				m.SetHostKV(hostKV)
+				if err := m.SetChunkSize(chunk); err != nil {
+					t.Fatal(err)
+				}
+				if err := m.PrepareChunked(T); err != nil {
+					t.Fatal(err)
+				}
+				loss, lg, mg, err := m.ForwardBackward(tokens, targets, positions)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Keep buffers alive until the comparison below; models share the
+				// same backend and must not be freed before download.
+				return m, loss, lg, mg
+			}
+			devModel, devLoss, devGrads, devMTP := run(false)
+			hostModel, hostLoss, hostGrads, hostMTP := run(true)
+			defer devModel.Free()
+			defer hostModel.Free()
+			if math.Abs(float64(devLoss-hostLoss)) > 1e-5*math.Max(1, math.Abs(float64(devLoss))) {
+				t.Fatalf("host KV loss %g != device %g", hostLoss, devLoss)
+			}
+			devMap := chunkGradByName(devModel, devGrads, devMTP)
+			hostMap := chunkGradByName(hostModel, hostGrads, hostMTP)
+			for name, a := range devMap {
+				b, ok := hostMap[name]
+				if !ok {
+					t.Fatalf("missing host-KV gradient %s", name)
+				}
+				x, _ := be.Download(a.dA)
+				y, _ := be.Download(b.dA)
+				for i := range x.F32 {
+					if math.Abs(float64(x.F32[i]-y.F32[i])) > 1e-4*math.Max(1, math.Abs(float64(x.F32[i]))) {
+						t.Fatalf("%s host-KV grad [%d]: %g != %g", name, i, y.F32[i], x.F32[i])
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestDeviceQwen4HostKVCheckpoint(t *testing.T) {
+	be, err := vulkan.New()
+	if err != nil {
+		t.Skip(err)
+	}
+	defer be.Close()
+	cfg, w := tinyQwen4Weights(t)
+	lo := Qwen4LoRA()
+	lo.Rank = 16
+	lo.Alpha = 32
+	const T, chunk = 12, 6
+	tokens, targets, positions := qwen4ChunkExample(T)
+	newModel := func() *DeviceQwen4Model {
+		m, err := NewDeviceQwen4Model(be, cfg, w, chunk, lo, 23)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.SetQSA(false)
+		m.SetHostKV(true)
+		if err := m.SetChunkSize(chunk); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.PrepareChunked(T); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	full := newModel()
+	defer full.Free()
+	if _, _, _, err := full.ForwardBackwardChunkedRange(tokens, targets, positions, 0, chunk); err != nil {
+		t.Fatal(err)
+	}
+	wantLoss, wantGrads, wantMTP, err := full.ForwardBackwardChunkedRange(tokens, targets, positions, chunk, T)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := newModel()
+	if _, _, _, err := src.ForwardBackwardChunkedRange(tokens, targets, positions, 0, chunk); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "hostkv.state")
+	if err := src.SaveChunkState(path); err != nil {
+		t.Fatal(err)
+	}
+	src.Free()
+	dst := newModel()
+	defer dst.Free()
+	if err := dst.LoadChunkStateFor(path, T); err != nil {
+		t.Fatal(err)
+	}
+	gotLoss, gotGrads, gotMTP, err := dst.ForwardBackwardChunkedRange(tokens, targets, positions, chunk, T)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(float64(gotLoss-wantLoss)) > 1e-5*math.Max(1, math.Abs(float64(wantLoss))) {
+		t.Fatalf("host KV restored loss %g != %g", gotLoss, wantLoss)
+	}
+	compareChunkGradMaps(t, be, chunkGradByName(full, wantGrads, wantMTP), chunkGradByName(dst, gotGrads, gotMTP))
+}

@@ -1687,10 +1687,26 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 		}
 	}
 	if graphT != T {
+		fullAttn := 0
+		for il := 0; il < qcfg.NLayer; il++ {
+			if !qcfg.IsRecurrent(il) {
+				fullAttn++
+			}
+		}
+		kvBytes := uint64(fullAttn) * 2 * uint64(qcfg.HeadDim) * uint64(qcfg.NHeadKV) * uint64(T) * 4
+		hostKV := os.Getenv("QWEN4_KV_HOST") == "1"
+		dm.SetHostKV(hostKV)
+		if hostKV {
+			// Host K/V currently feeds dense chunk attention only; QSA still
+			// materialises per-query selected K/V.
+			dm.SetQSA(false)
+			fmt.Fprintln(stderr, "note: host KV mode disables QSA and uses dense chunk attention")
+		}
 		if err := dm.SetChunkSize(graphT); err != nil {
 			fmt.Fprintln(stderr, "error:", err)
 			return 1
 		}
+		fmt.Fprintf(stderr, "KV cache: host=%v, estimated F32 prefix %s at %d tokens\n", hostKV, humanBytes(int64(kvBytes)), T)
 		stream = os.Getenv("QWEN4_CHUNK_STREAM") == "1"
 		fmt.Fprintf(stderr, "chunked training enabled: %d-token chunks over %d-token examples\n", graphT, T)
 		if stream {

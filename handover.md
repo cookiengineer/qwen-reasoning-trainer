@@ -256,12 +256,17 @@ Phase 4 device chunking is complete for forward and backward attention:
   after merge
 - 48 GiB profile: 512-token graph/chunk, 2 GiB scratch, 1 GiB pool; real 35B
   Qwen4 at seq 1024/2048 matches full-sequence loss and peaks at 44.82/44.88 GiB
+- `QWEN4_KV_HOST=1` adds a checkpointed host F32 prefix cache for dense chunk
+  attention; it disables QSA. Real 35B seq 1024 matches device-KV loss and
+  peaks at 44.82 GiB
+- host KV does not yet help QSA: selected attention materialises per-query
+  selected K/V, several GiB per layer above ~2k tokens. QSA needs block-shared
+  or indexed selected attention, not just a different cache location
 - 1M remains blocked by the ~41 GiB F32 K/V cache for the ten full-attention
-  layers (model + cache exceeds 48 GiB); quantized or host-offloaded K/V is
-  required in addition to the selection scaling
+  layers; a quantized device cache is the likely final form
 
-Next: parallel 1M top-k, device selection packing, two-level hierarchy, and a
-quantized/offloaded KV cache for 1M.
+Next: block-shared/indexed QSA attention for selected K/V, then parallel 1M
+top-k, device selection packing, two-level hierarchy and a quantized cache.
 
 ### Target Design
 

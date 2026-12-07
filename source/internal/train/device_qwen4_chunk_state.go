@@ -16,9 +16,9 @@ import (
 // qwen4ChunkStateVersion is bumped whenever the chunk-state layout changes.
 const (
 	qwen4ChunkStateMagic      = "QWCHNK1\n"
-	qwen4ChunkStateVersion    = 1
+	qwen4ChunkStateVersion    = 2
 	qwen4ChunkTrainingMagic   = "QWCHKT1\n"
-	qwen4ChunkTrainingVersion = 1
+	qwen4ChunkTrainingVersion = 2
 
 	chunkKindNone = 0
 	chunkKindAttn = 1
@@ -164,7 +164,15 @@ func (m *DeviceQwen4Model) chunkSeqLen() (int, error) {
 		if d == nil {
 			return nil
 		}
-		if !d.chunked || d.kCache == nil {
+		if !d.chunked {
+			return fmt.Errorf("train: attention chunk state is not initialised")
+		}
+		if d.kvHost {
+			row := d.cfg.HeadDim * d.cfg.NHeadKV
+			if len(d.kHost) != row*d.kvLen || len(d.vHost) != row*d.kvLen {
+				return fmt.Errorf("train: host KV length %d/%d for cache %d", len(d.kHost)/row, len(d.vHost)/row, d.kvLen)
+			}
+		} else if d.kCache == nil {
 			return fmt.Errorf("train: attention chunk state is not initialised")
 		}
 		if seq < 0 {
@@ -193,19 +201,34 @@ func (m *DeviceQwen4Model) chunkSeqLen() (int, error) {
 func saveChunkAttention(w *chunkStateWriter, d *DeviceQwen4Attention) {
 	hd, nKV := d.cfg.HeadDim, d.cfg.NHeadKV
 	w.u32(uint32(d.kvLen))
+	kind := uint32(0)
+	if d.kvHost {
+		kind = 1
+	}
+	w.u32(kind)
 	if d.kvLen > 0 {
-		k, err := chunkDownloadView(d.be, d.kCache, []int{hd, nKV, d.kvLen})
-		if err != nil {
-			w.err = err
-			return
+		if d.kvHost {
+			row := hd * nKV
+			if len(d.kHost) != row*d.kvLen || len(d.vHost) != row*d.kvLen {
+				w.err = fmt.Errorf("train: host KV length %d/%d for cache %d", len(d.kHost), len(d.vHost), d.kvLen)
+				return
+			}
+			w.f32s(d.kHost)
+			w.f32s(d.vHost)
+		} else {
+			k, err := chunkDownloadView(d.be, d.kCache, []int{hd, nKV, d.kvLen})
+			if err != nil {
+				w.err = err
+				return
+			}
+			w.f32s(k)
+			v, err := chunkDownloadView(d.be, d.vCache, []int{hd, nKV, d.kvLen})
+			if err != nil {
+				w.err = err
+				return
+			}
+			w.f32s(v)
 		}
-		w.f32s(k)
-		v, err := chunkDownloadView(d.be, d.vCache, []int{hd, nKV, d.kvLen})
-		if err != nil {
-			w.err = err
-			return
-		}
-		w.f32s(v)
 	} else {
 		w.f32s(nil)
 		w.f32s(nil)
@@ -356,6 +379,7 @@ func (m *DeviceQwen4Model) SaveChunkCheckpoint(path string, meta ChunkTrainMeta)
 
 func loadChunkAttention(r *chunkStateReader, d *DeviceQwen4Attention, graphT, maxSeq int) error {
 	kvLen := int(r.u32())
+	cacheKind := r.u32()
 	k := r.f32s()
 	v := r.f32s()
 	hasQSA := r.u32() == 1
@@ -395,16 +419,30 @@ func loadChunkAttention(r *chunkStateReader, d *DeviceQwen4Attention, graphT, ma
 		capacity = graphT
 	}
 	d.SetChunked(true)
-	if err := d.SetChunkCapacity(capacity); err != nil {
-		return err
-	}
-	if kvLen > 0 {
-		if err := chunkUploadView(d.be, d.kCache, []int{hd, nKV, kvLen}, k); err != nil {
+	switch cacheKind {
+	case 0:
+		d.SetHostKV(false)
+		if err := d.SetChunkCapacity(capacity); err != nil {
 			return err
 		}
-		if err := chunkUploadView(d.be, d.vCache, []int{hd, nKV, kvLen}, v); err != nil {
+		if kvLen > 0 {
+			if err := chunkUploadView(d.be, d.kCache, []int{hd, nKV, kvLen}, k); err != nil {
+				return err
+			}
+			if err := chunkUploadView(d.be, d.vCache, []int{hd, nKV, kvLen}, v); err != nil {
+				return err
+			}
+		}
+	case 1:
+		d.SetHostKV(true)
+		if err := d.SetChunkCapacity(capacity); err != nil {
 			return err
 		}
+		row := hd * nKV
+		d.kHost = append(d.kHost[:0], k[:row*kvLen]...)
+		d.vHost = append(d.vHost[:0], v[:row*kvLen]...)
+	default:
+		return fmt.Errorf("train: unknown KV cache kind %d", cacheKind)
 	}
 	d.kvLen = kvLen
 	if !hasQSA {

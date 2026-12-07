@@ -34,8 +34,10 @@ type DeviceQwen4Attention struct {
 
 	// Optional persistent KV cache for chunked prefill/inference.
 	chunked        bool
+	kvHost         bool
 	kvCap, kvLen   int
 	kCache, vCache compute.Buffer
+	kHost, vHost   []float32
 }
 
 func NewDeviceQwen4Attention(be compute.Backend, cfg *qwen4.Config, lw *qwen4.LayerWeights, il int, loCfg LoRAConfig, seed uint64) (*DeviceQwen4Attention, error) {
@@ -89,10 +91,39 @@ func (d *DeviceQwen4Attention) SetChunked(on bool) {
 	d.chunked = on
 }
 
+// SetHostKV selects a host-resident F32 prefix cache. Use this for long
+// contexts when the device K/V cache would exceed VRAM.
+func (d *DeviceQwen4Attention) SetHostKV(on bool) {
+	if d.kvHost == on {
+		return
+	}
+	d.kvHost = on
+	d.kvLen = 0
+	d.kHost, d.vHost = nil, nil
+	if on {
+		freeBufs(d.be, &d.kCache, &d.vCache)
+		d.kvCap = 0
+	}
+}
+
 // SetChunkCapacity allocates the persistent KV cache for maxSeq tokens.
 func (d *DeviceQwen4Attention) SetChunkCapacity(maxSeq int) error {
 	if maxSeq <= 0 {
 		return fmt.Errorf("train: invalid chunk capacity %d", maxSeq)
+	}
+	if d.kvHost {
+		if maxSeq > d.qsaMaxSeq {
+			d.qsaMaxSeq = maxSeq
+		}
+		d.kvCap = maxSeq
+		row := d.cfg.HeadDim * d.cfg.NHeadKV
+		if cap(d.kHost) < row*maxSeq {
+			d.kHost = make([]float32, 0, row*maxSeq)
+		}
+		if cap(d.vHost) < row*maxSeq {
+			d.vHost = make([]float32, 0, row*maxSeq)
+		}
+		return nil
 	}
 	if d.kCache != nil && d.kvCap >= maxSeq {
 		if maxSeq > d.qsaMaxSeq {
@@ -110,6 +141,12 @@ func (d *DeviceQwen4Attention) SetChunkCapacity(maxSeq int) error {
 // ResetChunk clears the prefix without releasing the cache/state buffers.
 func (d *DeviceQwen4Attention) ResetChunk() {
 	d.kvLen = 0
+	if d.kHost != nil {
+		d.kHost = d.kHost[:0]
+	}
+	if d.vHost != nil {
+		d.vHost = d.vHost[:0]
+	}
 	if d.qsa != nil {
 		d.qsa.nGroups = 0
 		d.qsa.rawCount = 0
@@ -172,6 +209,7 @@ func (d *DeviceQwen4Attention) ensureKVCap(n int) error {
 
 func (d *DeviceQwen4Attention) releaseKV() {
 	freeBufs(d.be, &d.kCache, &d.vCache)
+	d.kHost, d.vHost = nil, nil
 	d.kvCap, d.kvLen = 0, 0
 }
 
@@ -246,29 +284,47 @@ func (d *DeviceQwen4Attention) Forward(x compute.Buffer, positions []int32) (*qw
 		if prefix != d.kvLen {
 			return nil, fmt.Errorf("train: non-contiguous chunk prefix %d, cache %d", prefix, d.kvLen)
 		}
-		if err := d.ensureKVCap(prefix + T); err != nil {
-			return nil, err
-		}
-		kvbe, ok := be.(compute.Qwen4KVBackend)
-		if !ok {
-			return nil, fmt.Errorf("train: backend lacks Qwen4KVBackend")
-		}
-		if err := kvbe.KVAppend(d.kCache, ctx.kR, hd, cfg.NHeadKV, prefix, T); err != nil {
-			return nil, err
-		}
-		if err := kvbe.KVAppend(d.vCache, ctx.vn, hd, cfg.NHeadKV, prefix, T); err != nil {
-			return nil, err
-		}
-		d.kvLen = prefix + T
-		viewer, ok := be.(compute.WeightViewBackend)
-		if !ok {
-			return nil, fmt.Errorf("train: backend lacks WeightViewBackend")
-		}
-		if ctx.kAttn, err = viewer.WeightView(d.kCache, 0, []int{hd, cfg.NHeadKV, d.kvLen}); err != nil {
-			return nil, err
-		}
-		if ctx.vAttn, err = viewer.WeightView(d.vCache, 0, []int{hd, cfg.NHeadKV, d.kvLen}); err != nil {
-			return nil, err
+		if d.kvHost {
+			row := hd * cfg.NHeadKV
+			if len(d.kHost) != row*prefix || len(d.vHost) != row*prefix {
+				return nil, fmt.Errorf("train: host KV prefix %d, cache %d/%d", prefix, len(d.kHost)/row, len(d.vHost)/row)
+			}
+			kt, err := be.Download(ctx.kR)
+			if err != nil {
+				return nil, err
+			}
+			vt, err := be.Download(ctx.vn)
+			if err != nil {
+				return nil, err
+			}
+			d.kHost = append(d.kHost, kt.F32...)
+			d.vHost = append(d.vHost, vt.F32...)
+			d.kvLen = prefix + T
+		} else {
+			if err := d.ensureKVCap(prefix + T); err != nil {
+				return nil, err
+			}
+			kvbe, ok := be.(compute.Qwen4KVBackend)
+			if !ok {
+				return nil, fmt.Errorf("train: backend lacks Qwen4KVBackend")
+			}
+			if err := kvbe.KVAppend(d.kCache, ctx.kR, hd, cfg.NHeadKV, prefix, T); err != nil {
+				return nil, err
+			}
+			if err := kvbe.KVAppend(d.vCache, ctx.vn, hd, cfg.NHeadKV, prefix, T); err != nil {
+				return nil, err
+			}
+			d.kvLen = prefix + T
+			viewer, ok := be.(compute.WeightViewBackend)
+			if !ok {
+				return nil, fmt.Errorf("train: backend lacks WeightViewBackend")
+			}
+			if ctx.kAttn, err = viewer.WeightView(d.kCache, 0, []int{hd, cfg.NHeadKV, d.kvLen}); err != nil {
+				return nil, err
+			}
+			if ctx.vAttn, err = viewer.WeightView(d.vCache, 0, []int{hd, cfg.NHeadKV, d.kvLen}); err != nil {
+				return nil, err
+			}
 		}
 	}
 	total := T
@@ -276,6 +332,9 @@ func (d *DeviceQwen4Attention) Forward(x compute.Buffer, positions []int32) (*qw
 		total = d.kvLen
 	}
 	useQSA := d.qsaEnabled && d.hasQSA && total > cfg.IndexerTopK+cfg.CompressRatio(d.il)-1
+	if d.kvHost && useQSA {
+		return nil, fmt.Errorf("train: host KV with QSA needs block-shared indexed attention")
+	}
 	if d.chunked && d.hasQSA && !useQSA && qwen4.QSADeviceEnabled() {
 		if qbe, ok := be.(compute.Qwen4QSABackend); ok {
 			if err := d.qsaDeviceAppendKeys(qbe, ctx.x, positions); err != nil {
@@ -288,6 +347,20 @@ func (d *DeviceQwen4Attention) Forward(x compute.Buffer, positions []int32) (*qw
 	}
 	if useQSA {
 		ctx.attn0, ctx.qsaSel, err = d.qsaForward(ctx, positions)
+	} else if d.kvHost {
+		kt := &compute.Tensor{Dims: []int{hd, cfg.NHeadKV, d.kvLen}, F32: d.kHost}
+		if ctx.kAttn, err = be.Upload(kt); err != nil {
+			return nil, err
+		}
+		vt := &compute.Tensor{Dims: []int{hd, cfg.NHeadKV, d.kvLen}, F32: d.vHost}
+		if ctx.vAttn, err = be.Upload(vt); err != nil {
+			return nil, err
+		}
+		if cb, ok := be.(compute.Qwen4ChunkAttnBackend); ok {
+			ctx.attn0, err = cb.AttentionChunk(ctx.qR, ctx.kAttn, ctx.vAttn, cfg.NHead, cfg.NHeadKV, d.scale)
+		} else {
+			ctx.attn0, err = be.Attention(ctx.qR, ctx.kAttn, ctx.vAttn, cfg.NHead, cfg.NHeadKV, d.scale, true)
+		}
 	} else if ctx.kAttn != nil {
 		if cb, ok := be.(compute.Qwen4ChunkAttnBackend); ok {
 			ctx.attn0, err = cb.AttentionChunk(ctx.qR, ctx.kAttn, ctx.vAttn, cfg.NHead, cfg.NHeadKV, d.scale)
