@@ -280,7 +280,7 @@ func (m *DeviceQwen4Model) chunkSeqLen() (int, error) {
 			return 0, err
 		}
 	}
-	if m.mtp != nil {
+	if m.mtp != nil && m.MTPWeight > 0 {
 		if err := check(m.mtp.attn); err != nil {
 			return 0, err
 		}
@@ -448,7 +448,7 @@ func (m *DeviceQwen4Model) writeChunkStateBody(w *chunkStateWriter) error {
 	w.u32(uint32(seq))
 	w.u32(uint32(len(m.layers)))
 	hasMTP := 0
-	if m.mtp != nil {
+	if m.mtp != nil && m.MTPWeight > 0 {
 		hasMTP = 1
 	}
 	w.u32(uint32(hasMTP))
@@ -477,7 +477,7 @@ func (m *DeviceQwen4Model) writeChunkStateBody(w *chunkStateWriter) error {
 			return w.err
 		}
 	}
-	if m.mtp != nil {
+	if hasMTP == 1 {
 		saveChunkAttention(w, m.mtp.attn)
 	}
 	return w.err
@@ -822,7 +822,7 @@ func (m *DeviceQwen4Model) readChunkStateBody(r *chunkStateReader, maxSeq int) (
 		if err := loadChunkAttention(r, m.mtp.attn, m.graphT, maxSeq); err != nil {
 			return 0, fmt.Errorf("train: MTP attention state: %w", err)
 		}
-	} else if m.mtp != nil {
+	} else if m.mtp != nil && m.MTPWeight > 0 {
 		return 0, fmt.Errorf("train: model has MTP but chunk state does not")
 	}
 	if r.err != nil {

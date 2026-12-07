@@ -235,16 +235,33 @@ func (t *DeviceQwen4Trainer) runChunkStream(data []Example, sched func(step int)
 	if start < 0 {
 		start = 0
 	}
-	prevStage := m.StageGrads
-	m.StageGrads = false // chunk steps return temporary grads directly
-	m.AccumulateGrads = false
-	defer func() { m.StageGrads = prevStage }()
+	prevStage, prevAcc := m.StageGrads, m.AccumulateGrads
+	bankMode := m.Checkpoint
+	if bankMode {
+		if err := persistentAllocs(m.be, func() error { return m.ensureGradBanks(1) }); err != nil {
+			return nil, err
+		}
+		m.StageGrads = true
+		m.AccumulateGrads = true
+		m.StageBank = 0
+	} else {
+		m.StageGrads = false
+		m.AccumulateGrads = false
+	}
+	defer func() {
+		m.StageGrads, m.AccumulateGrads = prevStage, prevAcc
+	}()
 	var history []float32
 	for step := start; step < t.Cfg.Steps; step++ {
 		acc := make([]*qwen4LayerGrads, len(m.layers))
 		var accMTP *qwen4MTPGrads
 		var stepLoss float32
 		used := 0
+		if bankMode {
+			if err := m.ResetGradBank(0); err != nil {
+				return history, err
+			}
+		}
 		for a := 0; a < accum; a++ {
 			if exampleIdx < 0 || exampleIdx >= examples {
 				exampleIdx = 0
@@ -276,24 +293,26 @@ func (t *DeviceQwen4Trainer) runChunkStream(data []Example, sched func(step int)
 			}
 			stepLoss += loss
 			used++
-			if err := persistentAllocs(m.be, func() error {
-				for i := range lg {
-					if err := addLayerGrads(m.be, &acc[i], lg[i]); err != nil {
+			if !bankMode {
+				if err := persistentAllocs(m.be, func() error {
+					for i := range lg {
+						if err := addLayerGrads(m.be, &acc[i], lg[i]); err != nil {
+							return err
+						}
+						if m.layers[i].moe != nil {
+							m.layers[i].moe.FreeGroupedGrads()
+						}
+					}
+					if err := addMTPGrads(m.be, &accMTP, mg); err != nil {
 						return err
 					}
-					if m.layers[i].moe != nil {
-						m.layers[i].moe.FreeGroupedGrads()
+					if m.mtp != nil && m.mtp.moe != nil {
+						m.mtp.moe.FreeGroupedGrads()
 					}
+					return nil
+				}); err != nil {
+					return history, err
 				}
-				if err := addMTPGrads(m.be, &accMTP, mg); err != nil {
-					return err
-				}
-				if m.mtp != nil && m.mtp.moe != nil {
-					m.mtp.moe.FreeGroupedGrads()
-				}
-				return nil
-			}); err != nil {
-				return history, err
 			}
 			keep := m.keepChunkGrads(acc, accMTP)
 			keep = m.appendChunkStateBuffers(keep)
@@ -312,20 +331,34 @@ func (t *DeviceQwen4Trainer) runChunkStream(data []Example, sched func(step int)
 			continue
 		}
 		var grads []adapterGrad
-		for i, g := range acc {
-			if g == nil {
-				continue
+		if bankMode {
+			usedSet := m.GradUsed(0)
+			for _, lin := range m.AdapterLins() {
+				if !usedSet[lin] {
+					continue
+				}
+				v := m.gradViews[0][lin]
+				if v[0] == nil || v[1] == nil {
+					continue
+				}
+				grads = append(grads, adapterGrad{lin: lin, dA: v[0], dB: v[1]})
 			}
-			for _, ag := range m.layers[i].adapterGrads(g) {
-				if ag.dA != nil && ag.dB != nil {
-					grads = append(grads, ag)
+		} else {
+			for i, g := range acc {
+				if g == nil {
+					continue
+				}
+				for _, ag := range m.layers[i].adapterGrads(g) {
+					if ag.dA != nil && ag.dB != nil {
+						grads = append(grads, ag)
+					}
 				}
 			}
-		}
-		if m.mtp != nil && accMTP != nil {
-			for _, ag := range m.mtp.adapterGrads(accMTP) {
-				if ag.dA != nil && ag.dB != nil {
-					grads = append(grads, ag)
+			if m.mtp != nil && accMTP != nil {
+				for _, ag := range m.mtp.adapterGrads(accMTP) {
+					if ag.dA != nil && ag.dB != nil {
+						grads = append(grads, ag)
+					}
 				}
 			}
 		}

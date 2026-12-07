@@ -30,6 +30,16 @@ type DeviceAdamW struct {
 // size) and handed out as shared views, so tens of thousands of tiny expert
 // adapters do not each allocate four separate device buffers.
 func NewDeviceAdamW(be compute.Backend, cfg AdamWConfig, lins []*devLin) (*DeviceAdamW, error) {
+	var o *DeviceAdamW
+	err := persistentAllocs(be, func() error {
+		var err error
+		o, err = newDeviceAdamW(be, cfg, lins)
+		return err
+	})
+	return o, err
+}
+
+func newDeviceAdamW(be compute.Backend, cfg AdamWConfig, lins []*devLin) (*DeviceAdamW, error) {
 	o := &DeviceAdamW{be: be, cfg: cfg, m: make(map[*devLin]*adamMoments, len(lins)), order: append([]*devLin(nil), lins...)}
 	nElems := func(dims []int) int {
 		n := 1

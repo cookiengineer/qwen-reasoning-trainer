@@ -74,6 +74,12 @@ a7f47c9 :sparkles: Add device KV cache and chunked QSA pool state
     cache appends
   - preallocated gradient bank with in-place `AddInto`/`FillZero`, so
     checkpointed chunk grads never allocate one buffer per adapter/chunk
+  - chunk-stream mode also accumulates into that bank, so resumable
+    long-context training does not pay per-chunk gradient allocations
+  - optimizer moment arenas are allocated persistently even if the optimizer
+    is constructed after `EnableScratch`
+  - trunk-only runs (`QWEN4_MTP_WEIGHT=0`) keep the MTP block out of chunk state
+    and `chunkSeqLen`, so streaming/resume do not require an unused MTP cache
   - chunk-state save/load including KV/QSA/GDN/PLE/MTP and hierarchy state
   - chunk-granular streaming resume (`QWEN4_CHUNK_STREAM=1`)
 - Host-offloaded F32 K/V cache for dense chunk attention
@@ -108,6 +114,8 @@ Model: Qwen4-35B-A3B-UD-Q4_K_M, 48 GiB AMD card, 96 GiB host.
 | seq 4096, QSA compact, host Q8, block 128, MTP off | loss 1.1495; peak 45.08 GiB; 26m38s |
 | seq 1024, chunk 512, device Q8, checkpointed | loss 1.7317; peak 26.33 GiB; 3m40s |
 | seq 4096, QSA compact, host Q8, checkpointed | loss 1.1589; peak 26.58 GiB; 14m27s |
+| seq 1024, chunk stream, host Q8, 2 chunks/step | loss 1.7288; peak 26.20 GiB; 3m35s |
+| seq 4096, chunk 1024, host Q8, checkpointed | loss 1.1512; peak 48.2 GiB; 13m13s |
 | 1M allocation-only, host Q8 | device 24.32 GiB; host Q8 10.62 GiB; fits 44.98 GiB |
 
 Memory profile at seq 1024:
@@ -172,8 +180,10 @@ staging buffer stays in VRAM.
    budget after the transient work.
 5. **1M acceptance.** Memory is validated: 24.32 GiB device plus a 10.62 GiB
    host Q8 cache at 1M. Step time is the remaining limiter (~14.5 min at 4k
-   scales to days at 1M); focus on selection packing, parallel top-k, and
-   possibly larger graph chunks now that the transient is gone.
+   scales to days at 1M). A 1024-token graph is ~9% faster but peaks at 48.2 GiB
+   (over the card budget), so 512 remains the safe default. The next real
+   speedup is block-shared tiled attention (K/V reuse across a query block);
+   selection packing and parallel top-k are secondary.
 
 ## Known Limits
 

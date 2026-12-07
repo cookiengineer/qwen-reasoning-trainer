@@ -576,14 +576,16 @@ func (m *DeviceQwen4Model) addGradBank() error {
 		}
 	}
 	arenas := map[int]compute.Buffer{}
+	var bankArenas []compute.Buffer
 	for n, b := range buckets {
 		arena, err := m.be.Upload(compute.NewF32(b.count * b.stride))
 		if err != nil {
 			return err
 		}
 		arenas[n] = arena
-		m.gradBanks = append(m.gradBanks, []compute.Buffer{arena})
+		bankArenas = append(bankArenas, arena)
 	}
+	m.gradBanks = append(m.gradBanks, bankArenas)
 	pos := map[int]int{}
 	bank := make(map[*devLin][2]compute.Buffer, len(lins))
 	for _, l := range lins {
@@ -1690,7 +1692,7 @@ func (m *DeviceQwen4Model) forwardBackwardChunkedRange(tokens, targets, position
 	if chunkLocal {
 		total = countTargets(targets[start:end])
 	}
-	bankMode := m.Checkpoint && m.ChunkSize > 0 && !chunkLocal && m.AccumulateGrads && m.StageGrads
+	bankMode := m.Checkpoint && m.ChunkSize > 0 && m.AccumulateGrads && m.StageGrads
 	savedStage := m.StageGrads
 	if !bankMode {
 		m.StageGrads = false

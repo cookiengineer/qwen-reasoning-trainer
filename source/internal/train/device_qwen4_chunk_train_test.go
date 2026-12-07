@@ -1727,3 +1727,99 @@ func TestDeviceQwen4ChunkedGradBank(t *testing.T) {
 		})
 	}
 }
+
+// TestDeviceQwen4TrainerChunkStreamBank checks that the checkpointed,
+// bank-accumulated chunk stream produces the same losses and adapter updates
+// as the plain chunk stream.
+func TestDeviceQwen4TrainerChunkStreamBank(t *testing.T) {
+	t.Setenv("QWEN4_QSA_DEVICE", "1")
+	backends := []chunkBackend{
+		{"cpu", func() (compute.Backend, error) { return cpu.New(), nil }},
+		{"vulkan", func() (compute.Backend, error) { return vulkan.New() }},
+	}
+	const T, chunk = 18, 6
+	data := make([]Example, 2)
+	for e := range data {
+		data[e].Tokens = make([]int32, T)
+		data[e].LossMask = make([]bool, T)
+		for i := 0; i < T; i++ {
+			data[e].Tokens[i] = int32((e+i)%7 + 1)
+			data[e].LossMask[i] = true
+		}
+	}
+	sched := func(int) float32 { return 0.01 }
+	for _, bc := range backends {
+		t.Run(bc.name, func(t *testing.T) {
+			cfg, w := tinyQwen4Weights(t)
+			lo := Qwen4LoRA()
+			lo.Rank = 16
+			lo.Alpha = 32
+			run := func(checkpoint bool) ([]float32, []*compute.Tensor) {
+				be, err := bc.open()
+				if err != nil {
+					t.Skipf("%s unavailable: %v", bc.name, err)
+				}
+				defer be.Close()
+				m, err := NewDeviceQwen4Model(be, cfg, w, chunk, lo, 13)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer m.Free()
+				m.SetQSA(true)
+				if err := m.SetChunkSize(chunk); err != nil {
+					t.Fatal(err)
+				}
+				m.SetCheckpoint(checkpoint)
+				if checkpoint {
+					if err := m.PrepareChunked(T); err != nil {
+						t.Fatal(err)
+					}
+					if sc, ok := be.(interface{ EnableScratch(uint64) error }); ok {
+						if err := sc.EnableScratch(64 << 20); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				opt, err := NewDeviceAdamW(be, DefaultAdamW(0.01), m.AdapterLins())
+				if err != nil {
+					t.Fatal(err)
+				}
+				tr := &DeviceQwen4Trainer{Model: m, Opt: opt, Cfg: DeviceTrainerConfig{Steps: 2, Accum: 2, ChunkStream: true}}
+				hist, err := tr.Run(data, sched, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.SyncAdapters()
+				params := m.Params()
+				out := make([]*compute.Tensor, len(params))
+				for i, p := range params {
+					out[i] = p.Clone()
+				}
+				return hist, out
+			}
+			h0, p0 := run(false)
+			h1, p1 := run(true)
+			if len(h0) != len(h1) {
+				t.Fatalf("history length %d != %d", len(h1), len(h0))
+			}
+			for i := range h0 {
+				if math.Abs(float64(h1[i]-h0[i])) > 1e-4*math.Max(1, math.Abs(float64(h0[i]))) {
+					t.Fatalf("step %d: bank loss %g != plain %g", i, h1[i], h0[i])
+				}
+			}
+			if len(p0) != len(p1) {
+				t.Fatalf("param count %d != %d", len(p1), len(p0))
+			}
+			for i := range p0 {
+				if len(p0[i].F32) != len(p1[i].F32) {
+					t.Fatalf("param %d size %d != %d", i, len(p1[i].F32), len(p0[i].F32))
+				}
+				for j := range p0[i].F32 {
+					if math.Abs(float64(p1[i].F32[j]-p0[i].F32[j])) > 2e-3*math.Max(1, math.Abs(float64(p0[i].F32[j]))) {
+						t.Fatalf("param %d[%d]: bank %g != plain %g", i, j, p1[i].F32[j], p0[i].F32[j])
+					}
+				}
+			}
+		})
+	}
+}
