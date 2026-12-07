@@ -12,6 +12,7 @@ Current state:
 Last verified commits:
 
 ```
+408843c :zap: Auto-enable hierarchy for long QSA contexts
 828748c :sparkles: Refine hierarchy candidate groups
 0ab2288 :sparkles: Wire coarse hierarchical selection
 72fa9d1 :construction: Add hierarchy selection scratch and config
@@ -45,7 +46,7 @@ f525f82 :zap: Fix cached causal attention and batch speculative verification
 03c0a40 :zap: Stage Qwen4 gradients per accumulation microstep
 ```
 
-`make check` on `debby` is green at `828748c`.
+`make check` on `debby` is green at `408843c`.
 
 ## Working Rules
 
