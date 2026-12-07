@@ -2136,3 +2136,59 @@ func TestVulkanQSAChunkPool(t *testing.T) {
 	compare(t, "chunk-pos", down(t, v, vl.pooledPos), down(t, c, cl.pooledPos))
 	compare(t, "chunk-raw", down(t, v, vl.raw), down(t, c, cl.raw))
 }
+
+func TestVulkanQSAIndexedAttention(t *testing.T) {
+	c, v := newBackends(t)
+	if !v.Capabilities().Float32Atomics {
+		t.Skip("vulkan device lacks float32 atomics")
+	}
+	const hd, nHead, nKV, seq, kvLen = 4, 2, 1, 3, 7
+	q := autograd.Random(90, 1.0, hd, nHead, seq)
+	k := autograd.Random(91, 1.0, hd, nKV, kvLen)
+	vv := autograd.Random(92, 1.0, hd, nKV, kvLen)
+	dOut := autograd.Random(93, 1.0, hd, nHead, seq)
+	// Query i selects a prefix-heavy list plus its current token.
+	sel := [][]int32{{0, 1, 4}, {1, 2, 4, 5}, {2, 3, 5, 6}}
+	idx := make([]float32, 0)
+	off := make([]float32, seq+1)
+	for i, list := range sel {
+		for _, tok := range list {
+			idx = append(idx, float32(tok))
+		}
+		off[i+1] = float32(len(idx))
+	}
+	cfg := compute.Qwen4QSAConfig{
+		HeadDim: hd, NHead: nHead, NHeadKV: nKV, SeqLen: seq, KVCacheLen: kvLen,
+		TotalSel: len(idx), MaxSel: 4,
+	}
+	type side struct {
+		q, k, v, d, idx, off, out, dq, dk, dv compute.Buffer
+	}
+	mk := func(b compute.Backend) side {
+		return side{
+			q: up(t, b, q.Dims, q.F32), k: up(t, b, k.Dims, k.F32),
+			v: up(t, b, vv.Dims, vv.F32), d: up(t, b, dOut.Dims, dOut.F32),
+			idx: up(t, b, []int{len(idx)}, idx), off: up(t, b, []int{seq + 1}, off),
+			out: up(t, b, []int{hd, nHead, seq}, make([]float32, hd*nHead*seq)),
+			dq:  up(t, b, []int{hd, nHead, seq}, make([]float32, hd*nHead*seq)),
+			dk:  up(t, b, []int{hd, nKV, seq}, make([]float32, hd*nKV*seq)),
+			dv:  up(t, b, []int{hd, nKV, seq}, make([]float32, hd*nKV*seq)),
+		}
+	}
+	run := func(b compute.Backend, s side) {
+		qsa := b.(compute.Qwen4QSABackend)
+		if err := qsa.QSAAttnIndexed(s.q, s.k, s.v, s.idx, s.off, s.out, cfg, 0.5); err != nil {
+			t.Fatal(err)
+		}
+		if err := qsa.QSAAttnBackIndexed(s.q, s.k, s.v, s.idx, s.off, s.d, s.dq, s.dk, s.dv, cfg, 0.5); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cl, vl := mk(c), mk(v)
+	run(c, cl)
+	run(v, vl)
+	compare(t, "idx-attn", down(t, v, vl.out), down(t, c, cl.out))
+	compare(t, "idx-dq", down(t, v, vl.dq), down(t, c, cl.dq))
+	compare(t, "idx-dk", down(t, v, vl.dk), down(t, c, cl.dk))
+	compare(t, "idx-dv", down(t, v, vl.dv), down(t, c, cl.dv))
+}

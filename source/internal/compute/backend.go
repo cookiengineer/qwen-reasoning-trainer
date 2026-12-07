@@ -430,6 +430,12 @@ type Qwen4QSABackend interface {
 	QSAGather(kc, vc, selIdx, selOff, kSel, vSel Buffer, cfg Qwen4QSAConfig) error
 	// QSAAttn runs selected attention. q/out are [HeadDim,NHead,SeqLen].
 	QSAAttn(q, kSel, vSel, selOff, out Buffer, cfg Qwen4QSAConfig, scale float32) error
+	// QSAAttnIndexed reads selected K/V rows directly from the full cache using
+	// selIdx/selOff instead of a compact per-query K/V copy.
+	QSAAttnIndexed(q, kc, vc, selIdx, selOff, out Buffer, cfg Qwen4QSAConfig, scale float32) error
+	// QSAAttnBackIndexed scatters selected K/V gradients directly into the
+	// current chunk's dK/dV; prefix gradients are truncated.
+	QSAAttnBackIndexed(q, kc, vc, selIdx, selOff, dOut, dQ, dK, dV Buffer, cfg Qwen4QSAConfig, scale float32) error
 	// QSAAttnBack writes dQ [HeadDim,NHead,SeqLen] and the per-selected-slot
 	// gradients dKSel/dVSel [HeadDim,NHeadKV,TotalSel].
 	QSAAttnBack(q, kSel, vSel, selOff, dOut, dQ, dKSel, dVSel Buffer, cfg Qwen4QSAConfig, scale float32) error

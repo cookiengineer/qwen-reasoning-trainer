@@ -216,13 +216,15 @@ Persistent chunk state is allocated before the scratch arena is enabled; do not
 enable scratch before `PrepareChunked`.
 
 `QWEN4_KV_HOST=1` keeps the F32 prefix K/V in host RAM and uploads it for dense
-chunk attention. It disables QSA and is checkpointed with the chunk state. It
-does not yet solve long-context QSA: the current selected-attention path still
-materialises per-query selected K/V, which is several GiB per layer once
-selection activates above ~2k tokens. QSA >2k needs block-shared or indexed
-selected attention before a host or quantized cache can pay off. At 1M the ten
-full-attention layers need about 41 GiB of F32 K/V, so a quantized device cache
-is still the likely final form. With `--resume` and `--save-every`,
+chunk attention. It disables QSA and is checkpointed with the chunk state.
+
+Selected attention now uses indexed K/V reads: the forward and backward read
+selected rows directly from the full device cache through `selIdx`, so there is
+no per-query selected K/V copy. A real 35B QSA run at 4096 tokens (512-token
+chunks, block 128) completes and peaks at 45.05 GiB; set `QWEN4_POOL_GB=0` to
+trim the small spill if needed. The next limits are top-k scan time, host-side
+selection packing, and the 41 GiB F32 cache for ten attention layers at 1M; a
+quantized device cache is the likely final form. With `--resume` and `--save-every`,
 each checkpoint also writes `<resume>.chunk` (state plus the next example and
 token offset); resuming restores both files and continues at the saved chunk
 boundary. The chunk file is written after the device checkpoint, so if the

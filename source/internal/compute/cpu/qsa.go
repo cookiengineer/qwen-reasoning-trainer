@@ -670,3 +670,225 @@ func (b *Backend) QSAPoolChunk(kRaw, kNorm, raw, pooled, pooledPos compute.Buffe
 	copy(tr.F32[:newRawCount*cfg.IdxDim], tk.F32[start*cfg.IdxDim:(start+newRawCount)*cfg.IdxDim])
 	return newRawCount, positions[start], nil
 }
+
+// QSAAttnIndexed implements compute.Qwen4QSABackend.
+func (b *Backend) QSAAttnIndexed(q, kc, vc, selIdx, selOff, out compute.Buffer, cfg compute.Qwen4QSAConfig, scale float32) error {
+	if err := qsaAttnCheck(cfg); err != nil {
+		return err
+	}
+	tq, err := tensor(q)
+	if err != nil {
+		return err
+	}
+	tk, err := tensor(kc)
+	if err != nil {
+		return err
+	}
+	tv, err := tensor(vc)
+	if err != nil {
+		return err
+	}
+	ti, err := tensor(selIdx)
+	if err != nil {
+		return err
+	}
+	to, err := tensor(selOff)
+	if err != nil {
+		return err
+	}
+	td, err := tensor(out)
+	if err != nil {
+		return err
+	}
+	hd, nHead, nKV := cfg.HeadDim, cfg.NHead, cfg.NHeadKV
+	kvLen := qsaKVLen(cfg)
+	row := hd * nKV
+	if len(tq.F32) < hd*nHead*cfg.SeqLen || len(tk.F32) < row*kvLen ||
+		len(tv.F32) < row*kvLen || len(td.F32) < hd*nHead*cfg.SeqLen ||
+		len(to.F32) < cfg.SeqLen+1 {
+		return compute.ErrShape
+	}
+	group := nHead / nKV
+	logits := make([]float64, cfg.MaxSel)
+	for i := 0; i < cfg.SeqLen; i++ {
+		start, end := int(to.F32[i]), int(to.F32[i+1])
+		if start < 0 || end < start || end > len(ti.F32) {
+			return compute.ErrShape
+		}
+		n := end - start
+		if n > cfg.MaxSel {
+			return compute.ErrShape
+		}
+		if n == 0 {
+			continue
+		}
+		for h := 0; h < nHead; h++ {
+			kv := h / group
+			qb := (i*nHead + h) * hd
+			best := math.Inf(-1)
+			for j := 0; j < n; j++ {
+				tok := int(ti.F32[start+j])
+				if tok < 0 || tok >= kvLen {
+					return compute.ErrShape
+				}
+				kb := tok*row + kv*hd
+				var dot float64
+				for d := 0; d < hd; d++ {
+					dot += float64(tq.F32[qb+d]) * float64(tk.F32[kb+d])
+				}
+				dot *= float64(scale)
+				logits[j] = dot
+				if dot > best {
+					best = dot
+				}
+			}
+			var sum float64
+			for j := 0; j < n; j++ {
+				e := math.Exp(logits[j] - best)
+				logits[j] = e
+				sum += e
+			}
+			for d := 0; d < hd; d++ {
+				var acc float64
+				for j := 0; j < n; j++ {
+					tok := int(ti.F32[start+j])
+					vb := tok*row + kv*hd
+					acc += logits[j] * float64(tv.F32[vb+d])
+				}
+				td.F32[qb+d] = float32(acc / sum)
+			}
+		}
+	}
+	return nil
+}
+
+// QSAAttnBackIndexed implements compute.Qwen4QSABackend.
+func (b *Backend) QSAAttnBackIndexed(q, kc, vc, selIdx, selOff, dOut, dQ, dK, dV compute.Buffer, cfg compute.Qwen4QSAConfig, scale float32) error {
+	if err := qsaAttnCheck(cfg); err != nil {
+		return err
+	}
+	tq, err := tensor(q)
+	if err != nil {
+		return err
+	}
+	tk, err := tensor(kc)
+	if err != nil {
+		return err
+	}
+	tv, err := tensor(vc)
+	if err != nil {
+		return err
+	}
+	ti, err := tensor(selIdx)
+	if err != nil {
+		return err
+	}
+	to, err := tensor(selOff)
+	if err != nil {
+		return err
+	}
+	td, err := tensor(dOut)
+	if err != nil {
+		return err
+	}
+	tdq, err := tensor(dQ)
+	if err != nil {
+		return err
+	}
+	tdk, err := tensor(dK)
+	if err != nil {
+		return err
+	}
+	tdv, err := tensor(dV)
+	if err != nil {
+		return err
+	}
+	hd, nHead, nKV := cfg.HeadDim, cfg.NHead, cfg.NHeadKV
+	kvLen := qsaKVLen(cfg)
+	tokenBase := kvLen - cfg.SeqLen
+	if tokenBase < 0 {
+		return compute.ErrShape
+	}
+	row := hd * nKV
+	if len(tq.F32) < hd*nHead*cfg.SeqLen || len(tk.F32) < row*kvLen ||
+		len(tv.F32) < row*kvLen || len(td.F32) < hd*nHead*cfg.SeqLen ||
+		len(tdq.F32) < hd*nHead*cfg.SeqLen || len(tdk.F32) < row*cfg.SeqLen ||
+		len(tdv.F32) < row*cfg.SeqLen || len(to.F32) < cfg.SeqLen+1 {
+		return compute.ErrShape
+	}
+	group := nHead / nKV
+	logits := make([]float64, cfg.MaxSel)
+	dp := make([]float64, cfg.MaxSel)
+	for i := 0; i < cfg.SeqLen; i++ {
+		start, end := int(to.F32[i]), int(to.F32[i+1])
+		if start < 0 || end < start || end > len(ti.F32) {
+			return compute.ErrShape
+		}
+		n := end - start
+		if n > cfg.MaxSel {
+			return compute.ErrShape
+		}
+		if n == 0 {
+			continue
+		}
+		for h := 0; h < nHead; h++ {
+			kv := h / group
+			qb := (i*nHead + h) * hd
+			best := math.Inf(-1)
+			for j := 0; j < n; j++ {
+				tok := int(ti.F32[start+j])
+				if tok < 0 || tok >= kvLen {
+					return compute.ErrShape
+				}
+				kb := tok*row + kv*hd
+				var dot float64
+				for d := 0; d < hd; d++ {
+					dot += float64(tq.F32[qb+d]) * float64(tk.F32[kb+d])
+				}
+				dot *= float64(scale)
+				logits[j] = dot
+				if dot > best {
+					best = dot
+				}
+			}
+			var sum float64
+			for j := 0; j < n; j++ {
+				e := math.Exp(logits[j] - best)
+				logits[j] = e
+				sum += e
+			}
+			for j := 0; j < n; j++ {
+				logits[j] /= sum
+			}
+			var pd float64
+			for j := 0; j < n; j++ {
+				tok := int(ti.F32[start+j])
+				vb := tok*row + kv*hd
+				var acc float64
+				for d := 0; d < hd; d++ {
+					acc += float64(td.F32[qb+d]) * float64(tv.F32[vb+d])
+				}
+				dp[j] = acc
+				pd += logits[j] * acc
+			}
+			for d := 0; d < hd; d++ {
+				tdq.F32[qb+d] = 0
+			}
+			for j := 0; j < n; j++ {
+				tok := int(ti.F32[start+j])
+				local := tok - tokenBase
+				kb := tok*row + kv*hd
+				dDot := logits[j] * (dp[j] - pd) * float64(scale)
+				for d := 0; d < hd; d++ {
+					tdq.F32[qb+d] += float32(dDot * float64(tk.F32[kb+d]))
+					if local >= 0 && local < cfg.SeqLen {
+						ob := local*row + kv*hd
+						tdk.F32[ob+d] += float32(dDot * float64(tq.F32[qb+d]))
+						tdv.F32[ob+d] += float32(logits[j] * float64(td.F32[qb+d]))
+					}
+				}
+			}
+		}
+	}
+	return nil
+}

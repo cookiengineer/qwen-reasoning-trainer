@@ -1,0 +1,86 @@
+#version 450
+// Indexed selected attention: reads selected K/V rows directly from the full
+// cache using per-query token indices, without a compact per-query K/V copy.
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly  buffer Q      { float q[];      };
+layout(binding = 1) readonly  buffer KCache { float k[];      };
+layout(binding = 2) readonly  buffer VCache { float v[];      };
+layout(binding = 3) readonly  buffer SelIdx { float selIdx[]; };
+layout(binding = 4) readonly  buffer SelOff { float selOff[]; };
+layout(binding = 5) writeonly buffer Out    { float o[];      };
+
+layout(push_constant) uniform P {
+    uint  hd;
+    uint  nHead;
+    uint  nKV;
+    uint  seqLen;
+    uint  kvLen;
+    uint  totalSel;
+    float scale;
+    uint  pad;
+} p;
+
+#define MAXSEL 2304
+shared float prob[MAXSEL];
+shared float red[64];
+
+void main() {
+    uint idx = gl_WorkGroupID.x;
+    uint i = idx / p.nHead;
+    uint h = idx % p.nHead;
+    uint lane = gl_LocalInvocationID.x;
+    if (i >= p.seqLen) {
+        return;
+    }
+    uint start = uint(selOff[i]);
+    uint end = uint(selOff[i+1]);
+    uint n = end - start;
+    if (n == 0u || n > MAXSEL) {
+        return;
+    }
+    uint row = p.hd * p.nKV;
+    uint kv = h / (p.nHead / p.nKV);
+    uint qb = (i * p.nHead + h) * p.hd;
+
+    for (uint j = lane; j < n; j += 64u) {
+        uint tok = uint(selIdx[start + j]);
+        if (tok >= p.kvLen) {
+            prob[j] = -3.0e38;
+            continue;
+        }
+        uint kb = tok * row + kv * p.hd;
+        float dot = 0.0;
+        for (uint d = 0u; d < p.hd; d++) {
+            dot += q[qb + d] * k[kb + d];
+        }
+        prob[j] = dot * p.scale;
+    }
+    barrier();
+    if (lane == 0u) {
+        float mx = -3.0e38;
+        for (uint j = 0u; j < n; j++) {
+            if (prob[j] > mx) {
+                mx = prob[j];
+            }
+        }
+        float sum = 0.0;
+        for (uint j = 0u; j < n; j++) {
+            prob[j] = exp(prob[j] - mx);
+            sum += prob[j];
+        }
+        red[0] = sum;
+    }
+    barrier();
+    float inv = 1.0 / red[0];
+    for (uint d = lane; d < p.hd; d += 64u) {
+        float acc = 0.0;
+        for (uint j = 0u; j < n; j++) {
+            uint tok = uint(selIdx[start + j]);
+            uint vb = tok * row + kv * p.hd;
+            acc += prob[j] * v[vb + d];
+        }
+        o[qb + d] = acc * inv;
+    }
+}

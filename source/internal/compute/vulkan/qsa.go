@@ -429,6 +429,114 @@ func (b *Backend) QSAScatterChunk(selIdx, selOff, dKSel, dVSel, dK, dV compute.B
 	})
 }
 
+// QSAAttnIndexed implements compute.Qwen4QSABackend.
+func (b *Backend) QSAAttnIndexed(q, kc, vc, selIdx, selOff, out compute.Buffer, cfg compute.Qwen4QSAConfig, scale float32) error {
+	if err := qsaAttnCheck(cfg); err != nil {
+		return err
+	}
+	qb, err := asBuffer(q)
+	if err != nil {
+		return err
+	}
+	kb, err := asBuffer(kc)
+	if err != nil {
+		return err
+	}
+	vb, err := asBuffer(vc)
+	if err != nil {
+		return err
+	}
+	ib, err := asBuffer(selIdx)
+	if err != nil {
+		return err
+	}
+	ob, err := asBuffer(selOff)
+	if err != nil {
+		return err
+	}
+	outb, err := asBuffer(out)
+	if err != nil {
+		return err
+	}
+	hd, nHead, nKV := cfg.HeadDim, cfg.NHead, cfg.NHeadKV
+	kvLen := qsaKVLen(cfg)
+	row := hd * nKV
+	if qb.NumElements() < hd*nHead*cfg.SeqLen || kb.NumElements() < row*kvLen ||
+		vb.NumElements() < row*kvLen || ob.NumElements() < cfg.SeqLen+1 ||
+		outb.NumElements() < hd*nHead*cfg.SeqLen {
+		return compute.ErrShape
+	}
+	total := uint32(cfg.SeqLen * nHead)
+	if total > maxWorkGroups {
+		return fmt.Errorf("vulkan: QSA indexed attention dispatch too large")
+	}
+	return b.dispatch("qsa_attn_indexed", []*buffer{qb, kb, vb, ib, ob, outb},
+		push(uint32(hd), uint32(nHead), uint32(nKV), uint32(cfg.SeqLen), uint32(kvLen), uint32(cfg.TotalSel), scale, uint32(0)),
+		[3]uint32{total, 1, 1})
+}
+
+// QSAAttnBackIndexed implements compute.Qwen4QSABackend.
+func (b *Backend) QSAAttnBackIndexed(q, kc, vc, selIdx, selOff, dOut, dQ, dK, dV compute.Buffer, cfg compute.Qwen4QSAConfig, scale float32) error {
+	if err := qsaAttnCheck(cfg); err != nil {
+		return err
+	}
+	if !b.caps.Float32Atomics {
+		return fmt.Errorf("vulkan: indexed QSA backward needs VK_EXT_shader_atomic_float")
+	}
+	qb, err := asBuffer(q)
+	if err != nil {
+		return err
+	}
+	kb, err := asBuffer(kc)
+	if err != nil {
+		return err
+	}
+	vb, err := asBuffer(vc)
+	if err != nil {
+		return err
+	}
+	ib, err := asBuffer(selIdx)
+	if err != nil {
+		return err
+	}
+	ob, err := asBuffer(selOff)
+	if err != nil {
+		return err
+	}
+	db, err := asBuffer(dOut)
+	if err != nil {
+		return err
+	}
+	dqb, err := asBuffer(dQ)
+	if err != nil {
+		return err
+	}
+	dkb, err := asBuffer(dK)
+	if err != nil {
+		return err
+	}
+	dvb, err := asBuffer(dV)
+	if err != nil {
+		return err
+	}
+	hd, nHead, nKV := cfg.HeadDim, cfg.NHead, cfg.NHeadKV
+	kvLen := qsaKVLen(cfg)
+	tokenBase := kvLen - cfg.SeqLen
+	row := hd * nKV
+	if tokenBase < 0 || qb.NumElements() < hd*nHead*cfg.SeqLen || kb.NumElements() < row*kvLen ||
+		vb.NumElements() < row*kvLen || ob.NumElements() < cfg.SeqLen+1 ||
+		db.NumElements() < hd*nHead*cfg.SeqLen || dqb.NumElements() < hd*nHead*cfg.SeqLen ||
+		dkb.NumElements() < row*cfg.SeqLen || dvb.NumElements() < row*cfg.SeqLen {
+		return compute.ErrShape
+	}
+	if uint32(cfg.SeqLen) > maxWorkGroups {
+		return fmt.Errorf("vulkan: QSA indexed backward dispatch too large")
+	}
+	return b.dispatch("qsa_attn_back_indexed", []*buffer{qb, kb, vb, ib, ob, db, dqb, dkb, dvb},
+		push(uint32(hd), uint32(nHead), uint32(nKV), uint32(cfg.SeqLen), uint32(kvLen), uint32(cfg.TotalSel), uint32(tokenBase), scale),
+		[3]uint32{uint32(cfg.SeqLen), 1, 1})
+}
+
 // KVAppend implements compute.Qwen4KVBackend.
 func (b *Backend) KVAppend(dst, src compute.Buffer, hd, nKV, prefix, chunk int) error {
 	db, err := asBuffer(dst)
