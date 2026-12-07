@@ -14,6 +14,7 @@ Current state:
 Last verified code commits:
 
 ```
+55c5d7e :zap: Stream chunk gradients through the bank and harden scratch allocation
 7eb2452 :sparkles: Add Q8 K/V caches and replay-safe chunk checkpointing
 408843c :zap: Auto-enable hierarchy for long QSA contexts
 828748c :sparkles: Refine hierarchy candidate groups
@@ -34,7 +35,7 @@ c5970a3 :zap: Add truncation-aware chunked attention backward
 a7f47c9 :sparkles: Add device KV cache and chunked QSA pool state
 ```
 
-`make check` on `debby` is green at `7eb2452`. Later commits are documentation.
+`make check` on `debby` is green at `55c5d7e`. Later commits are documentation.
 
 ## Working Rules
 
