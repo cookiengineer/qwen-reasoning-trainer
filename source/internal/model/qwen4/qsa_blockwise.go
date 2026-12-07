@@ -445,3 +445,24 @@ func QSASuperSize() int {
 	}
 	return 64
 }
+
+// QSAHierarchyEnabled selects coarse super-group selection.
+func QSAHierarchyEnabled() bool { return os.Getenv("QWEN4_QSA_HIER") == "1" }
+
+// QSASuperBudget returns how many super-groups a block keeps. The default is
+// the minimum needed to cover the group budget.
+func QSASuperBudget(budget, superSize int) int {
+	if superSize < 1 {
+		superSize = 1
+	}
+	n := (budget + superSize - 1) / superSize
+	if n < 1 {
+		n = 1
+	}
+	if v := os.Getenv("QWEN4_QSA_SUPER_BUDGET"); v != "" {
+		if k, err := strconv.Atoi(v); err == nil && k > 0 {
+			n = k
+		}
+	}
+	return n
+}

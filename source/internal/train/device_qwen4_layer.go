@@ -1382,6 +1382,7 @@ func (m *DeviceQwen4Model) appendChunkStateBuffers(dst []compute.Buffer) []compu
 				d.qsa.pooled, d.qsa.pooledPos, d.qsa.qIdx, d.qsa.scores,
 				d.qsa.groups, d.qsa.counts, d.qsa.raw,
 				d.qsa.superPooled, d.qsa.superPos, d.qsa.superRaw,
+				d.qsa.superScores, d.qsa.superGroups, d.qsa.superCounts,
 			} {
 				if b != nil {
 					dst = append(dst, b)

@@ -235,12 +235,14 @@ func (d *DeviceQwen4Attention) qsaBackward(ctx *qwen4AttentionCtx, dOut compute.
 type devQSAState struct {
 	pooled, pooledPos, qIdx, scores, groups, counts compute.Buffer
 	raw, superPooled, superPos, superRaw            compute.Buffer
+	superScores, superGroups, superCounts           compute.Buffer
 	capacity, seqCap, nGroups, nBlocks, budget      int
 	rawCount                                        int
 	groupPos                                        int32
 	maxGroups                                       int
 	nSupers, superRawCount, maxSupers               int
 	superGroupPos                                   int32
+	superBudget                                     int
 }
 
 func (s *devQSAState) release(be compute.Backend) {
@@ -248,7 +250,7 @@ func (s *devQSAState) release(be compute.Backend) {
 		return
 	}
 	freeBufs(be, &s.pooled, &s.pooledPos, &s.qIdx, &s.scores, &s.groups, &s.counts, &s.raw,
-		&s.superPooled, &s.superPos, &s.superRaw)
+		&s.superPooled, &s.superPos, &s.superRaw, &s.superScores, &s.superGroups, &s.superCounts)
 	*s = devQSAState{}
 }
 
@@ -316,6 +318,19 @@ func (d *DeviceQwen4Attention) ensureQSA(maxSeq, T, r, block, budget, idxDim, nI
 			return err
 		}
 		if s.superRaw, err = d.be.Upload(compute.NewF32(idxDim, superR)); err != nil {
+			s.release(d.be)
+			return err
+		}
+		s.superBudget = qwen4.QSASuperBudget(budget, qwen4.QSASuperSize())
+		if s.superScores, err = d.be.Upload(compute.NewF32(nBlocks, s.maxSupers)); err != nil {
+			s.release(d.be)
+			return err
+		}
+		if s.superGroups, err = d.be.Upload(compute.NewF32(nBlocks, s.superBudget)); err != nil {
+			s.release(d.be)
+			return err
+		}
+		if s.superCounts, err = d.be.Upload(compute.NewF32(nBlocks)); err != nil {
 			s.release(d.be)
 			return err
 		}
