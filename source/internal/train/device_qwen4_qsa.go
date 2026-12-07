@@ -398,6 +398,48 @@ func (d *DeviceQwen4Attention) qsaDeviceSelect(qbe compute.Qwen4QSABackend, qRaw
 	if err := qbe.QSAPrepareQ(qRaw, d.indexerQNormB, d.qsa.qIdx, positions, qc); err != nil {
 		return nil, err
 	}
+	sel := make([][]int32, T)
+	if qwen4.QSAHierarchyEnabled() && d.qsa.nSupers > 0 {
+		superR := r * qwen4.QSASuperSize()
+		superCfg := qc
+		superCfg.R = superR
+		superCfg.NGroups = d.qsa.nSupers
+		superCfg.Budget = d.qsa.superBudget
+		if err := qbe.QSAScore(d.qsa.qIdx, d.qsa.superPooled, d.qsa.superScores, positions, superCfg); err != nil {
+			return nil, err
+		}
+		if err := qbe.QSATopK(d.qsa.superScores, d.qsa.superGroups, d.qsa.superCounts, superCfg); err != nil {
+			return nil, err
+		}
+		sg, err := d.be.Download(d.qsa.superGroups)
+		if err != nil {
+			return nil, err
+		}
+		sc, err := d.be.Download(d.qsa.superCounts)
+		if err != nil {
+			return nil, err
+		}
+		superSize := qwen4.QSASuperSize()
+		for b := 0; b < d.qsa.nBlocks; b++ {
+			keep := int(sc.F32[b])
+			if keep > d.qsa.superBudget {
+				keep = d.qsa.superBudget
+			}
+			gs := make([]int32, 0, budget)
+			for k := 0; k < keep && len(gs) < budget; k++ {
+				base := int(sg.F32[b*d.qsa.superBudget+k]) * superSize
+				for g := base; g < base+superSize && g < d.qsa.nGroups && len(gs) < budget; g++ {
+					gs = append(gs, int32(g))
+				}
+			}
+			b0 := b * block
+			nComplete := int(positions[b0]) / r
+			for i := b0; i < b0+block && i < T; i++ {
+				sel[i] = qwen4.QSASelectionFromGroups(r, gs, nComplete, int(positions[i]), 0)
+			}
+		}
+		return sel, nil
+	}
 	if err := qbe.QSAScore(d.qsa.qIdx, d.qsa.pooled, d.qsa.scores, positions, qc); err != nil {
 		return nil, err
 	}
@@ -412,7 +454,6 @@ func (d *DeviceQwen4Attention) qsaDeviceSelect(qbe compute.Qwen4QSABackend, qRaw
 	if err != nil {
 		return nil, err
 	}
-	sel := make([][]int32, T)
 	for b := 0; b < d.qsa.nBlocks; b++ {
 		keep := int(counts.F32[b])
 		if keep > budget {

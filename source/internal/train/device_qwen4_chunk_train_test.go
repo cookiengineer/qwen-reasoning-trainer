@@ -1050,6 +1050,7 @@ func TestDeviceQwen4HostKVCheckpoint(t *testing.T) {
 
 func TestDeviceQwen4SuperPoolState(t *testing.T) {
 	t.Setenv("QWEN4_QSA_DEVICE", "1")
+	t.Setenv("QWEN4_QSA_HIER", "1")
 	backends := []struct {
 		name string
 		open func() (compute.Backend, error)
