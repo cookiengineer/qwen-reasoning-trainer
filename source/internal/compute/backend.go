@@ -395,11 +395,25 @@ type Qwen4ChunkAttnBackend interface {
 	AttentionBackwardChunk(q, k, v, dOut Buffer, nHead, nHeadKV int, scale float32) (dQ, dK, dV Buffer, err error)
 }
 
+// GradAddBackend adds src into dst in place without allocating. It is used to
+// accumulate adapter gradients across chunks and microsteps.
+type GradAddBackend interface {
+	AddInto(dst, src Buffer) error
+	FillZero(dst Buffer) error
+}
+
 // Qwen4KVBackend appends a chunk of F32 K/V rows into a persistent cache.
 type Qwen4KVBackend interface {
-	// KVAppend copies src [HeadDim,NHeadKV,chunk] into dst
-	// [HeadDim,NHeadKV,prefix+chunk] at column prefix.
+	// KVAppend copies or quantizes src [HeadDim,NHeadKV,chunk] into dst at
+	// token prefix. src is always float32; dst may be F32 or Q8_0.
 	KVAppend(dst, src Buffer, hd, nKV, prefix, chunk int) error
+	// AllocKV allocates a token-major K/V cache for capacity tokens. F32 and
+	// Q8_0 are supported; the Q8_0 layout is [token][nKV][headDim/32]*34 bytes.
+	AllocKV(headDim, nKVHeads, capacity int, typ quant.Type) (Buffer, error)
+	// WriteKV copies already-encoded cache bytes at a byte offset.
+	WriteKV(cache Buffer, byteOffset int, data []byte) error
+	// ReadKV copies n already-encoded cache bytes starting at a byte offset.
+	ReadKV(cache Buffer, byteOffset, n int) ([]byte, error)
 }
 
 // Qwen4QSABackend implements the device side of Qwen4 sparse-attention
@@ -446,4 +460,12 @@ type Qwen4QSABackend interface {
 	// are ignored (their gradients are truncated) and the rest are scattered
 	// into dK/dV [HeadDim,NHeadKV,SeqLen] at token-tokenBase.
 	QSAScatterChunk(selIdx, selOff, dKSel, dVSel, dK, dV Buffer, cfg Qwen4QSAConfig, tokenBase int) error
+
+	// QSAAttnCompact runs selected attention over a compact K/V buffer where
+	// query i reads count[i] contiguous rows starting at start[i]. Host-side
+	// selection builds one shared union per query block.
+	QSAAttnCompact(q, kc, vc, start, count, out Buffer, cfg Qwen4QSAConfig, scale float32) error
+	// QSAAttnBackCompact is the compact backward. abs maps compact slots to
+	// absolute token indices so only current-chunk dK/dV are materialised.
+	QSAAttnBackCompact(q, kc, vc, start, count, abs, dOut, dQ, dK, dV Buffer, cfg Qwen4QSAConfig, tokenBase int, scale float32) error
 }

@@ -67,10 +67,13 @@ func (t *DeviceQwen4Trainer) Run(data []Example, sched func(step int) float32, o
 	}
 	// Each microstep stages into its own gradient bank, so accumulation never
 	// holds per-example temporaries.
-	if err := t.Model.ensureGradBanks(accum); err != nil {
+	if err := persistentAllocs(t.Model.be, func() error {
+		return t.Model.ensureGradBanks(accum)
+	}); err != nil {
 		return nil, err
 	}
 	t.Model.StageGrads = true
+	t.Model.AccumulateGrads = t.Model.ChunkSize > 0 && t.Model.Checkpoint
 	be := t.Model.be
 	var history []float32
 	start := t.Cfg.StartStep
@@ -96,6 +99,11 @@ func (t *DeviceQwen4Trainer) Run(data []Example, sched func(step int) float32, o
 				positions[i] = int32(i)
 			}
 			t.Model.StageBank = a
+			if t.Model.AccumulateGrads {
+				if err := t.Model.ResetGradBank(a); err != nil {
+					return history, err
+				}
+			}
 			loss, layerGrads, mtpGrads, err := t.Model.ForwardBackward(tokens, targets, positions)
 			if err != nil {
 				return history, err
@@ -229,6 +237,7 @@ func (t *DeviceQwen4Trainer) runChunkStream(data []Example, sched func(step int)
 	}
 	prevStage := m.StageGrads
 	m.StageGrads = false // chunk steps return temporary grads directly
+	m.AccumulateGrads = false
 	defer func() { m.StageGrads = prevStage }()
 	var history []float32
 	for step := start; step < t.Cfg.Steps; step++ {
@@ -267,19 +276,24 @@ func (t *DeviceQwen4Trainer) runChunkStream(data []Example, sched func(step int)
 			}
 			stepLoss += loss
 			used++
-			for i := range lg {
-				if err := addLayerGrads(m.be, &acc[i], lg[i]); err != nil {
-					return history, err
+			if err := persistentAllocs(m.be, func() error {
+				for i := range lg {
+					if err := addLayerGrads(m.be, &acc[i], lg[i]); err != nil {
+						return err
+					}
+					if m.layers[i].moe != nil {
+						m.layers[i].moe.FreeGroupedGrads()
+					}
 				}
-				if m.layers[i].moe != nil {
-					m.layers[i].moe.FreeGroupedGrads()
+				if err := addMTPGrads(m.be, &accMTP, mg); err != nil {
+					return err
 				}
-			}
-			if err := addMTPGrads(m.be, &accMTP, mg); err != nil {
+				if m.mtp != nil && m.mtp.moe != nil {
+					m.mtp.moe.FreeGroupedGrads()
+				}
+				return nil
+			}); err != nil {
 				return history, err
-			}
-			if m.mtp != nil && m.mtp.moe != nil {
-				m.mtp.moe.FreeGroupedGrads()
 			}
 			keep := m.keepChunkGrads(acc, accMTP)
 			keep = m.appendChunkStateBuffers(keep)

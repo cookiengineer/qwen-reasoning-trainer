@@ -1,0 +1,88 @@
+#version 450
+// Selected attention over a compact Q8_0 K/V buffer. Each query reads
+// count[i] contiguous rows starting at start[i]; the host builds the per-block
+// union of selected tokens so rows are shared across a query block.
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly  buffer Q      { float q[];      };
+layout(binding = 1) readonly  buffer KCache { uint kw[];      };
+layout(binding = 2) readonly  buffer VCache { uint vw[];      };
+layout(binding = 3) readonly  buffer Start  { float start[];  };
+layout(binding = 4) readonly  buffer Count  { float count[];  };
+layout(binding = 5) writeonly buffer Out    { float o[];      };
+
+layout(push_constant) uniform P {
+    uint  hd;
+    uint  nHead;
+    uint  nKV;
+    uint  seqLen;
+    uint  totalSel;
+    float scale;
+    uint  pad0;
+    uint  pad1;
+} p;
+
+#include "qsa_q8_io.glsl"
+
+#define MAXSEL 2304
+shared float prob[MAXSEL];
+shared float red[64];
+
+void main() {
+    uint idx = gl_WorkGroupID.x;
+    uint i = idx / p.nHead;
+    uint h = idx % p.nHead;
+    uint lane = gl_LocalInvocationID.x;
+    if (i >= p.seqLen || (p.hd & 31u) != 0u) {
+        return;
+    }
+    uint s = uint(start[i]);
+    uint n = uint(count[i]);
+    if (n == 0u || n > MAXSEL || s + n > p.totalSel) {
+        return;
+    }
+    uint per = (p.hd >> 5u) * 34u;
+    uint kv = h / (p.nHead / p.nKV);
+    uint qb = (i * p.nHead + h) * p.hd;
+
+    for (uint j = lane; j < n; j += 64u) {
+        uint kb = ((s + j) * p.nKV + kv) * per;
+        float dot = 0.0;
+        for (uint b = 0u; b < p.hd; b += 32u) {
+            uint bo = kb + (b >> 5u) * 34u;
+            float sc = q8ScaleK(bo);
+            for (uint e = 0u; e < 32u; e++) {
+                dot += q[qb + b + e] * float(q8Int8K(bo + 2u + e)) * sc;
+            }
+        }
+        prob[j] = dot * p.scale;
+    }
+    barrier();
+    if (lane == 0u) {
+        float mx = -3.0e38;
+        for (uint j = 0u; j < n; j++) {
+            if (prob[j] > mx) {
+                mx = prob[j];
+            }
+        }
+        float sum = 0.0;
+        for (uint j = 0u; j < n; j++) {
+            prob[j] = exp(prob[j] - mx);
+            sum += prob[j];
+        }
+        red[0] = sum;
+    }
+    barrier();
+    float inv = 1.0 / red[0];
+    for (uint d = lane; d < p.hd; d += 64u) {
+        float acc = 0.0;
+        uint boff = (d >> 5u) * 34u + 2u + (d & 31u);
+        uint soff = (d >> 5u) * 34u;
+        for (uint j = 0u; j < n; j++) {
+            uint vb = ((s + j) * p.nKV + kv) * per;
+            acc += prob[j] * float(q8Int8V(vb + boff)) * q8ScaleV(vb + soff);
+        }
+        o[qb + d] = acc * inv;
+    }
+}

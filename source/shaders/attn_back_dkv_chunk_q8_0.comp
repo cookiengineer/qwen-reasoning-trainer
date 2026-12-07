@@ -1,0 +1,84 @@
+#version 450
+// Dense chunk attention backward pass 2 over a token-major Q8_0 KV cache.
+// Computes dK/dV for the chunk keys only; prefix gradients are truncated.
+
+layout(local_size_x = 1) in;
+
+#define MAX_HD 256
+
+layout(binding = 0) readonly buffer Q      { float q[];     };
+layout(binding = 1) readonly buffer KCache { uint kw[];     };
+layout(binding = 2) readonly buffer VCache { uint vw[];     };
+layout(binding = 3) readonly buffer DOut   { float dout[];  };
+layout(binding = 4) readonly buffer Stats  { float stats[]; };
+layout(binding = 5)          buffer DK     { float dk[];    };
+layout(binding = 6)          buffer DV     { float dv[];    };
+
+layout(push_constant) uniform P {
+    uint  hd;
+    uint  nQ;
+    uint  nKV;
+    uint  nHead;
+    uint  nHeadKV;
+    uint  causal;
+    float scale;
+    uint  keyStart;
+    uint  chunk;
+    uint  base;
+} p;
+
+#include "qsa_q8_io.glsl"
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x + p.base;
+    if (gid >= p.nHeadKV * p.chunk || p.hd > MAX_HD || (p.hd & 31u) != 0u) {
+        return;
+    }
+    uint kv = gid / p.chunk;
+    uint local = gid % p.chunk;
+    uint j = p.keyStart + local;
+    uint group = p.nHead / p.nHeadKV;
+    uint n = p.nHead * p.nQ;
+    uint offset = p.nKV - p.nQ;
+    uint per = (p.hd >> 5u) * 34u;
+
+    float accK[MAX_HD];
+    float accV[MAX_HD];
+    for (uint d = 0u; d < p.hd; d++) {
+        accK[d] = 0.0;
+        accV[d] = 0.0;
+    }
+
+    uint kb = (j * p.nHeadKV + kv) * per;
+    for (uint hi = 0u; hi < group; hi++) {
+        uint h = kv * group + hi;
+        // Query i sees key j when j < nKV - nQ + i + 1.
+        uint iStart = (p.causal == 1u && j > offset) ? j - offset : 0u;
+        for (uint i = iStart; i < p.nQ; i++) {
+            uint qb = (i * p.nHead + h) * p.hd;
+            float logit = 0.0;
+            float dp = 0.0;
+            for (uint b = 0u; b < p.hd; b += 32u) {
+                uint bo = kb + (b >> 5u) * 34u;
+                float sc = q8ScaleK(bo);
+                float sv = q8ScaleV(bo);
+                for (uint e = 0u; e < 32u; e++) {
+                    logit += q[qb + b + e] * float(q8Int8K(bo + 2u + e)) * sc;
+                    dp += dout[qb + b + e] * float(q8Int8V(bo + 2u + e)) * sv;
+                }
+            }
+            float pj = exp(logit * p.scale - stats[h * p.nQ + i]) / stats[n + h * p.nQ + i];
+            float dd = pj * (dp - stats[2u * n + h * p.nQ + i]) * p.scale;
+            for (uint d = 0u; d < p.hd; d++) {
+                accK[d] += dd * q[qb + d];
+                accV[d] += pj * dout[qb + d];
+            }
+        }
+    }
+
+    uint ob = (local * p.nHeadKV + kv) * p.hd;
+    for (uint d = 0u; d < p.hd; d++) {
+        dk[ob + d] = accK[d];
+        dv[ob + d] = accV[d];
+    }
+}

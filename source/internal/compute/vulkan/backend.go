@@ -370,6 +370,40 @@ func (b *Backend) SumSquares(dst, src compute.Buffer) error {
 	return b.dispatch("sum_squares", []*buffer{s, d}, push(n, uint32(0)), groups)
 }
 
+// FillZero implements compute.GradAddBackend.
+func (b *Backend) FillZero(dst compute.Buffer) error {
+	d, err := asBuffer(dst)
+	if err != nil {
+		return err
+	}
+	if d.typ != quant.TypeF32 {
+		return compute.ErrShape
+	}
+	n := uint32(d.NumElements())
+	return b.dispatch1D("fill_zero", []*buffer{d}, n, func(base uint32) []byte {
+		return push(n, base)
+	})
+}
+
+// AddInto implements compute.GradAddBackend via the in-place binary shader.
+func (b *Backend) AddInto(dst, src compute.Buffer) error {
+	d, err := asBuffer(dst)
+	if err != nil {
+		return err
+	}
+	s, err := asBuffer(src)
+	if err != nil {
+		return err
+	}
+	if d.typ != quant.TypeF32 || s.typ != quant.TypeF32 || d.NumElements() != s.NumElements() {
+		return compute.ErrShape
+	}
+	n := uint32(d.NumElements())
+	return b.dispatch1D("binary", []*buffer{d, s, d}, n, func(base uint32) []byte {
+		return push(n, uint32(compute.BinaryAdd), base)
+	})
+}
+
 // Binary implements compute.Backend.
 func (b *Backend) Binary(op compute.BinaryOp, a, c compute.Buffer) (compute.Buffer, error) {
 	x, err := asBuffer(a)
@@ -1559,6 +1593,16 @@ func (b *Backend) AllocKV(headDim, nKVHeads, capacity int, typ quant.Type) (comp
 	if headDim <= 0 || nKVHeads <= 0 || capacity <= 0 {
 		return nil, compute.ErrShape
 	}
+	if typ == quant.TypeF32 {
+		size := uint64(headDim) * uint64(nKVHeads) * uint64(capacity) * 4
+		buf, err := b.allocBuffer(size, vkBufferUsageStorage|vkBufferUsageTransferSrc|vkBufferUsageTransferDst)
+		if err != nil {
+			return nil, err
+		}
+		buf.dims = []int{headDim, capacity, nKVHeads}
+		buf.typ = quant.TypeF32
+		return buf, nil
+	}
 	if !typ.IsQuantized() {
 		return nil, fmt.Errorf("vulkan: KV cache type %s is not quantized", typ)
 	}
@@ -1611,6 +1655,20 @@ func (b *Backend) WriteKV(cache compute.Buffer, byteOffset int, data []byte) err
 	vkCall(b.vk.CmdPipelineBarrier, b.cmdBuffer, vkPipelineStageTransfer, vkPipelineStageCompute, 0, 1, uintptr(unsafe.Pointer(&barrier)), 0, 0, 0, 0)
 	b.Free(staging)
 	return nil
+}
+
+// ReadKV reads already-encoded cache bytes at a byte offset.
+func (b *Backend) ReadKV(cache compute.Buffer, byteOffset, n int) ([]byte, error) {
+	x, err := asBuffer(cache)
+	if err != nil {
+		return nil, err
+	}
+	if byteOffset < 0 || n < 0 || uint64(byteOffset)+uint64(n) > x.size {
+		return nil, compute.ErrShape
+	}
+	tmp := *x
+	tmp.offset = x.offset + uint64(byteOffset)
+	return b.readBytes(&tmp, n)
 }
 
 func cachedSplitPlan(nKV, nQ, nHead, nHeadKV int) (keysPerSplit, splits int, ok bool) {
@@ -2081,7 +2139,23 @@ func (b *Backend) AttentionChunk(q, k, v compute.Buffer, nHead, nHeadKV int, sca
 		return nil, compute.ErrShape
 	}
 	if hd > 256 {
+		if kb.typ != quant.TypeF32 {
+			return nil, fmt.Errorf("vulkan: quantized chunk attention needs headDim <= 256, got %d", hd)
+		}
 		return b.attentionHost(qb, kb, vb, nHead, nHeadKV, scale, true)
+	}
+	shader := "attention_chunk"
+	if kb.typ == quant.TypeQ8_0 {
+		if vb.typ != quant.TypeQ8_0 || hd%64 != 0 {
+			return nil, fmt.Errorf("vulkan: q8_0 chunk attention needs headDim %% 64 and matching caches")
+		}
+		per := uint64((hd / 32) * 34)
+		if uint64(nKV)*uint64(nHeadKV)*per > kb.size || uint64(nKV)*uint64(nHeadKV)*per > vb.size {
+			return nil, compute.ErrShape
+		}
+		shader = "attention_chunk_q8_0"
+	} else if kb.typ != quant.TypeF32 {
+		return nil, fmt.Errorf("vulkan: no chunk attention shader for %s", kb.typ)
 	}
 	out, err := b.newF32Buffer(hd, nHead, nQ)
 	if err != nil {
@@ -2095,7 +2169,7 @@ func (b *Backend) AttentionChunk(q, k, v compute.Buffer, nHead, nHeadKV int, sca
 			n = maxPerDispatch
 		}
 		pc := push(uint32(hd), uint32(nQ), uint32(nKV), uint32(nHead), uint32(nHeadKV), scale, uint32(1), start)
-		if err := b.dispatch("attention_chunk", []*buffer{qb, kb, vb, out}, pc, [3]uint32{n, 1, 1}); err != nil {
+		if err := b.dispatch(shader, []*buffer{qb, kb, vb, out}, pc, [3]uint32{n, 1, 1}); err != nil {
 			b.Free(out)
 			return nil, err
 		}
@@ -2130,6 +2204,9 @@ func (b *Backend) AttentionBackwardChunk(q, k, v, dOut compute.Buffer, nHead, nH
 		return nil, nil, nil, compute.ErrShape
 	}
 	if hd > 256 {
+		if kb.typ != quant.TypeF32 {
+			return nil, nil, nil, fmt.Errorf("vulkan: quantized chunk attention needs headDim <= 256, got %d", hd)
+		}
 		// Shared accumulators are bounded at 256; fall back to the full pass
 		// and keep the chunk columns.
 		dQ, dKFull, dVFull, err := b.AttentionBackward(q, k, v, dOut, nHead, nHeadKV, scale, true)
@@ -2186,7 +2263,31 @@ func (b *Backend) AttentionBackwardChunk(q, k, v, dOut compute.Buffer, nHead, nH
 		b.Free(dK)
 		return nil, nil, nil, err
 	}
-	if err := b.dispatch1DUnit("attn_back_dq", []*buffer{qb, kb, vb, db, stats, dQ}, uint32(nHead*nQ), func(base uint32) []byte {
+	dqShader := "attn_back_dq"
+	dkvShader := "attn_back_dkv_chunk"
+	if kb.typ == quant.TypeQ8_0 {
+		if vb.typ != quant.TypeQ8_0 || hd%64 != 0 {
+			b.Free(dQ)
+			b.Free(dK)
+			b.Free(dV)
+			return nil, nil, nil, fmt.Errorf("vulkan: q8_0 chunk backward needs headDim %% 64 and matching caches")
+		}
+		per := uint64((hd / 32) * 34)
+		if uint64(nKV)*uint64(nHeadKV)*per > kb.size || uint64(nKV)*uint64(nHeadKV)*per > vb.size {
+			b.Free(dQ)
+			b.Free(dK)
+			b.Free(dV)
+			return nil, nil, nil, compute.ErrShape
+		}
+		dqShader = "attn_back_dq_q8_0"
+		dkvShader = "attn_back_dkv_chunk_q8_0"
+	} else if kb.typ != quant.TypeF32 {
+		b.Free(dQ)
+		b.Free(dK)
+		b.Free(dV)
+		return nil, nil, nil, fmt.Errorf("vulkan: no chunk attention backward shader for %s", kb.typ)
+	}
+	if err := b.dispatch1DUnit(dqShader, []*buffer{qb, kb, vb, db, stats, dQ}, uint32(nHead*nQ), func(base uint32) []byte {
 		return push(uint32(hd), uint32(nQ), uint32(nKV), uint32(nHead), uint32(nHeadKV), uint32(1), scale, base)
 	}); err != nil {
 		b.Free(dQ)
@@ -2194,7 +2295,7 @@ func (b *Backend) AttentionBackwardChunk(q, k, v, dOut compute.Buffer, nHead, nH
 		b.Free(dV)
 		return nil, nil, nil, err
 	}
-	if err := b.dispatch1DUnit("attn_back_dkv_chunk", []*buffer{qb, kb, vb, db, stats, dK, dV}, uint32(nHeadKV*nQ), func(base uint32) []byte {
+	if err := b.dispatch1DUnit(dkvShader, []*buffer{qb, kb, vb, db, stats, dK, dV}, uint32(nHeadKV*nQ), func(base uint32) []byte {
 		return push(uint32(hd), uint32(nQ), uint32(nKV), uint32(nHead), uint32(nHeadKV), uint32(1), scale, uint32(nKV-nQ), uint32(nQ), base)
 	}); err != nil {
 		b.Free(dQ)

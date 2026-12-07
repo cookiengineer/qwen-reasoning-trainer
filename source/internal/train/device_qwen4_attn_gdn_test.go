@@ -23,6 +23,13 @@ func tinyQwen4MTPWeights(t *testing.T) (*qwen4.Config, *qwen4.Weights) {
 	return tinyQwen4WeightsFrom(t, tinyQwen4MTPGGUF(t))
 }
 
+// tinyQwen4Q8Weights uses a 64-wide attention head so the Q8 K/V kernels can
+// run end-to-end.
+func tinyQwen4Q8Weights(t *testing.T) (*qwen4.Config, *qwen4.Weights) {
+	t.Helper()
+	return tinyQwen4WeightsFrom(t, tinyQwen4Q8GGUF(t))
+}
+
 func tinyQwen4WeightsFrom(t *testing.T, buf []byte) (*qwen4.Config, *qwen4.Weights) {
 	t.Helper()
 	g, err := gguf.ReadFrom(bytes.NewReader(buf), int64(len(buf)))

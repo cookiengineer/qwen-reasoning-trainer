@@ -18,6 +18,10 @@ func New() *Backend { return &Backend{} }
 
 type buffer struct {
 	t *compute.Tensor
+	// raw holds the encoded bytes of a quantized K/V cache. The CPU backend
+	// keeps the dequantized values in t.F32 for all compute ops, so raw exists
+	// only so checkpoints can round-trip the exact cache bytes.
+	raw []byte
 }
 
 func (b *buffer) Dims() []int      { return b.t.Dims }
@@ -110,6 +114,37 @@ func applyUnary(op compute.UnaryOp, v float32) float32 {
 	default:
 		return v
 	}
+}
+
+// FillZero implements compute.GradAddBackend.
+func (b *Backend) FillZero(dst compute.Buffer) error {
+	t, err := tensor(dst)
+	if err != nil {
+		return err
+	}
+	for i := range t.F32 {
+		t.F32[i] = 0
+	}
+	return nil
+}
+
+// AddInto implements compute.GradAddBackend.
+func (b *Backend) AddInto(dst, src compute.Buffer) error {
+	td, err := tensor(dst)
+	if err != nil {
+		return err
+	}
+	ts, err := tensor(src)
+	if err != nil {
+		return err
+	}
+	if len(td.F32) < len(ts.F32) {
+		return compute.ErrShape
+	}
+	for i := range ts.F32 {
+		td.F32[i] += ts.F32[i]
+	}
+	return nil
 }
 
 // Binary implements compute.Backend.

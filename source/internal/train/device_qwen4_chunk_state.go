@@ -11,14 +11,15 @@ import (
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/fsutil"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen4"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/quant"
 )
 
 // qwen4ChunkStateVersion is bumped whenever the chunk-state layout changes.
 const (
 	qwen4ChunkStateMagic      = "QWCHNK1\n"
-	qwen4ChunkStateVersion    = 3
+	qwen4ChunkStateVersion    = 4
 	qwen4ChunkTrainingMagic   = "QWCHKT1\n"
-	qwen4ChunkTrainingVersion = 3
+	qwen4ChunkTrainingVersion = 4
 
 	chunkKindNone = 0
 	chunkKindAttn = 1
@@ -64,6 +65,46 @@ func (s *chunkStateWriter) f32s(v []float32) {
 	s.bytes(f32Bytes(v))
 }
 
+// chunkKVStream is the raw K/V cache checkpoint chunk size. Large enough to
+// amortise syscalls, small enough that neither side needs a full-cache host copy.
+const chunkKVStream = 64 << 20
+
+// kvCache streams a quantized cache region to the writer in bounded chunks.
+func (s *chunkStateWriter) kvCache(kv compute.Qwen4KVBackend, cache compute.Buffer, total int) {
+	s.u64(uint64(total))
+	if s.err != nil || total <= 0 {
+		return
+	}
+	for off := 0; off < total; off += chunkKVStream {
+		n := total - off
+		if n > chunkKVStream {
+			n = chunkKVStream
+		}
+		raw, err := kv.ReadKV(cache, off, n)
+		if err != nil {
+			s.err = err
+			return
+		}
+		s.bytes(raw)
+	}
+}
+
+// blob writes a host byte slice in bounded chunks so a 10 GiB cache never
+// becomes one giant Write call.
+func (s *chunkStateWriter) blob(data []byte) {
+	s.u64(uint64(len(data)))
+	if s.err != nil {
+		return
+	}
+	for off := 0; off < len(data); off += chunkKVStream {
+		end := off + chunkKVStream
+		if end > len(data) {
+			end = len(data)
+		}
+		s.bytes(data[off:end])
+	}
+}
+
 type chunkStateReader struct {
 	r   io.Reader
 	err error
@@ -104,6 +145,51 @@ func (s *chunkStateReader) f32s() []float32 {
 	out := make([]float32, int(n))
 	copy(unsafe.Slice((*byte)(unsafe.Pointer(&out[0])), len(raw)), raw)
 	return out
+}
+
+// kvCacheInto streams a quantized cache region from the reader into the cache.
+func (s *chunkStateReader) kvCacheInto(kv compute.Qwen4KVBackend, cache compute.Buffer, want int) {
+	n := int(s.u64())
+	if s.err != nil {
+		return
+	}
+	if n != want {
+		s.err = fmt.Errorf("train: quantized KV cache size %d, want %d", n, want)
+		return
+	}
+	if n == 0 {
+		return
+	}
+	buf := make([]byte, chunkKVStream)
+	for off := 0; off < n; off += len(buf) {
+		m := n - off
+		if m > len(buf) {
+			m = len(buf)
+		}
+		s.read(buf[:m])
+		if s.err != nil {
+			return
+		}
+		if err := kv.WriteKV(cache, off, buf[:m]); err != nil {
+			s.err = err
+			return
+		}
+	}
+}
+
+// blobInto reads a host byte blob into dst.
+func (s *chunkStateReader) blobInto(dst []byte, want int) {
+	n := int(s.u64())
+	if s.err != nil {
+		return
+	}
+	if n != want || n > len(dst) {
+		s.err = fmt.Errorf("train: host KV cache size %d, want %d", n, want)
+		return
+	}
+	if n > 0 {
+		s.read(dst[:n])
+	}
 }
 
 func chunkDownloadView(be compute.Backend, buf compute.Buffer, dims []int) ([]float32, error) {
@@ -168,9 +254,16 @@ func (m *DeviceQwen4Model) chunkSeqLen() (int, error) {
 			return fmt.Errorf("train: attention chunk state is not initialised")
 		}
 		if d.kvHost {
-			row := d.cfg.HeadDim * d.cfg.NHeadKV
-			if len(d.kHost) != row*d.kvLen || len(d.vHost) != row*d.kvLen {
-				return fmt.Errorf("train: host KV length %d/%d for cache %d", len(d.kHost)/row, len(d.vHost)/row, d.kvLen)
+			if d.kvQuant == quant.TypeQ8_0 {
+				per := hostKVRowBytes(d.cfg.HeadDim, d.cfg.NHeadKV)
+				if len(d.kHost.raw) < d.kvLen*per || len(d.vHost.raw) < d.kvLen*per {
+					return fmt.Errorf("train: host Q8 KV cache is short for %d tokens", d.kvLen)
+				}
+			} else {
+				row := d.cfg.HeadDim * d.cfg.NHeadKV
+				if len(d.kHost.f32) < row*d.kvLen || len(d.vHost.f32) < row*d.kvLen {
+					return fmt.Errorf("train: host F32 KV cache is short for %d tokens", d.kvLen)
+				}
 			}
 		} else if d.kCache == nil {
 			return fmt.Errorf("train: attention chunk state is not initialised")
@@ -203,19 +296,18 @@ func saveChunkAttention(w *chunkStateWriter, d *DeviceQwen4Attention) {
 	w.u32(uint32(d.kvLen))
 	kind := uint32(0)
 	if d.kvHost {
-		kind = 1
+		if d.kvQuant == quant.TypeQ8_0 {
+			kind = 3
+		} else {
+			kind = 1
+		}
+	} else if d.kvQuant == quant.TypeQ8_0 {
+		kind = 2
 	}
 	w.u32(kind)
 	if d.kvLen > 0 {
-		if d.kvHost {
-			row := hd * nKV
-			if len(d.kHost) != row*d.kvLen || len(d.vHost) != row*d.kvLen {
-				w.err = fmt.Errorf("train: host KV length %d/%d for cache %d", len(d.kHost), len(d.vHost), d.kvLen)
-				return
-			}
-			w.f32s(d.kHost)
-			w.f32s(d.vHost)
-		} else {
+		switch kind {
+		case 0:
 			k, err := chunkDownloadView(d.be, d.kCache, []int{hd, nKV, d.kvLen})
 			if err != nil {
 				w.err = err
@@ -228,10 +320,41 @@ func saveChunkAttention(w *chunkStateWriter, d *DeviceQwen4Attention) {
 				return
 			}
 			w.f32s(v)
+		case 1:
+			row := hd * nKV
+			if len(d.kHost.f32) < row*d.kvLen || len(d.vHost.f32) < row*d.kvLen {
+				w.err = fmt.Errorf("train: host F32 KV cache is short for %d tokens", d.kvLen)
+				return
+			}
+			w.f32s(d.kHost.f32[:row*d.kvLen])
+			w.f32s(d.vHost.f32[:row*d.kvLen])
+		case 2:
+			kv, ok := d.be.(compute.Qwen4KVBackend)
+			if !ok {
+				w.err = fmt.Errorf("train: backend lacks Qwen4KVBackend")
+				return
+			}
+			total := d.kvLen * nKV * (hd / 32) * 34
+			w.kvCache(kv, d.kCache, total)
+			w.kvCache(kv, d.vCache, total)
+		case 3:
+			per := hostKVRowBytes(hd, nKV)
+			total := d.kvLen * per
+			if len(d.kHost.raw) < total || len(d.vHost.raw) < total {
+				w.err = fmt.Errorf("train: host Q8 KV cache is short for %d tokens", d.kvLen)
+				return
+			}
+			w.blob(d.kHost.raw[:total])
+			w.blob(d.vHost.raw[:total])
 		}
 	} else {
-		w.f32s(nil)
-		w.f32s(nil)
+		if kind == 2 || kind == 3 {
+			w.u64(0)
+			w.u64(0)
+		} else {
+			w.f32s(nil)
+			w.f32s(nil)
+		}
 	}
 	qsa := d.qsa
 	has := d.hasQSA && qsa != nil && qsa.pooled != nil
@@ -402,8 +525,63 @@ func (m *DeviceQwen4Model) SaveChunkCheckpoint(path string, meta ChunkTrainMeta)
 func loadChunkAttention(r *chunkStateReader, d *DeviceQwen4Attention, graphT, maxSeq int) error {
 	kvLen := int(r.u32())
 	cacheKind := r.u32()
-	k := r.f32s()
-	v := r.f32s()
+	hd, nKV := d.cfg.HeadDim, d.cfg.NHeadKV
+	if kvLen < 0 {
+		return fmt.Errorf("train: negative chunk KV length %d", kvLen)
+	}
+	capacity := kvLen
+	if maxSeq > capacity {
+		capacity = maxSeq
+	}
+	if capacity <= 0 {
+		capacity = graphT
+	}
+	d.SetChunked(true)
+	var k, v []float32
+	switch cacheKind {
+	case 0, 1:
+		k = r.f32s()
+		v = r.f32s()
+		if r.err == nil && (len(k) != hd*nKV*kvLen || len(v) != hd*nKV*kvLen) {
+			return fmt.Errorf("train: attention cache size %d/%d for kvLen %d", len(k), len(v), kvLen)
+		}
+	case 2:
+		kv, ok := d.be.(compute.Qwen4KVBackend)
+		if !ok {
+			return fmt.Errorf("train: backend lacks Qwen4KVBackend")
+		}
+		if (hd*nKV)%32 != 0 {
+			return fmt.Errorf("train: q8_0 chunk state needs headDim*nHeadKV %% 32")
+		}
+		d.SetHostKV(false)
+		d.SetKVQuant(quant.TypeQ8_0)
+		if err := d.SetChunkCapacity(capacity); err != nil {
+			return err
+		}
+		total := kvLen * nKV * (hd / 32) * 34
+		r.kvCacheInto(kv, d.kCache, total)
+		r.kvCacheInto(kv, d.vCache, total)
+		if r.err != nil {
+			return r.err
+		}
+	case 3:
+		if (hd*nKV)%32 != 0 {
+			return fmt.Errorf("train: q8_0 chunk state needs headDim*nHeadKV %% 32")
+		}
+		d.SetKVQuant(quant.TypeQ8_0)
+		d.SetHostKV(true)
+		if err := d.SetChunkCapacity(capacity); err != nil {
+			return err
+		}
+		total := kvLen * hostKVRowBytes(hd, nKV)
+		r.blobInto(d.kHost.raw, total)
+		r.blobInto(d.vHost.raw, total)
+		if r.err != nil {
+			return r.err
+		}
+	default:
+		return fmt.Errorf("train: unknown KV cache kind %d", cacheKind)
+	}
 	hasQSA := r.u32() == 1
 	var nGroups, rawCount int
 	var groupPos int32
@@ -450,21 +628,10 @@ func loadChunkAttention(r *chunkStateReader, d *DeviceQwen4Attention, graphT, ma
 	if r.err != nil {
 		return r.err
 	}
-	hd, nKV := d.cfg.HeadDim, d.cfg.NHeadKV
-	if kvLen < 0 || len(k) != hd*nKV*kvLen || len(v) != hd*nKV*kvLen {
-		return fmt.Errorf("train: attention cache size %d/%d for kvLen %d", len(k), len(v), kvLen)
-	}
-	capacity := kvLen
-	if maxSeq > capacity {
-		capacity = maxSeq
-	}
-	if capacity <= 0 {
-		capacity = graphT
-	}
-	d.SetChunked(true)
 	switch cacheKind {
 	case 0:
 		d.SetHostKV(false)
+		d.SetKVQuant(quant.TypeF32)
 		if err := d.SetChunkCapacity(capacity); err != nil {
 			return err
 		}
@@ -477,15 +644,19 @@ func loadChunkAttention(r *chunkStateReader, d *DeviceQwen4Attention, graphT, ma
 			}
 		}
 	case 1:
+		d.SetKVQuant(quant.TypeF32)
 		d.SetHostKV(true)
 		if err := d.SetChunkCapacity(capacity); err != nil {
 			return err
 		}
 		row := hd * nKV
-		d.kHost = append(d.kHost[:0], k[:row*kvLen]...)
-		d.vHost = append(d.vHost[:0], v[:row*kvLen]...)
-	default:
-		return fmt.Errorf("train: unknown KV cache kind %d", cacheKind)
+		if len(d.kHost.f32) < row*kvLen || len(d.vHost.f32) < row*kvLen {
+			return fmt.Errorf("train: host F32 KV cache is short for %d tokens", kvLen)
+		}
+		copy(d.kHost.f32[:row*kvLen], k[:row*kvLen])
+		copy(d.vHost.f32[:row*kvLen], v[:row*kvLen])
+	case 2, 3:
+		// Allocated and filled before the QSA state was read.
 	}
 	d.kvLen = kvLen
 	if !hasQSA {

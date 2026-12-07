@@ -6,6 +6,7 @@ import (
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen4"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/quant"
 )
 
 // DeviceQwen4Attention is the device-resident Qwen4 full-attention token mixer.
@@ -34,10 +35,18 @@ type DeviceQwen4Attention struct {
 
 	// Optional persistent KV cache for chunked prefill/inference.
 	chunked        bool
+	replay         bool
 	kvHost         bool
+	kvQuant        quant.Type
 	kvCap, kvLen   int
 	kCache, vCache compute.Buffer
-	kHost, vHost   []float32
+	kHost, vHost   hostKV
+
+	// Host Q8 staging: the dense prefix or the per-chunk selected union is
+	// uploaded here, then read by the Q8 attention kernels.
+	kStage, vStage               compute.Buffer
+	stageSlots                   int
+	stageScratchK, stageScratchV []byte
 }
 
 func NewDeviceQwen4Attention(be compute.Backend, cfg *qwen4.Config, lw *qwen4.LayerWeights, il int, loCfg LoRAConfig, seed uint64) (*DeviceQwen4Attention, error) {
@@ -91,19 +100,33 @@ func (d *DeviceQwen4Attention) SetChunked(on bool) {
 	d.chunked = on
 }
 
-// SetHostKV selects a host-resident F32 prefix cache. Use this for long
-// contexts when the device K/V cache would exceed VRAM.
+// SetHostKV selects a host-resident prefix cache. QWEN4_KV_Q8=1 makes it a
+// Q8_0 cache; otherwise it stores float32 values.
 func (d *DeviceQwen4Attention) SetHostKV(on bool) {
 	if d.kvHost == on {
 		return
 	}
 	d.kvHost = on
 	d.kvLen = 0
-	d.kHost, d.vHost = nil, nil
+	d.kHost.clear()
+	d.vHost.clear()
+	d.freeStage()
 	if on {
 		freeBufs(d.be, &d.kCache, &d.vCache)
 		d.kvCap = 0
 	}
+}
+
+// SetKVQuant selects the device KV cache storage type. Q8_0 requires a
+// backend with quantized KV support and a headDim multiple of 64.
+func (d *DeviceQwen4Attention) SetKVQuant(typ quant.Type) {
+	if d.kvQuant == typ {
+		return
+	}
+	d.kvQuant = typ
+	d.kvCap, d.kvLen = 0, 0
+	freeBufs(d.be, &d.kCache, &d.vCache)
+	d.freeStage()
 }
 
 // SetChunkCapacity allocates the persistent KV cache for maxSeq tokens.
@@ -116,14 +139,16 @@ func (d *DeviceQwen4Attention) SetChunkCapacity(maxSeq int) error {
 			d.qsaMaxSeq = maxSeq
 		}
 		d.kvCap = maxSeq
-		row := d.cfg.HeadDim * d.cfg.NHeadKV
-		if cap(d.kHost) < row*maxSeq {
-			d.kHost = make([]float32, 0, row*maxSeq)
+		if err := d.kHost.init(d.cfg.HeadDim, d.cfg.NHeadKV, maxSeq, d.kvQuant); err != nil {
+			return err
 		}
-		if cap(d.vHost) < row*maxSeq {
-			d.vHost = make([]float32, 0, row*maxSeq)
+		if err := d.vHost.init(d.cfg.HeadDim, d.cfg.NHeadKV, maxSeq, d.kvQuant); err != nil {
+			return err
 		}
 		return nil
+	}
+	if d.kvQuant != quant.TypeF32 && d.kvQuant != quant.TypeQ8_0 {
+		return fmt.Errorf("train: unsupported KV cache type %s", d.kvQuant)
 	}
 	if d.kCache != nil && d.kvCap >= maxSeq {
 		if maxSeq > d.qsaMaxSeq {
@@ -141,12 +166,6 @@ func (d *DeviceQwen4Attention) SetChunkCapacity(maxSeq int) error {
 // ResetChunk clears the prefix without releasing the cache/state buffers.
 func (d *DeviceQwen4Attention) ResetChunk() {
 	d.kvLen = 0
-	if d.kHost != nil {
-		d.kHost = d.kHost[:0]
-	}
-	if d.vHost != nil {
-		d.vHost = d.vHost[:0]
-	}
 	if d.qsa != nil {
 		d.qsa.nGroups = 0
 		d.qsa.rawCount = 0
@@ -157,31 +176,56 @@ func (d *DeviceQwen4Attention) ResetChunk() {
 func (d *DeviceQwen4Attention) resizeKVCache(maxSeq int) error {
 	cfg := d.cfg
 	hd, nKV := cfg.HeadDim, cfg.NHeadKV
-	kNew, err := d.be.Upload(compute.NewF32(hd, nKV, maxSeq))
+	kvbe, ok := d.be.(compute.Qwen4KVBackend)
+	if !ok {
+		return fmt.Errorf("train: backend lacks Qwen4KVBackend")
+	}
+	kNew, err := kvbe.AllocKV(hd, nKV, maxSeq, d.kvQuant)
 	if err != nil {
 		return err
 	}
-	vNew, err := d.be.Upload(compute.NewF32(hd, nKV, maxSeq))
+	vNew, err := kvbe.AllocKV(hd, nKV, maxSeq, d.kvQuant)
 	if err != nil {
 		d.be.Free(kNew)
 		return err
 	}
 	if d.kvLen > 0 && d.kCache != nil {
-		kvbe, ok := d.be.(compute.Qwen4KVBackend)
-		if !ok {
-			d.be.Free(kNew)
-			d.be.Free(vNew)
-			return fmt.Errorf("train: backend lacks Qwen4KVBackend")
-		}
-		if err := kvbe.KVAppend(kNew, d.kCache, hd, nKV, 0, d.kvLen); err != nil {
-			d.be.Free(kNew)
-			d.be.Free(vNew)
-			return err
-		}
-		if err := kvbe.KVAppend(vNew, d.vCache, hd, nKV, 0, d.kvLen); err != nil {
-			d.be.Free(kNew)
-			d.be.Free(vNew)
-			return err
+		if d.kvQuant == quant.TypeQ8_0 {
+			per := (hd / 32) * 34
+			n := d.kvLen * nKV * per
+			rawK, err := kvbe.ReadKV(d.kCache, 0, n)
+			if err != nil {
+				d.be.Free(kNew)
+				d.be.Free(vNew)
+				return err
+			}
+			rawV, err := kvbe.ReadKV(d.vCache, 0, n)
+			if err != nil {
+				d.be.Free(kNew)
+				d.be.Free(vNew)
+				return err
+			}
+			if err := kvbe.WriteKV(kNew, 0, rawK); err != nil {
+				d.be.Free(kNew)
+				d.be.Free(vNew)
+				return err
+			}
+			if err := kvbe.WriteKV(vNew, 0, rawV); err != nil {
+				d.be.Free(kNew)
+				d.be.Free(vNew)
+				return err
+			}
+		} else {
+			if err := kvbe.KVAppend(kNew, d.kCache, hd, nKV, 0, d.kvLen); err != nil {
+				d.be.Free(kNew)
+				d.be.Free(vNew)
+				return err
+			}
+			if err := kvbe.KVAppend(vNew, d.vCache, hd, nKV, 0, d.kvLen); err != nil {
+				d.be.Free(kNew)
+				d.be.Free(vNew)
+				return err
+			}
 		}
 	}
 	freeBufs(d.be, &d.kCache, &d.vCache)
@@ -209,8 +253,87 @@ func (d *DeviceQwen4Attention) ensureKVCap(n int) error {
 
 func (d *DeviceQwen4Attention) releaseKV() {
 	freeBufs(d.be, &d.kCache, &d.vCache)
-	d.kHost, d.vHost = nil, nil
+	d.kHost.clear()
+	d.vHost.clear()
+	d.freeStage()
 	d.kvCap, d.kvLen = 0, 0
+}
+
+func (d *DeviceQwen4Attention) freeStage() {
+	freeBufs(d.be, &d.kStage, &d.vStage)
+	d.stageSlots = 0
+	d.stageScratchK = nil
+	d.stageScratchV = nil
+}
+
+// prepareStage allocates the host-Q8 device staging buffer before the chunk
+// allocation scope is active. It sizes the buffer for the larger of the dense
+// prefix and the worst-case per-chunk selected union.
+func (d *DeviceQwen4Attention) prepareStage(cfg *qwen4.Config, graphT int) error {
+	if !d.kvHost || d.kvQuant != quant.TypeQ8_0 {
+		return nil
+	}
+	slots := graphT
+	if r := cfg.CompressRatio(d.il); r > 0 {
+		block := qwen4.QSABlockSize()
+		if block < 1 {
+			block = 1
+		}
+		nBlocks := (graphT + block - 1) / block
+		budget := cfg.IndexerTopK / r
+		if budget <= 0 {
+			budget = 1
+		}
+		if s := nBlocks * (budget*r + r); s > slots {
+			slots = s
+		}
+	}
+	if slots <= 0 {
+		return nil
+	}
+	return d.ensureStage(slots)
+}
+
+// ensureStage allocates a Q8 device staging buffer large enough for the dense
+// prefix or the selected per-chunk union. It is sized by slots, never by the
+// full sequence, so host mode keeps the device footprint small.
+func (d *DeviceQwen4Attention) ensureStage(slots int) error {
+	if slots <= 0 {
+		return fmt.Errorf("train: invalid Q8 stage size %d", slots)
+	}
+	if d.kStage != nil && d.stageSlots >= slots {
+		return nil
+	}
+	capacity := slots
+	if capacity < 2*d.stageSlots {
+		capacity = 2 * d.stageSlots
+	}
+	if capacity < 16 {
+		capacity = 16
+	}
+	kv, ok := d.be.(compute.Qwen4KVBackend)
+	if !ok {
+		return fmt.Errorf("train: backend lacks Qwen4KVBackend")
+	}
+	hd, nKV := d.cfg.HeadDim, d.cfg.NHeadKV
+	kNew, err := kv.AllocKV(hd, nKV, capacity, quant.TypeQ8_0)
+	if err != nil {
+		return err
+	}
+	vNew, err := kv.AllocKV(hd, nKV, capacity, quant.TypeQ8_0)
+	if err != nil {
+		d.be.Free(kNew)
+		return err
+	}
+	freeBufs(d.be, &d.kStage, &d.vStage)
+	d.kStage, d.vStage = kNew, vNew
+	d.stageSlots = capacity
+	per := hostKVRowBytes(hd, nKV)
+	if cap(d.stageScratchK) < capacity*per {
+		d.stageScratchK = make([]byte, capacity*per)
+		d.stageScratchV = make([]byte, capacity*per)
+	}
+	return nil
 }
 
 type qwen4AttentionCtx struct {
@@ -220,6 +343,10 @@ type qwen4AttentionCtx struct {
 	qsaSelIdx, qsaSelOff, qsaKSel, qsaVSel                           compute.Buffer
 	qsaTotal, qsaMaxSel                                              int
 	qsaDevice                                                        bool
+	qsaHost                                                          bool
+	qsaStart, qsaCount, qsaAbs                                       compute.Buffer
+	qsaStageK, qsaStageV                                             compute.Buffer
+	qsaCompactTotal, qsaCompactMax                                   int
 	kAttn, vAttn                                                     compute.Buffer
 	kvPrefix                                                         int
 }
@@ -278,43 +405,43 @@ func (d *DeviceQwen4Attention) Forward(x compute.Buffer, positions []int32) (*qw
 	if d.chunked {
 		prefix := int(positions[0])
 		ctx.kvPrefix = prefix
-		if prefix == 0 {
-			d.ResetChunk()
-		}
-		if prefix != d.kvLen {
-			return nil, fmt.Errorf("train: non-contiguous chunk prefix %d, cache %d", prefix, d.kvLen)
-		}
-		if d.kvHost {
-			row := hd * cfg.NHeadKV
-			if len(d.kHost) != row*prefix || len(d.vHost) != row*prefix {
-				return nil, fmt.Errorf("train: host KV prefix %d, cache %d/%d", prefix, len(d.kHost)/row, len(d.vHost)/row)
+		if d.replay {
+			if prefix+T != d.kvLen {
+				return nil, fmt.Errorf("train: replay chunk %d..%d, cache %d", prefix, prefix+T, d.kvLen)
 			}
-			kt, err := be.Download(ctx.kR)
-			if err != nil {
-				return nil, err
-			}
-			vt, err := be.Download(ctx.vn)
-			if err != nil {
-				return nil, err
-			}
-			d.kHost = append(d.kHost, kt.F32...)
-			d.vHost = append(d.vHost, vt.F32...)
-			d.kvLen = prefix + T
 		} else {
-			if err := d.ensureKVCap(prefix + T); err != nil {
-				return nil, err
+			if prefix == 0 {
+				d.ResetChunk()
 			}
-			kvbe, ok := be.(compute.Qwen4KVBackend)
-			if !ok {
-				return nil, fmt.Errorf("train: backend lacks Qwen4KVBackend")
+			if prefix != d.kvLen {
+				return nil, fmt.Errorf("train: non-contiguous chunk prefix %d, cache %d", prefix, d.kvLen)
 			}
-			if err := kvbe.KVAppend(d.kCache, ctx.kR, hd, cfg.NHeadKV, prefix, T); err != nil {
-				return nil, err
+			if d.kvHost {
+				if err := d.kHost.appendFrom(be, ctx.kR, hd, cfg.NHeadKV, prefix, T); err != nil {
+					return nil, err
+				}
+				if err := d.vHost.appendFrom(be, ctx.vn, hd, cfg.NHeadKV, prefix, T); err != nil {
+					return nil, err
+				}
+				d.kvLen = prefix + T
+			} else {
+				if err := d.ensureKVCap(prefix + T); err != nil {
+					return nil, err
+				}
+				kvbe, ok := be.(compute.Qwen4KVBackend)
+				if !ok {
+					return nil, fmt.Errorf("train: backend lacks Qwen4KVBackend")
+				}
+				if err := kvbe.KVAppend(d.kCache, ctx.kR, hd, cfg.NHeadKV, prefix, T); err != nil {
+					return nil, err
+				}
+				if err := kvbe.KVAppend(d.vCache, ctx.vn, hd, cfg.NHeadKV, prefix, T); err != nil {
+					return nil, err
+				}
+				d.kvLen = prefix + T
 			}
-			if err := kvbe.KVAppend(d.vCache, ctx.vn, hd, cfg.NHeadKV, prefix, T); err != nil {
-				return nil, err
-			}
-			d.kvLen = prefix + T
+		}
+		if !d.kvHost {
 			viewer, ok := be.(compute.WeightViewBackend)
 			if !ok {
 				return nil, fmt.Errorf("train: backend lacks WeightViewBackend")
@@ -332,10 +459,10 @@ func (d *DeviceQwen4Attention) Forward(x compute.Buffer, positions []int32) (*qw
 		total = d.kvLen
 	}
 	useQSA := d.qsaEnabled && d.hasQSA && total > cfg.IndexerTopK+cfg.CompressRatio(d.il)-1
-	if d.kvHost && useQSA {
-		return nil, fmt.Errorf("train: host KV with QSA needs block-shared indexed attention")
+	if d.kvHost && useQSA && d.kvQuant != quant.TypeQ8_0 {
+		return nil, fmt.Errorf("train: host F32 KV with QSA is not supported; set QWEN4_KV_Q8=1")
 	}
-	if d.chunked && d.hasQSA && !useQSA && qwen4.QSADeviceEnabled() {
+	if !d.replay && d.chunked && d.hasQSA && !useQSA && qwen4.QSADeviceEnabled() {
 		if qbe, ok := be.(compute.Qwen4QSABackend); ok {
 			if err := d.qsaDeviceAppendKeys(qbe, ctx.x, positions); err != nil {
 				return nil, err
@@ -348,18 +475,47 @@ func (d *DeviceQwen4Attention) Forward(x compute.Buffer, positions []int32) (*qw
 	if useQSA {
 		ctx.attn0, ctx.qsaSel, err = d.qsaForward(ctx, positions)
 	} else if d.kvHost {
-		kt := &compute.Tensor{Dims: []int{hd, cfg.NHeadKV, d.kvLen}, F32: d.kHost}
-		if ctx.kAttn, err = be.Upload(kt); err != nil {
-			return nil, err
-		}
-		vt := &compute.Tensor{Dims: []int{hd, cfg.NHeadKV, d.kvLen}, F32: d.vHost}
-		if ctx.vAttn, err = be.Upload(vt); err != nil {
-			return nil, err
-		}
-		if cb, ok := be.(compute.Qwen4ChunkAttnBackend); ok {
+		if d.kvQuant == quant.TypeQ8_0 {
+			if err := d.ensureStage(d.kvLen); err != nil {
+				return nil, err
+			}
+			kvbe, ok := be.(compute.Qwen4KVBackend)
+			if !ok {
+				return nil, fmt.Errorf("train: backend lacks Qwen4KVBackend")
+			}
+			if err := d.kHost.stage(kvbe, d.kStage, hd, cfg.NHeadKV, d.kvLen, nil, d.stageScratchK); err != nil {
+				return nil, err
+			}
+			if err := d.vHost.stage(kvbe, d.vStage, hd, cfg.NHeadKV, d.kvLen, nil, d.stageScratchV); err != nil {
+				return nil, err
+			}
+			viewer, ok := be.(compute.WeightViewBackend)
+			if !ok {
+				return nil, fmt.Errorf("train: backend lacks WeightViewBackend")
+			}
+			if ctx.kAttn, err = viewer.WeightView(d.kStage, 0, []int{hd, cfg.NHeadKV, d.kvLen}); err != nil {
+				return nil, err
+			}
+			if ctx.vAttn, err = viewer.WeightView(d.vStage, 0, []int{hd, cfg.NHeadKV, d.kvLen}); err != nil {
+				return nil, err
+			}
+			cb, ok := be.(compute.Qwen4ChunkAttnBackend)
+			if !ok {
+				return nil, fmt.Errorf("train: backend lacks chunk attention")
+			}
 			ctx.attn0, err = cb.AttentionChunk(ctx.qR, ctx.kAttn, ctx.vAttn, cfg.NHead, cfg.NHeadKV, d.scale)
 		} else {
-			ctx.attn0, err = be.Attention(ctx.qR, ctx.kAttn, ctx.vAttn, cfg.NHead, cfg.NHeadKV, d.scale, true)
+			if ctx.kAttn, err = d.kHost.uploadPrefix(be, hd, cfg.NHeadKV, d.kvLen); err != nil {
+				return nil, err
+			}
+			if ctx.vAttn, err = d.vHost.uploadPrefix(be, hd, cfg.NHeadKV, d.kvLen); err != nil {
+				return nil, err
+			}
+			if cb, ok := be.(compute.Qwen4ChunkAttnBackend); ok {
+				ctx.attn0, err = cb.AttentionChunk(ctx.qR, ctx.kAttn, ctx.vAttn, cfg.NHead, cfg.NHeadKV, d.scale)
+			} else {
+				ctx.attn0, err = be.Attention(ctx.qR, ctx.kAttn, ctx.vAttn, cfg.NHead, cfg.NHeadKV, d.scale, true)
+			}
 		}
 	} else if ctx.kAttn != nil {
 		if cb, ok := be.(compute.Qwen4ChunkAttnBackend); ok {
@@ -489,6 +645,7 @@ func (d *DeviceQwen4Attention) releaseCtx(c *qwen4AttentionCtx) {
 	freeBufs(d.be, &c.qg, &c.uQ, &c.qPre, &c.kPre, &c.vn, &c.gateSig,
 		&c.qR, &c.kR, &c.attn0, &c.attn, &c.attnFlat, &c.o, &c.uK, &c.uV, &c.uO)
 	freeBufs(d.be, &c.qsaSelIdx, &c.qsaSelOff, &c.qsaKSel, &c.qsaVSel)
+	freeBufs(d.be, &c.qsaStart, &c.qsaCount, &c.qsaAbs)
 	freeBufs(d.be, &c.kAttn, &c.vAttn)
 }
 

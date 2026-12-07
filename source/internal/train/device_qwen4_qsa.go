@@ -7,6 +7,7 @@ import (
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen4"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/quant"
 )
 
 // qsaSelectForLayer is the correctness-first per-query selector. It shares the
@@ -77,6 +78,13 @@ func (d *DeviceQwen4Attention) qsaForward(ctx *qwen4AttentionCtx, positions []in
 	if err != nil {
 		return nil, nil, err
 	}
+	if d.kvHost && d.kvQuant == quant.TypeQ8_0 {
+		if qbe == nil {
+			return nil, nil, fmt.Errorf("train: host Q8 QSA requires the device selector")
+		}
+		out, err := d.qsaHostAttention(ctx, qbe, sel)
+		return out, sel, err
+	}
 	if qbe != nil {
 		out, ok, err := d.qsaDeviceAttention(ctx, qbe, sel)
 		if err != nil {
@@ -85,6 +93,9 @@ func (d *DeviceQwen4Attention) qsaForward(ctx *qwen4AttentionCtx, positions []in
 		if ok {
 			return out, sel, nil
 		}
+	}
+	if d.kvQuant != quant.TypeF32 {
+		return nil, nil, fmt.Errorf("train: quantized KV requires the device QSA attention path")
 	}
 	if d.chunked {
 		return nil, nil, fmt.Errorf("train: chunked QSA selection exceeds the device attention limit")
@@ -151,6 +162,13 @@ func (d *DeviceQwen4Attention) qsaBackward(ctx *qwen4AttentionCtx, dOut compute.
 	cfg := d.cfg
 	hd := cfg.HeadDim
 	T := ctx.qR.Dims()[2]
+	if ctx.qsaHost {
+		qbe, ok := be.(compute.Qwen4QSABackend)
+		if !ok {
+			return nil, nil, nil, fmt.Errorf("train: backend lacks Qwen4QSABackend")
+		}
+		return d.qsaHostBackward(ctx, qbe, dOut)
+	}
 	if ctx.qsaDevice {
 		if qbe, ok := be.(compute.Qwen4QSABackend); ok {
 			caps := be.Capabilities()
@@ -161,6 +179,9 @@ func (d *DeviceQwen4Attention) qsaBackward(ctx *qwen4AttentionCtx, dOut compute.
 	}
 	if d.chunked {
 		return nil, nil, nil, fmt.Errorf("train: chunked QSA backward requires device scatter")
+	}
+	if d.kvQuant != quant.TypeF32 {
+		return nil, nil, nil, fmt.Errorf("train: quantized KV requires the device QSA backward path")
 	}
 	dHost, err := be.Download(dOut)
 	if err != nil {
@@ -458,15 +479,17 @@ func (d *DeviceQwen4Attention) qsaDeviceSelect(qbe compute.Qwen4QSABackend, qRaw
 		BlockSize: block, Budget: budget, RotDims: nrot, RopeTheta: cfg.RopeTheta, Eps: cfg.RmsEps,
 	}
 	if d.chunked {
-		newRaw, newPos, err := qbe.QSAPoolChunk(kRaw, d.indexerKNormB, d.qsa.raw, d.qsa.pooled, d.qsa.pooledPos, positions, qcPool, baseGroup, rawCount, groupPos)
-		if err != nil {
-			return nil, err
-		}
-		d.qsa.nGroups = baseGroup + (rawCount+T)/r
-		d.qsa.rawCount = newRaw
-		d.qsa.groupPos = newPos
-		if err := d.superPool(qbe, kRaw, positions, qcPool); err != nil {
-			return nil, err
+		if !d.replay {
+			newRaw, newPos, err := qbe.QSAPoolChunk(kRaw, d.indexerKNormB, d.qsa.raw, d.qsa.pooled, d.qsa.pooledPos, positions, qcPool, baseGroup, rawCount, groupPos)
+			if err != nil {
+				return nil, err
+			}
+			d.qsa.nGroups = baseGroup + (rawCount+T)/r
+			d.qsa.rawCount = newRaw
+			d.qsa.groupPos = newPos
+			if err := d.superPool(qbe, kRaw, positions, qcPool); err != nil {
+				return nil, err
+			}
 		}
 	} else {
 		if err := qbe.QSAPool(kRaw, d.indexerKNormB, d.qsa.pooled, d.qsa.pooledPos, positions, qcPool, 0); err != nil {
@@ -681,6 +704,171 @@ func (d *DeviceQwen4Attention) qsaDeviceBackward(ctx *qwen4AttentionCtx, qbe com
 		kc, vc = ctx.kAttn, ctx.vAttn
 	}
 	if err := qbe.QSAAttnBackIndexed(ctx.qR, kc, vc, ctx.qsaSelIdx, ctx.qsaSelOff, dOut, dQ, dK, dV, qc, d.scale); err != nil {
+		d.be.Free(dQ)
+		d.be.Free(dK)
+		d.be.Free(dV)
+		return nil, nil, nil, err
+	}
+	return dQ, dK, dV, nil
+}
+
+// qsaHostUnion builds the per-block shared selection ranges used by the host
+// Q8 path. For block-shared selection each query's list is a prefix of the last
+// query's list; when that holds the rows are shared, otherwise the queries fall
+// back to contiguous per-query copies.
+func qsaHostUnion(sel [][]int32, block int) (start, count []float32, abs []int32, maxCount int, err error) {
+	if block < 1 {
+		block = 1
+	}
+	T := len(sel)
+	start = make([]float32, T)
+	count = make([]float32, T)
+	for b0 := 0; b0 < T; b0 += block {
+		b1 := b0 + block
+		if b1 > T {
+			b1 = T
+		}
+		union := sel[b1-1]
+		prefix := true
+		for i := b0; i < b1 && prefix; i++ {
+			if len(sel[i]) > len(union) {
+				prefix = false
+				break
+			}
+			for j := range sel[i] {
+				if sel[i][j] != union[j] {
+					prefix = false
+					break
+				}
+			}
+		}
+		if prefix {
+			base := len(abs)
+			abs = append(abs, union...)
+			for i := b0; i < b1; i++ {
+				start[i] = float32(base)
+				count[i] = float32(len(sel[i]))
+				if len(sel[i]) > maxCount {
+					maxCount = len(sel[i])
+				}
+			}
+			continue
+		}
+		for i := b0; i < b1; i++ {
+			start[i] = float32(len(abs))
+			count[i] = float32(len(sel[i]))
+			if len(sel[i]) > maxCount {
+				maxCount = len(sel[i])
+			}
+			abs = append(abs, sel[i]...)
+		}
+	}
+	if maxCount > 2304 {
+		return nil, nil, nil, 0, fmt.Errorf("train: host QSA selection %d exceeds the kernel limit", maxCount)
+	}
+	return start, count, abs, maxCount, nil
+}
+
+// qsaHostAttention gathers the per-block union of selected Q8 rows into the
+// staging buffer and runs compact attention. The K/V prefix lives in host RAM.
+func (d *DeviceQwen4Attention) qsaHostAttention(ctx *qwen4AttentionCtx, qbe compute.Qwen4QSABackend, sel [][]int32) (compute.Buffer, error) {
+	cfg := d.cfg
+	T := len(sel)
+	hd, nKV := cfg.HeadDim, cfg.NHeadKV
+	start, count, abs, maxCount, err := qsaHostUnion(sel, qwen4.QSABlockSize())
+	if err != nil {
+		return nil, err
+	}
+	out, err := d.be.Upload(compute.NewF32(hd, cfg.NHead, T))
+	if err != nil {
+		return nil, err
+	}
+	if len(abs) == 0 {
+		return out, nil
+	}
+	if err := d.ensureStage(len(abs)); err != nil {
+		d.be.Free(out)
+		return nil, err
+	}
+	kvbe, ok := d.be.(compute.Qwen4KVBackend)
+	if !ok {
+		d.be.Free(out)
+		return nil, fmt.Errorf("train: backend lacks Qwen4KVBackend")
+	}
+	if err := d.kHost.stage(kvbe, d.kStage, hd, nKV, 0, abs, d.stageScratchK); err != nil {
+		d.be.Free(out)
+		return nil, err
+	}
+	if err := d.vHost.stage(kvbe, d.vStage, hd, nKV, 0, abs, d.stageScratchV); err != nil {
+		d.be.Free(out)
+		return nil, err
+	}
+	startB, err := d.be.Upload(&compute.Tensor{Dims: []int{T}, F32: start})
+	if err != nil {
+		d.be.Free(out)
+		return nil, err
+	}
+	countB, err := d.be.Upload(&compute.Tensor{Dims: []int{T}, F32: count})
+	if err != nil {
+		d.be.Free(out)
+		d.be.Free(startB)
+		return nil, err
+	}
+	absF := make([]float32, len(abs))
+	for i, v := range abs {
+		absF[i] = float32(v)
+	}
+	absB, err := d.be.Upload(&compute.Tensor{Dims: []int{len(absF)}, F32: absF})
+	if err != nil {
+		d.be.Free(out)
+		d.be.Free(startB)
+		d.be.Free(countB)
+		return nil, err
+	}
+	qc := compute.Qwen4QSAConfig{
+		HeadDim: hd, NHead: cfg.NHead, NHeadKV: nKV,
+		SeqLen: T, TotalSel: len(abs), MaxSel: maxCount,
+	}
+	if err := qbe.QSAAttnCompact(ctx.qR, d.kStage, d.vStage, startB, countB, out, qc, d.scale); err != nil {
+		d.be.Free(out)
+		d.be.Free(startB)
+		d.be.Free(countB)
+		d.be.Free(absB)
+		return nil, err
+	}
+	ctx.qsaHost = true
+	ctx.qsaStart, ctx.qsaCount, ctx.qsaAbs = startB, countB, absB
+	ctx.qsaStageK, ctx.qsaStageV = d.kStage, d.vStage
+	ctx.qsaCompactTotal, ctx.qsaCompactMax = len(abs), maxCount
+	return out, nil
+}
+
+// qsaHostBackward runs compact attention backward over the staged union. Only
+// current-chunk K/V gradients are materialised.
+func (d *DeviceQwen4Attention) qsaHostBackward(ctx *qwen4AttentionCtx, qbe compute.Qwen4QSABackend, dOut compute.Buffer) (compute.Buffer, compute.Buffer, compute.Buffer, error) {
+	cfg := d.cfg
+	hd, nKV, T := cfg.HeadDim, cfg.NHeadKV, d.qsaSeqLen
+	dQ, err := d.be.Upload(compute.NewF32(hd, cfg.NHead, T))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	dK, err := d.be.Upload(compute.NewF32(hd, nKV, T))
+	if err != nil {
+		d.be.Free(dQ)
+		return nil, nil, nil, err
+	}
+	dV, err := d.be.Upload(compute.NewF32(hd, nKV, T))
+	if err != nil {
+		d.be.Free(dQ)
+		d.be.Free(dK)
+		return nil, nil, nil, err
+	}
+	qc := compute.Qwen4QSAConfig{
+		HeadDim: hd, NHead: cfg.NHead, NHeadKV: nKV,
+		SeqLen: T, TotalSel: ctx.qsaCompactTotal, MaxSel: ctx.qsaCompactMax,
+	}
+	if err := qbe.QSAAttnBackCompact(ctx.qR, ctx.qsaStageK, ctx.qsaStageV, ctx.qsaStart, ctx.qsaCount,
+		ctx.qsaAbs, dOut, dQ, dK, dV, qc, d.kvLen-T, d.scale); err != nil {
 		d.be.Free(dQ)
 		d.be.Free(dK)
 		d.be.Free(dV)

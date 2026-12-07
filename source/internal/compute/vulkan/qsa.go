@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/quant"
 )
 
 func (b *Backend) qsaPositions(positions []int32, n int) (*buffer, error) {
@@ -470,7 +471,20 @@ func (b *Backend) QSAAttnIndexed(q, kc, vc, selIdx, selOff, out compute.Buffer, 
 	if total > maxWorkGroups {
 		return fmt.Errorf("vulkan: QSA indexed attention dispatch too large")
 	}
-	return b.dispatch("qsa_attn_indexed", []*buffer{qb, kb, vb, ib, ob, outb},
+	shader := "qsa_attn_indexed"
+	if kb.typ == quant.TypeQ8_0 {
+		if vb.typ != quant.TypeQ8_0 || hd%64 != 0 {
+			return fmt.Errorf("vulkan: q8_0 indexed attention needs headDim %% 64 and matching caches")
+		}
+		per := uint64((hd / 32) * 34)
+		if uint64(kvLen)*uint64(nKV)*per > kb.size || uint64(kvLen)*uint64(nKV)*per > vb.size {
+			return compute.ErrShape
+		}
+		shader = "qsa_attn_indexed_q8"
+	} else if kb.typ != quant.TypeF32 {
+		return fmt.Errorf("vulkan: no indexed attention shader for %s", kb.typ)
+	}
+	return b.dispatch(shader, []*buffer{qb, kb, vb, ib, ob, outb},
 		push(uint32(hd), uint32(nHead), uint32(nKV), uint32(cfg.SeqLen), uint32(kvLen), uint32(cfg.TotalSel), scale, uint32(0)),
 		[3]uint32{total, 1, 1})
 }
@@ -532,8 +546,141 @@ func (b *Backend) QSAAttnBackIndexed(q, kc, vc, selIdx, selOff, dOut, dQ, dK, dV
 	if uint32(cfg.SeqLen) > maxWorkGroups {
 		return fmt.Errorf("vulkan: QSA indexed backward dispatch too large")
 	}
-	return b.dispatch("qsa_attn_back_indexed", []*buffer{qb, kb, vb, ib, ob, db, dqb, dkb, dvb},
+	shader := "qsa_attn_back_indexed"
+	if kb.typ == quant.TypeQ8_0 {
+		if vb.typ != quant.TypeQ8_0 || hd%64 != 0 {
+			return fmt.Errorf("vulkan: q8_0 indexed backward needs headDim %% 64 and matching caches")
+		}
+		per := uint64((hd / 32) * 34)
+		if uint64(kvLen)*uint64(nKV)*per > kb.size || uint64(kvLen)*uint64(nKV)*per > vb.size {
+			return compute.ErrShape
+		}
+		shader = "qsa_attn_back_indexed_q8"
+	} else if kb.typ != quant.TypeF32 {
+		return fmt.Errorf("vulkan: no indexed attention backward shader for %s", kb.typ)
+	}
+	return b.dispatch(shader, []*buffer{qb, kb, vb, ib, ob, db, dqb, dkb, dvb},
 		push(uint32(hd), uint32(nHead), uint32(nKV), uint32(cfg.SeqLen), uint32(kvLen), uint32(cfg.TotalSel), uint32(tokenBase), scale),
+		[3]uint32{uint32(cfg.SeqLen), 1, 1})
+}
+
+// QSAAttnCompact implements compute.Qwen4QSABackend. Query i reads count[i]
+// contiguous compact rows starting at start[i].
+func (b *Backend) QSAAttnCompact(q, kc, vc, start, count, out compute.Buffer, cfg compute.Qwen4QSAConfig, scale float32) error {
+	if err := qsaAttnCheck(cfg); err != nil {
+		return err
+	}
+	qb, err := asBuffer(q)
+	if err != nil {
+		return err
+	}
+	kb, err := asBuffer(kc)
+	if err != nil {
+		return err
+	}
+	vb, err := asBuffer(vc)
+	if err != nil {
+		return err
+	}
+	sb, err := asBuffer(start)
+	if err != nil {
+		return err
+	}
+	cb, err := asBuffer(count)
+	if err != nil {
+		return err
+	}
+	ob, err := asBuffer(out)
+	if err != nil {
+		return err
+	}
+	hd, nHead, nKV := cfg.HeadDim, cfg.NHead, cfg.NHeadKV
+	if hd%64 != 0 || kb.typ != quant.TypeQ8_0 || vb.typ != quant.TypeQ8_0 {
+		return fmt.Errorf("vulkan: compact Q8 attention needs headDim %% 64 and Q8 caches")
+	}
+	per := uint64((hd / 32) * 34)
+	if qb.NumElements() < hd*nHead*cfg.SeqLen || sb.NumElements() < cfg.SeqLen ||
+		cb.NumElements() < cfg.SeqLen || ob.NumElements() < hd*nHead*cfg.SeqLen ||
+		uint64(cfg.TotalSel)*uint64(nKV)*per > kb.size ||
+		uint64(cfg.TotalSel)*uint64(nKV)*per > vb.size {
+		return compute.ErrShape
+	}
+	total := uint32(cfg.SeqLen * nHead)
+	if total > maxWorkGroups {
+		return fmt.Errorf("vulkan: compact QSA attention dispatch too large")
+	}
+	return b.dispatch("qsa_attn_compact_q8", []*buffer{qb, kb, vb, sb, cb, ob},
+		push(uint32(hd), uint32(nHead), uint32(nKV), uint32(cfg.SeqLen), uint32(cfg.TotalSel), scale, uint32(0), uint32(0)),
+		[3]uint32{total, 1, 1})
+}
+
+// QSAAttnBackCompact implements compute.Qwen4QSABackend.
+func (b *Backend) QSAAttnBackCompact(q, kc, vc, start, count, abs, dOut, dQ, dK, dV compute.Buffer, cfg compute.Qwen4QSAConfig, tokenBase int, scale float32) error {
+	if err := qsaAttnCheck(cfg); err != nil {
+		return err
+	}
+	if !b.caps.Float32Atomics {
+		return fmt.Errorf("vulkan: compact QSA backward needs VK_EXT_shader_atomic_float")
+	}
+	qb, err := asBuffer(q)
+	if err != nil {
+		return err
+	}
+	kb, err := asBuffer(kc)
+	if err != nil {
+		return err
+	}
+	vb, err := asBuffer(vc)
+	if err != nil {
+		return err
+	}
+	sb, err := asBuffer(start)
+	if err != nil {
+		return err
+	}
+	cb, err := asBuffer(count)
+	if err != nil {
+		return err
+	}
+	ab, err := asBuffer(abs)
+	if err != nil {
+		return err
+	}
+	db, err := asBuffer(dOut)
+	if err != nil {
+		return err
+	}
+	dqb, err := asBuffer(dQ)
+	if err != nil {
+		return err
+	}
+	dkb, err := asBuffer(dK)
+	if err != nil {
+		return err
+	}
+	dvb, err := asBuffer(dV)
+	if err != nil {
+		return err
+	}
+	hd, nHead, nKV := cfg.HeadDim, cfg.NHead, cfg.NHeadKV
+	row := hd * nKV
+	if hd%64 != 0 || kb.typ != quant.TypeQ8_0 || vb.typ != quant.TypeQ8_0 || tokenBase < 0 {
+		return fmt.Errorf("vulkan: compact Q8 backward needs headDim %% 64 and Q8 caches")
+	}
+	per := uint64((hd / 32) * 34)
+	if qb.NumElements() < hd*nHead*cfg.SeqLen || sb.NumElements() < cfg.SeqLen ||
+		cb.NumElements() < cfg.SeqLen || ab.NumElements() < cfg.TotalSel ||
+		db.NumElements() < hd*nHead*cfg.SeqLen || dqb.NumElements() < hd*nHead*cfg.SeqLen ||
+		dkb.NumElements() < row*cfg.SeqLen || dvb.NumElements() < row*cfg.SeqLen ||
+		uint64(cfg.TotalSel)*uint64(nKV)*per > kb.size ||
+		uint64(cfg.TotalSel)*uint64(nKV)*per > vb.size {
+		return compute.ErrShape
+	}
+	if uint32(cfg.SeqLen) > maxWorkGroups {
+		return fmt.Errorf("vulkan: compact QSA backward dispatch too large")
+	}
+	return b.dispatch("qsa_attn_back_compact_q8", []*buffer{qb, kb, vb, sb, cb, ab, db, dqb, dkb, dvb},
+		push(uint32(hd), uint32(nHead), uint32(nKV), uint32(cfg.SeqLen), uint32(cfg.TotalSel), uint32(tokenBase), scale, uint32(0)),
 		[3]uint32{uint32(cfg.SeqLen), 1, 1})
 }
 
@@ -551,6 +698,32 @@ func (b *Backend) KVAppend(dst, src compute.Buffer, hd, nKV, prefix, chunk int) 
 	if hd <= 0 || nKV <= 0 || prefix < 0 || chunk < 0 ||
 		sb.NumElements() < row*chunk || db.NumElements() < row*(prefix+chunk) {
 		return compute.ErrShape
+	}
+	if db.typ == quant.TypeQ8_0 {
+		if hd%64 != 0 || (hd*nKV)%32 != 0 {
+			return fmt.Errorf("vulkan: q8_0 KV append needs headDim %% 64, got %d", hd)
+		}
+		per := (hd / 32) * 34
+		if uint64((prefix+chunk)*nKV*per) > db.size {
+			return compute.ErrShape
+		}
+		// Quantize on the host so CPU and device caches hold byte-identical
+		// values; device-side encoding rounds differently at the int8 ties.
+		t, err := b.Download(src)
+		if err != nil {
+			return err
+		}
+		if len(t.F32) < row*chunk {
+			return compute.ErrShape
+		}
+		enc := make([]byte, chunk*nKV*per)
+		if err := quant.EncodeQ8_0KV(t.F32[:row*chunk], enc); err != nil {
+			return err
+		}
+		return b.WriteKV(dst, prefix*nKV*per, enc)
+	}
+	if db.typ != quant.TypeF32 {
+		return fmt.Errorf("vulkan: no KV append shader for %s", db.typ)
 	}
 	total := uint32(row * chunk)
 	return b.dispatch1D("kv_append_f32", []*buffer{sb, db}, total, func(base uint32) []byte {

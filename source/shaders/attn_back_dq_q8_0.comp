@@ -1,0 +1,108 @@
+#version 450
+// Dense chunk attention backward pass 1 (per query) over a token-major Q8_0
+// KV cache. Computes dQ plus the per-query stats used by pass 2.
+
+layout(local_size_x = 1) in;
+
+layout(binding = 0) readonly buffer Q      { float q[];     };
+layout(binding = 1) readonly buffer KCache { uint kw[];     };
+layout(binding = 2) readonly buffer VCache { uint vw[];     };
+layout(binding = 3) readonly buffer DOut   { float dout[];  };
+layout(binding = 4)          buffer Stats  { float stats[]; };
+layout(binding = 5)          buffer DQ     { float dq[];    };
+
+layout(push_constant) uniform P {
+    uint  hd;
+    uint  nQ;
+    uint  nKV;
+    uint  nHead;
+    uint  nHeadKV;
+    uint  causal;
+    float scale;
+    uint  base;
+} p;
+
+#include "qsa_q8_io.glsl"
+
+float qdotk(uint h, uint kv, uint i, uint j) {
+    uint per = (p.hd >> 5u) * 34u;
+    uint qb = (i * p.nHead + h) * p.hd;
+    uint kb = (j * p.nHeadKV + kv) * per;
+    float s = 0.0;
+    for (uint b = 0u; b < p.hd; b += 32u) {
+        uint bo = kb + (b >> 5u) * 34u;
+        float sc = q8ScaleK(bo);
+        for (uint e = 0u; e < 32u; e++) {
+            s += q[qb + b + e] * float(q8Int8K(bo + 2u + e)) * sc;
+        }
+    }
+    return s;
+}
+
+float dOutDotV(uint h, uint kv, uint i, uint j) {
+    uint per = (p.hd >> 5u) * 34u;
+    uint ob = (i * p.nHead + h) * p.hd;
+    uint vb = (j * p.nHeadKV + kv) * per;
+    float s = 0.0;
+    for (uint b = 0u; b < p.hd; b += 32u) {
+        uint bo = vb + (b >> 5u) * 34u;
+        float sc = q8ScaleV(bo);
+        for (uint e = 0u; e < 32u; e++) {
+            s += dout[ob + b + e] * float(q8Int8V(bo + 2u + e)) * sc;
+        }
+    }
+    return s;
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x + p.base;
+    uint n = p.nHead * p.nQ;
+    if (gid >= n) {
+        return;
+    }
+    uint h = gid / p.nQ;
+    uint i = gid % p.nQ;
+    uint group = p.nHead / p.nHeadKV;
+    uint kv = h / group;
+
+    uint maxJ = p.nKV;
+    if (p.causal == 1u && p.nQ <= p.nKV) {
+        maxJ = p.nKV - p.nQ + i + 1u;
+    }
+
+    float m = -1e30;
+    for (uint j = 0u; j < maxJ; j++) {
+        float lg = qdotk(h, kv, i, j) * p.scale;
+        m = max(m, lg);
+    }
+    float l = 0.0;
+    for (uint j = 0u; j < maxJ; j++) {
+        l += exp(qdotk(h, kv, i, j) * p.scale - m);
+    }
+    float pd = 0.0;
+    for (uint j = 0u; j < maxJ; j++) {
+        float pj = exp(qdotk(h, kv, i, j) * p.scale - m) / l;
+        pd += pj * dOutDotV(h, kv, i, j);
+    }
+    stats[gid] = m;
+    stats[n + gid] = l;
+    stats[2u * n + gid] = pd;
+
+    uint per = (p.hd >> 5u) * 34u;
+    uint qb = (i * p.nHead + h) * p.hd;
+    for (uint d = 0u; d < p.hd; d++) {
+        dq[qb + d] = 0.0;
+    }
+    for (uint j = 0u; j < maxJ; j++) {
+        float pj = exp(qdotk(h, kv, i, j) * p.scale - m) / l;
+        float dd = pj * (dOutDotV(h, kv, i, j) - pd) * p.scale;
+        uint kb = (j * p.nHeadKV + kv) * per;
+        for (uint b = 0u; b < p.hd; b += 32u) {
+            uint bo = kb + (b >> 5u) * 34u;
+            float sc = q8ScaleK(bo);
+            for (uint e = 0u; e < 32u; e++) {
+                dq[qb + b + e] += dd * float(q8Int8K(bo + 2u + e)) * sc;
+            }
+        }
+    }
+}

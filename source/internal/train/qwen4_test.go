@@ -25,13 +25,23 @@ func tinyQwen4MTPGGUF(t *testing.T) []byte {
 	return tinyQwen4GGUFWith(t, true)
 }
 
+// tinyQwen4Q8GGUF is the tiny model with a Q8-compatible headDim (64). The Q8
+// K/V kernels require headDim % 64 == 0.
+func tinyQwen4Q8GGUF(t *testing.T) []byte {
+	t.Helper()
+	return tinyQwen4GGUFHead(t, false, 64)
+}
+
 func tinyQwen4GGUFWith(t *testing.T, withMTP bool) []byte {
 	t.Helper()
+	return tinyQwen4GGUFHead(t, withMTP, 4)
+}
+
+func tinyQwen4GGUFHead(t *testing.T, withMTP bool, headDim int) []byte {
+	t.Helper()
 	const (
-		nEmbd   = 8
 		nHead   = 2
 		nHeadKV = 1
-		headDim = 4
 		nRot    = 2
 		nVocab  = 16
 		nExp    = 4
@@ -46,6 +56,7 @@ func tinyQwen4GGUFWith(t *testing.T, withMTP bool) []byte {
 		dtRank  = 2
 		nGroup  = 2
 	)
+	nEmbd := nHead * headDim
 	convDim := 2*(dState*nGroup) + dInner
 	valueDim := dInner
 	headVDim := dInner / dtRank
@@ -201,12 +212,12 @@ func tinyQwen4GGUFWith(t *testing.T, withMTP bool) []byte {
 	kvs := []gguf.KV{
 		{Key: "general.architecture", Value: gguf.StringValue("qwen4exp")},
 		{Key: "qwen4exp.block_count", Value: gguf.Uint32Value(uint32(nBlocks))},
-		{Key: "qwen4exp.embedding_length", Value: gguf.Uint32Value(nEmbd)},
+		{Key: "qwen4exp.embedding_length", Value: gguf.Uint32Value(uint32(nEmbd))},
 		{Key: "qwen4exp.feed_forward_length", Value: gguf.Uint32Value(0)},
 		{Key: "qwen4exp.attention.head_count", Value: gguf.Uint32Value(nHead)},
 		{Key: "qwen4exp.attention.head_count_kv", Value: gguf.Uint32Value(nHeadKV)},
-		{Key: "qwen4exp.attention.key_length", Value: gguf.Uint32Value(headDim)},
-		{Key: "qwen4exp.attention.value_length", Value: gguf.Uint32Value(headDim)},
+		{Key: "qwen4exp.attention.key_length", Value: gguf.Uint32Value(uint32(headDim))},
+		{Key: "qwen4exp.attention.value_length", Value: gguf.Uint32Value(uint32(headDim))},
 		{Key: "qwen4exp.context_length", Value: gguf.Uint32Value(64)},
 		{Key: "qwen4exp.rope.freq_base", Value: gguf.Float32Value(10000)},
 		{Key: "qwen4exp.rope.dimension_count", Value: gguf.Uint32Value(nRot)},
@@ -232,7 +243,7 @@ func tinyQwen4GGUFWith(t *testing.T, withMTP bool) []byte {
 		{Key: "qwen4exp.ple.ngram_size", Value: gguf.Uint32Value(2)},
 		{Key: "qwen4exp.ple.heads_per_ngram", Value: gguf.Uint32Value(1)},
 		{Key: "qwen4exp.ple.conv_kernel", Value: gguf.Uint32Value(2)},
-		{Key: "qwen4exp.embedding_length_per_layer_input", Value: gguf.Uint32Value(nEmbd)},
+		{Key: "qwen4exp.embedding_length_per_layer_input", Value: gguf.Uint32Value(uint32(nEmbd))},
 		{Key: "qwen4exp.ple.eos_token_id", Value: gguf.Uint32Value(15)},
 		{Key: "qwen4exp.ple.image_token_id", Value: gguf.Uint32Value(15)},
 		{Key: "qwen4exp.ple.head_offsets", Value: u64arr(0)},

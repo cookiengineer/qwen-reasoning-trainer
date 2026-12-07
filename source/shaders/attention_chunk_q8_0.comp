@@ -1,0 +1,128 @@
+#version 450
+// Dense chunk attention over a token-major Q8_0 KV cache. Same shape as
+// attention_chunk.comp: one workgroup per (head, query), keys stream in
+// TILE-sized blocks with an online softmax.
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly  buffer Q      { float q[]; };
+layout(binding = 1) readonly  buffer KCache { uint kw[]; };
+layout(binding = 2) readonly  buffer VCache { uint vw[]; };
+layout(binding = 3) writeonly buffer O      { float o[]; };
+
+layout(push_constant) uniform P {
+    uint  hd;
+    uint  nQ;
+    uint  nKV;
+    uint  nHead;
+    uint  nHeadKV;
+    float scale;
+    uint  causal;
+    uint  base;
+} p;
+
+#include "qsa_q8_io.glsl"
+
+#define LS 64
+#define MAX_HD 256
+#define TILE 1024
+
+shared float logits[TILE];
+shared float acc[MAX_HD];
+shared float qs[MAX_HD];
+shared float red[LS];
+
+void main() {
+    uint qid = p.base + gl_WorkGroupID.x;
+    if (qid >= p.nHead * p.nQ) {
+        return;
+    }
+    uint hd = p.hd;
+    if (hd > MAX_HD || p.nQ > p.nKV || (hd & 31u) != 0u) {
+        return;
+    }
+    uint per = (hd >> 5u) * 34u;
+    uint i = qid % p.nQ;
+    uint h = qid / p.nQ;
+    uint group = p.nHead / p.nHeadKV;
+    uint kv = h / group;
+    uint lane = gl_LocalInvocationID.x;
+
+    uint maxJ = p.nKV;
+    if (p.causal == 1u) {
+        maxJ = p.nKV - p.nQ + i + 1u;
+    }
+
+    uint qOff = (i * p.nHead + h) * hd;
+    for (uint d = lane; d < hd; d += LS) {
+        qs[d] = q[qOff + d];
+        acc[d] = 0.0;
+    }
+    barrier();
+
+    float m = -1e30;
+    float l = 0.0;
+    for (uint t0 = 0u; t0 < maxJ; t0 += TILE) {
+        uint tlen = min(uint(TILE), maxJ - t0);
+        for (uint e = lane; e < tlen; e += LS) {
+            uint kb = ((t0 + e) * p.nHeadKV + kv) * per;
+            float dot = 0.0;
+            for (uint b = 0u; b < hd; b += 32u) {
+                uint bo = kb + (b >> 5u) * 34u;
+                float sc = q8ScaleK(bo);
+                for (uint j = 0u; j < 32u; j++) {
+                    dot += qs[b + j] * float(q8Int8K(bo + 2u + j)) * sc;
+                }
+            }
+            logits[e] = dot * p.scale;
+        }
+        barrier();
+
+        float lm = -1e30;
+        for (uint e = lane; e < tlen; e += LS) {
+            lm = max(lm, logits[e]);
+        }
+        red[lane] = lm;
+        barrier();
+        for (uint s = LS / 2u; s > 0u; s >>= 1u) {
+            if (lane < s) {
+                red[lane] = max(red[lane], red[lane + s]);
+            }
+            barrier();
+        }
+        float newM = max(m, red[0]);
+        float corr = exp(m - newM);
+
+        float ls = 0.0;
+        for (uint e = lane; e < tlen; e += LS) {
+            float pe = exp(logits[e] - newM);
+            logits[e] = pe;
+            ls += pe;
+        }
+        red[lane] = ls;
+        barrier();
+        for (uint s = LS / 2u; s > 0u; s >>= 1u) {
+            if (lane < s) {
+                red[lane] += red[lane + s];
+            }
+            barrier();
+        }
+        l = l * corr + red[0];
+
+        for (uint d = lane; d < hd; d += LS) {
+            float a = acc[d] * corr;
+            uint boff = (d >> 5u) * 34u + 2u + (d & 31u);
+            for (uint e = 0u; e < tlen; e++) {
+                uint vb = ((t0 + e) * p.nHeadKV + kv) * per;
+                a += logits[e] * float(q8Int8V(vb + boff)) * q8ScaleV(vb + (d >> 5u) * 34u);
+            }
+            acc[d] = a;
+        }
+        m = newM;
+        barrier();
+    }
+
+    for (uint d = lane; d < hd; d += LS) {
+        o[qOff + d] = acc[d] / l;
+    }
+}

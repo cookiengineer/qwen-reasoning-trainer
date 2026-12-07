@@ -5,6 +5,7 @@ import (
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen4"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/quant"
 )
 
 // DeviceMTPHead is the trailing hyper-connection mixer of the MTP block. It is
@@ -351,6 +352,13 @@ func (d *DeviceQwen4MTP) assignNames(w *qwen4.Weights, loCfg LoRAConfig) error {
 func (d *DeviceQwen4MTP) SetHostKV(on bool) {
 	if d.attn != nil {
 		d.attn.SetHostKV(on)
+	}
+}
+
+// SetKVQuant selects the MTP K/V cache storage type.
+func (d *DeviceQwen4MTP) SetKVQuant(typ quant.Type) {
+	if d.attn != nil {
+		d.attn.SetKVQuant(typ)
 	}
 }
 

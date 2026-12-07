@@ -1513,7 +1513,7 @@ func cmdTrainQwen4(cfg *Config, path string, mc *modelcfg.Config, vocab *tokeniz
 					maxLen = len(ex.Tokens)
 				}
 			}
-			if maxLen > 0 && maxLen < devT {
+			if maxLen > 0 && maxLen < devT && os.Getenv("QWEN4_ALLOC_ONLY") != "1" {
 				devT = maxLen
 			}
 			if devT < 2 {
@@ -1695,25 +1695,35 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 		}
 		kvBytes := uint64(fullAttn) * 2 * uint64(qcfg.HeadDim) * uint64(qcfg.NHeadKV) * uint64(T) * 4
 		hostKV := os.Getenv("QWEN4_KV_HOST") == "1"
+		kvQ8 := os.Getenv("QWEN4_KV_Q8") == "1"
+		if kvQ8 && qcfg.HeadDim%64 != 0 {
+			fmt.Fprintf(stderr, "error: Q8 K/V needs headDim %% 64, got %d\n", qcfg.HeadDim)
+			return 1
+		}
 		dm.SetHostKV(hostKV)
-		if hostKV {
-			// Host K/V currently feeds dense chunk attention only; QSA still
-			// materialises per-query selected K/V.
+		kvQuant := "f32"
+		if kvQ8 {
+			dm.SetKVQuant(quant.TypeQ8_0)
+			kvQuant = "q8_0"
+		}
+		if hostKV && !kvQ8 {
+			// Host F32 K/V currently feeds dense chunk attention only; QSA
+			// still materialises per-query selected K/V.
 			dm.SetQSA(false)
-			fmt.Fprintln(stderr, "note: host KV mode disables QSA and uses dense chunk attention")
+			fmt.Fprintln(stderr, "note: host F32 KV mode disables QSA and uses dense chunk attention")
 		}
 		if err := dm.SetChunkSize(graphT); err != nil {
 			fmt.Fprintln(stderr, "error:", err)
 			return 1
 		}
-		fmt.Fprintf(stderr, "KV cache: host=%v, estimated F32 prefix %s at %d tokens\n", hostKV, humanBytes(int64(kvBytes)), T)
+		fmt.Fprintf(stderr, "KV cache: host=%v type=%s, estimated F32 prefix %s at %d tokens\n", hostKV, kvQuant, humanBytes(int64(kvBytes)), T)
 		stream = os.Getenv("QWEN4_CHUNK_STREAM") == "1"
 		fmt.Fprintf(stderr, "chunked training enabled: %d-token chunks over %d-token examples\n", graphT, T)
 		if stream {
 			fmt.Fprintf(stderr, "chunk stream mode: %d chunk(s) per optimizer step, resumable at chunk boundaries\n", o.accum)
 		}
 		if o.checkpoint {
-			fmt.Fprintln(stderr, "note: activation checkpointing is disabled in chunked training")
+			fmt.Fprintln(stderr, "chunked activation checkpointing enabled")
 		}
 		if !qwen4.QSADeviceEnabled() {
 			dm.SetQSA(false)
@@ -1724,7 +1734,14 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 			fmt.Fprintln(stderr, "error: prepare chunk state:", err)
 			return 1
 		}
+		if cfg.LogLevel != "quiet" {
+			logDeviceStats(stderr, "chunk state resident", be)
+		}
 		logQwen4KVEstimate(stderr, qcfg, T)
+		if os.Getenv("QWEN4_ALLOC_ONLY") == "1" {
+			fmt.Fprintln(stderr, "allocation-only run: chunk state and caches are resident; exiting before training")
+			return 0
+		}
 	}
 	if o.out == "" {
 		// Adapter-only runs do not need the host weight bytes; releasing them

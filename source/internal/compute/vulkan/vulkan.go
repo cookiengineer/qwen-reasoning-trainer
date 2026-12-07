@@ -656,9 +656,10 @@ type Backend struct {
 	// scratch is a large persistent arena used to carve temporary float32
 	// buffers while a checkpointed training step runs. ResetScratch rewinds it
 	// at layer boundaries after the batch has been flushed.
-	scratchBuf  *buffer
-	scratchSize uint64
-	scratchUsed uint64
+	scratchBuf     *buffer
+	scratchSize    uint64
+	scratchUsed    uint64
+	scratchSuspend int
 
 	// Optional per-dispatch GPU timing. QWEN38_PROFILE=1 enables a timestamp
 	// query around every dispatch; results are accumulated per shader name at
@@ -1837,9 +1838,21 @@ func (b *Backend) EnableScratch(bytes uint64) error {
 // commands and released any views into it.
 func (b *Backend) ResetScratch() { b.scratchUsed = 0 }
 
+// SuspendScratch forces subsequent allocations to bypass the temporary arena.
+// Callers use it while building buffers that must survive a ResetScratch, such
+// as gradient accumulators and persistent chunk state.
+func (b *Backend) SuspendScratch() { b.scratchSuspend++ }
+
+// ResumeScratch re-enables the temporary arena.
+func (b *Backend) ResumeScratch() {
+	if b.scratchSuspend > 0 {
+		b.scratchSuspend--
+	}
+}
+
 // scratchAlloc carves an aligned view from the scratch arena when enabled.
 func (b *Backend) scratchAlloc(size uint64, dims []int, typ quant.Type) (*buffer, bool) {
-	if b.scratchBuf == nil || size == 0 {
+	if b.scratchBuf == nil || b.scratchSuspend > 0 || size == 0 {
 		return nil, false
 	}
 	off := (b.scratchUsed + 255) &^ 255

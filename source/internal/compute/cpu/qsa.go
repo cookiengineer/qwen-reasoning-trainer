@@ -1,11 +1,13 @@
 package cpu
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"sort"
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/quant"
 )
 
 func qsaBlocks(cfg compute.Qwen4QSAConfig) int {
@@ -573,12 +575,103 @@ func (b *Backend) QSAScatterChunk(selIdx, selOff, dKSel, dVSel, dK, dV compute.B
 	return nil
 }
 
-// KVAppend implements compute.Qwen4KVBackend.
-func (b *Backend) KVAppend(dst, src compute.Buffer, hd, nKV, prefix, chunk int) error {
-	td, err := tensor(dst)
+// AllocKV implements compute.Qwen4KVBackend. The CPU backend stores logical
+// float32 values and keeps the encoded Q8_0 bytes for checkpoint round-trips.
+func (b *Backend) AllocKV(headDim, nKVHeads, capacity int, typ quant.Type) (compute.Buffer, error) {
+	if headDim <= 0 || nKVHeads <= 0 || capacity <= 0 {
+		return nil, compute.ErrShape
+	}
+	elems := headDim * nKVHeads * capacity
+	switch typ {
+	case quant.TypeF32:
+	case quant.TypeQ8_0:
+		if (headDim*nKVHeads)%32 != 0 {
+			return nil, fmt.Errorf("cpu: q8_0 KV cache needs headDim*nHeadKV %% 32, got %d", headDim*nKVHeads)
+		}
+	default:
+		return nil, fmt.Errorf("cpu: unsupported KV cache type %s", typ)
+	}
+	size, err := typ.Size(int64(elems))
 	if err != nil {
+		return nil, err
+	}
+	t := compute.NewF32(headDim, capacity, nKVHeads)
+	t.Type = typ
+	buf := &buffer{t: t}
+	if typ != quant.TypeF32 {
+		buf.raw = make([]byte, size)
+	}
+	return buf, nil
+}
+
+func kvBytesPerToken(hd, nKV int) int {
+	return (hd * nKV / 32) * 34
+}
+
+// WriteKV implements compute.Qwen4KVBackend.
+func (b *Backend) WriteKV(cache compute.Buffer, byteOffset int, data []byte) error {
+	cb, ok := cache.(*buffer)
+	if !ok {
+		return fmt.Errorf("cpu: foreign buffer")
+	}
+	if byteOffset < 0 || len(data) == 0 {
+		return compute.ErrShape
+	}
+	if cb.t.Type == quant.TypeF32 {
+		if byteOffset%4 != 0 || byteOffset+len(data) > len(cb.t.F32)*4 {
+			return compute.ErrShape
+		}
+		for i := 0; i+4 <= len(data); i += 4 {
+			cb.t.F32[byteOffset/4+i/4] = math.Float32frombits(binary.LittleEndian.Uint32(data[i:]))
+		}
+		return nil
+	}
+	if cb.raw == nil || byteOffset+len(data) > len(cb.raw) {
+		return compute.ErrShape
+	}
+	copy(cb.raw[byteOffset:], data)
+	start := byteOffset / 34 * 34
+	if err := quant.DecodeQ8_0KV(cb.raw[start:], cb.t.F32[start/34*32:]); err != nil {
 		return err
 	}
+	return nil
+}
+
+// ReadKV implements compute.Qwen4KVBackend.
+func (b *Backend) ReadKV(cache compute.Buffer, byteOffset, n int) ([]byte, error) {
+	cb, ok := cache.(*buffer)
+	if !ok {
+		return nil, fmt.Errorf("cpu: foreign buffer")
+	}
+	if byteOffset < 0 || n < 0 {
+		return nil, compute.ErrShape
+	}
+	if cb.t.Type == quant.TypeF32 {
+		if byteOffset+n > len(cb.t.F32)*4 {
+			return nil, compute.ErrShape
+		}
+		out := make([]byte, n)
+		for i := 0; i+4 <= n; i += 4 {
+			binary.LittleEndian.PutUint32(out[i:], math.Float32bits(cb.t.F32[byteOffset/4+i/4]))
+		}
+		return out, nil
+	}
+	if cb.raw == nil || byteOffset+n > len(cb.raw) {
+		return nil, compute.ErrShape
+	}
+	out := make([]byte, n)
+	copy(out, cb.raw[byteOffset:byteOffset+n])
+	return out, nil
+}
+
+// KVAppend implements compute.Qwen4KVBackend. src is always float32; a Q8_0
+// destination is encoded, stored, and reflected back into the logical values.
+func (b *Backend) KVAppend(dst, src compute.Buffer, hd, nKV, prefix, chunk int) error {
+	cb, ok := dst.(*buffer)
+	if !ok {
+		return fmt.Errorf("cpu: foreign buffer")
+	}
+	td := cb.t
 	ts, err := tensor(src)
 	if err != nil {
 		return err
@@ -586,6 +679,22 @@ func (b *Backend) KVAppend(dst, src compute.Buffer, hd, nKV, prefix, chunk int) 
 	row := hd * nKV
 	if prefix < 0 || chunk < 0 || len(ts.F32) < row*chunk || len(td.F32) < row*(prefix+chunk) {
 		return compute.ErrShape
+	}
+	if td.Type == quant.TypeQ8_0 {
+		if (hd*nKV)%32 != 0 {
+			return fmt.Errorf("cpu: q8_0 KV append needs headDim*nHeadKV %% 32")
+		}
+		per := kvBytesPerToken(hd, nKV)
+		off := prefix * per
+		enc := make([]byte, chunk*per)
+		if err := quant.EncodeQ8_0KV(ts.F32[:chunk*row], enc); err != nil {
+			return err
+		}
+		if cb.raw == nil || off+len(enc) > len(cb.raw) {
+			return compute.ErrShape
+		}
+		copy(cb.raw[off:], enc)
+		return quant.DecodeQ8_0KV(enc, td.F32[prefix*row:(prefix+chunk)*row])
 	}
 	copy(td.F32[prefix*row:(prefix+chunk)*row], ts.F32[:chunk*row])
 	return nil
@@ -897,6 +1006,219 @@ func (b *Backend) QSAAttnBackIndexed(q, kc, vc, selIdx, selOff, dOut, dQ, dK, dV
 						tdk.F32[ob+d] += float32(dDot * float64(tq.F32[qb+d]))
 						tdv.F32[ob+d] += float32(logits[j] * float64(td.F32[qb+d]))
 					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// QSAAttnCompact implements compute.Qwen4QSABackend. Query i reads count[i]
+// contiguous compact rows starting at start[i].
+func (b *Backend) QSAAttnCompact(q, kc, vc, start, count, out compute.Buffer, cfg compute.Qwen4QSAConfig, scale float32) error {
+	if err := qsaAttnCheck(cfg); err != nil {
+		return err
+	}
+	tq, err := tensor(q)
+	if err != nil {
+		return err
+	}
+	tk, err := tensor(kc)
+	if err != nil {
+		return err
+	}
+	tv, err := tensor(vc)
+	if err != nil {
+		return err
+	}
+	ts, err := tensor(start)
+	if err != nil {
+		return err
+	}
+	tc, err := tensor(count)
+	if err != nil {
+		return err
+	}
+	to, err := tensor(out)
+	if err != nil {
+		return err
+	}
+	hd, nHead, nKV := cfg.HeadDim, cfg.NHead, cfg.NHeadKV
+	row := hd * nKV
+	if len(tq.F32) < hd*nHead*cfg.SeqLen || len(ts.F32) < cfg.SeqLen ||
+		len(tc.F32) < cfg.SeqLen || len(to.F32) < hd*nHead*cfg.SeqLen ||
+		len(tk.F32) < row*cfg.TotalSel || len(tv.F32) < row*cfg.TotalSel {
+		return compute.ErrShape
+	}
+	group := nHead / nKV
+	logits := make([]float64, cfg.MaxSel)
+	for i := 0; i < cfg.SeqLen; i++ {
+		base := int(ts.F32[i])
+		n := int(tc.F32[i])
+		if base < 0 || n < 0 || base+n > cfg.TotalSel {
+			return compute.ErrShape
+		}
+		if n == 0 {
+			continue
+		}
+		if n > cfg.MaxSel {
+			return compute.ErrShape
+		}
+		for h := 0; h < nHead; h++ {
+			kv := h / group
+			qb := (i*nHead + h) * hd
+			best := math.Inf(-1)
+			for j := 0; j < n; j++ {
+				kb := (base+j)*row + kv*hd
+				var dot float64
+				for d := 0; d < hd; d++ {
+					dot += float64(tq.F32[qb+d]) * float64(tk.F32[kb+d])
+				}
+				dot *= float64(scale)
+				logits[j] = dot
+				if dot > best {
+					best = dot
+				}
+			}
+			var sum float64
+			for j := 0; j < n; j++ {
+				e := math.Exp(logits[j] - best)
+				logits[j] = e
+				sum += e
+			}
+			for d := 0; d < hd; d++ {
+				var acc float64
+				for j := 0; j < n; j++ {
+					vb := (base+j)*row + kv*hd
+					acc += logits[j] * float64(tv.F32[vb+d])
+				}
+				to.F32[qb+d] = float32(acc / sum)
+			}
+		}
+	}
+	return nil
+}
+
+// QSAAttnBackCompact implements compute.Qwen4QSABackend.
+func (b *Backend) QSAAttnBackCompact(q, kc, vc, start, count, abs, dOut, dQ, dK, dV compute.Buffer, cfg compute.Qwen4QSAConfig, tokenBase int, scale float32) error {
+	if err := qsaAttnCheck(cfg); err != nil {
+		return err
+	}
+	tq, err := tensor(q)
+	if err != nil {
+		return err
+	}
+	tk, err := tensor(kc)
+	if err != nil {
+		return err
+	}
+	tv, err := tensor(vc)
+	if err != nil {
+		return err
+	}
+	ts, err := tensor(start)
+	if err != nil {
+		return err
+	}
+	tc, err := tensor(count)
+	if err != nil {
+		return err
+	}
+	ta, err := tensor(abs)
+	if err != nil {
+		return err
+	}
+	td, err := tensor(dOut)
+	if err != nil {
+		return err
+	}
+	tdq, err := tensor(dQ)
+	if err != nil {
+		return err
+	}
+	tdk, err := tensor(dK)
+	if err != nil {
+		return err
+	}
+	tdv, err := tensor(dV)
+	if err != nil {
+		return err
+	}
+	hd, nHead, nKV := cfg.HeadDim, cfg.NHead, cfg.NHeadKV
+	row := hd * nKV
+	if len(tq.F32) < hd*nHead*cfg.SeqLen || len(ts.F32) < cfg.SeqLen ||
+		len(tc.F32) < cfg.SeqLen || len(ta.F32) < cfg.TotalSel ||
+		len(td.F32) < hd*nHead*cfg.SeqLen || len(tdq.F32) < hd*nHead*cfg.SeqLen ||
+		len(tdk.F32) < row*cfg.SeqLen || len(tdv.F32) < row*cfg.SeqLen ||
+		len(tk.F32) < row*cfg.TotalSel || len(tv.F32) < row*cfg.TotalSel || tokenBase < 0 {
+		return compute.ErrShape
+	}
+	group := nHead / nKV
+	logits := make([]float64, cfg.MaxSel)
+	dp := make([]float64, cfg.MaxSel)
+	for i := 0; i < cfg.SeqLen; i++ {
+		base := int(ts.F32[i])
+		n := int(tc.F32[i])
+		if base < 0 || n < 0 || base+n > cfg.TotalSel {
+			return compute.ErrShape
+		}
+		if n == 0 {
+			continue
+		}
+		if n > cfg.MaxSel {
+			return compute.ErrShape
+		}
+		for h := 0; h < nHead; h++ {
+			kv := h / group
+			qb := (i*nHead + h) * hd
+			best := math.Inf(-1)
+			for j := 0; j < n; j++ {
+				kb := (base+j)*row + kv*hd
+				var dot float64
+				for d := 0; d < hd; d++ {
+					dot += float64(tq.F32[qb+d]) * float64(tk.F32[kb+d])
+				}
+				dot *= float64(scale)
+				logits[j] = dot
+				if dot > best {
+					best = dot
+				}
+			}
+			var sum float64
+			for j := 0; j < n; j++ {
+				e := math.Exp(logits[j] - best)
+				logits[j] = e
+				sum += e
+			}
+			var pd float64
+			for j := 0; j < n; j++ {
+				vb := (base+j)*row + kv*hd
+				var dot float64
+				for d := 0; d < hd; d++ {
+					dot += float64(td.F32[qb+d]) * float64(tv.F32[vb+d])
+				}
+				dp[j] = dot
+				pd += (logits[j] / sum) * dot
+			}
+			for d := 0; d < hd; d++ {
+				tdq.F32[qb+d] = 0
+			}
+			for j := 0; j < n; j++ {
+				p := logits[j] / sum
+				dDot := p * (dp[j] - pd) * float64(scale)
+				kb := (base+j)*row + kv*hd
+				for d := 0; d < hd; d++ {
+					tdq.F32[qb+d] += float32(dDot * float64(tk.F32[kb+d]))
+				}
+				tok := int(ta.F32[base+j])
+				if tok < tokenBase || tok >= tokenBase+cfg.SeqLen {
+					continue
+				}
+				local := tok - tokenBase
+				ob := local*row + kv*hd
+				for d := 0; d < hd; d++ {
+					tdk.F32[ob+d] += float32(dDot * float64(tq.F32[qb+d]))
+					tdv.F32[ob+d] += float32(p * float64(td.F32[qb+d]))
 				}
 			}
 		}

@@ -10,6 +10,7 @@ import (
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/gguf"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen38"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen4"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/quant"
 )
 
 func humanBytesTrain(v uint64) string {
@@ -30,6 +31,19 @@ func resetScratch(be compute.Backend) {
 	if r, ok := be.(interface{ ResetScratch() }); ok {
 		r.ResetScratch()
 	}
+}
+
+// persistentAllocs runs fn with the scratch arena suspended so buffers it
+// creates (gradient accumulators, chunk state) survive ResetScratch.
+func persistentAllocs(be compute.Backend, fn func() error) error {
+	if s, ok := be.(interface {
+		SuspendScratch()
+		ResumeScratch()
+	}); ok {
+		s.SuspendScratch()
+		defer s.ResumeScratch()
+	}
+	return fn()
 }
 
 // freeBufs releases every non-nil buffer and clears the handle.
@@ -132,6 +146,39 @@ func (d *DeviceQwen4Layer) assignNames(w *qwen4.Weights, loCfg LoRAConfig) error
 		lins[i].parent = names[i].parentW
 		lins[i].expert = names[i].expert
 		lins[i].expertW = names[i].expertW
+	}
+	return nil
+}
+
+func (d *DeviceQwen4Layer) SetReplay(on bool) {
+	if d.attn != nil {
+		d.attn.replay = on
+	}
+}
+
+// SnapshotChunkState saves the layer's chunk-start recurrent state so a
+// checkpoint replay can reproduce the forward without double-applying it.
+func (d *DeviceQwen4Layer) SnapshotChunkState() error {
+	if d.gdn != nil && d.gdn.chunked {
+		if err := d.gdn.SnapshotState(); err != nil {
+			return err
+		}
+	}
+	if d.ple != nil && d.ple.chunked {
+		d.ple.SnapshotState()
+	}
+	return nil
+}
+
+// RestoreChunkState puts the chunk-start state back before a replay forward.
+func (d *DeviceQwen4Layer) RestoreChunkState() error {
+	if d.gdn != nil && d.gdn.chunked {
+		if err := d.gdn.RestoreState(); err != nil {
+			return err
+		}
+	}
+	if d.ple != nil && d.ple.chunked {
+		d.ple.RestoreState()
 	}
 	return nil
 }
@@ -407,27 +454,30 @@ type paramRef struct {
 
 // DeviceQwen4Model assembles the trunk and final HC head.
 type DeviceQwen4Model struct {
-	be            compute.Backend
-	cfg           *qwen4.Config
-	w             *qwen4.Weights
-	layers        []*DeviceQwen4Layer
-	hcHead        *DeviceHCMix
-	mtp           *DeviceQwen4MTP
-	MTPWeight     float32
-	outW          compute.Buffer
-	ovOnce        sync.Once
-	ovIndex       *qwen4DeviceOverrideIndex
-	mergeBuf      []byte
-	paramArena    []compute.Buffer
-	paramRefs     []paramRef
-	gradBanks     [][]compute.Buffer
-	gradViews     []map[*devLin][2]compute.Buffer
-	StageBank     int
-	StageGrads    bool
-	Checkpoint    bool
-	graphT        int
-	ChunkSize     int
-	chunkResumeAt int
+	be         compute.Backend
+	cfg        *qwen4.Config
+	w          *qwen4.Weights
+	layers     []*DeviceQwen4Layer
+	hcHead     *DeviceHCMix
+	mtp        *DeviceQwen4MTP
+	MTPWeight  float32
+	outW       compute.Buffer
+	ovOnce     sync.Once
+	ovIndex    *qwen4DeviceOverrideIndex
+	mergeBuf   []byte
+	paramArena []compute.Buffer
+	paramRefs  []paramRef
+	gradBanks  [][]compute.Buffer
+	gradViews  []map[*devLin][2]compute.Buffer
+	gradUsed   []map[*devLin]bool
+	StageBank  int
+	StageGrads bool
+	// AccumulateGrads adds staged grads into the bank instead of overwriting.
+	AccumulateGrads bool
+	Checkpoint      bool
+	graphT          int
+	ChunkSize       int
+	chunkResumeAt   int
 }
 
 func NewDeviceQwen4Model(be compute.Backend, cfg *qwen4.Config, w *qwen4.Weights, T int, loCfg LoRAConfig, seed uint64) (*DeviceQwen4Model, error) {
@@ -553,7 +603,38 @@ func (m *DeviceQwen4Model) addGradBank() error {
 		bank[l] = views
 	}
 	m.gradViews = append(m.gradViews, bank)
+	m.gradUsed = append(m.gradUsed, map[*devLin]bool{})
 	return nil
+}
+
+// ResetGradBank zeroes a staged gradient bank and clears its used set.
+func (m *DeviceQwen4Model) ResetGradBank(bank int) error {
+	if bank < 0 || bank >= len(m.gradBanks) {
+		return fmt.Errorf("train: gradient bank %d out of range", bank)
+	}
+	f, ok := m.be.(compute.GradAddBackend)
+	if !ok {
+		return fmt.Errorf("train: backend lacks in-place gradient fill")
+	}
+	for _, b := range m.gradBanks[bank] {
+		if b != nil {
+			if err := f.FillZero(b); err != nil {
+				return err
+			}
+		}
+	}
+	if bank < len(m.gradUsed) {
+		clear(m.gradUsed[bank])
+	}
+	return nil
+}
+
+// GradUsed reports which adapters received a gradient in the given bank.
+func (m *DeviceQwen4Model) GradUsed(bank int) map[*devLin]bool {
+	if bank < 0 || bank >= len(m.gradUsed) {
+		return nil
+	}
+	return m.gradUsed[bank]
 }
 
 // stageGrads copies a layer's freshly allocated gradient buffers into the
@@ -571,15 +652,31 @@ func (m *DeviceQwen4Model) stageGrads(d *DeviceQwen4Layer, g *qwen4LayerGrads) e
 		if views[0] == nil {
 			return fmt.Errorf("train: missing gradient view")
 		}
-		if err := m.be.Copy(views[0], *a); err != nil {
-			return err
-		}
-		if err := m.be.Copy(views[1], *b); err != nil {
-			return err
+		if m.AccumulateGrads {
+			acc, ok := m.be.(compute.GradAddBackend)
+			if !ok {
+				return fmt.Errorf("train: backend lacks in-place gradient add")
+			}
+			if err := acc.AddInto(views[0], *a); err != nil {
+				return err
+			}
+			if err := acc.AddInto(views[1], *b); err != nil {
+				return err
+			}
+		} else {
+			if err := m.be.Copy(views[0], *a); err != nil {
+				return err
+			}
+			if err := m.be.Copy(views[1], *b); err != nil {
+				return err
+			}
 		}
 		m.be.Free(*a)
 		m.be.Free(*b)
 		*a, *b = views[0], views[1]
+		if m.StageBank < len(m.gradUsed) {
+			m.gradUsed[m.StageBank][lin] = true
+		}
 		return nil
 	}
 	if g.Attn != nil {
@@ -658,15 +755,31 @@ func (m *DeviceQwen4Model) stageMTPGrads(g *qwen4MTPGrads) error {
 		if views[0] == nil {
 			return fmt.Errorf("train: missing gradient view")
 		}
-		if err := m.be.Copy(views[0], *a); err != nil {
-			return err
-		}
-		if err := m.be.Copy(views[1], *b); err != nil {
-			return err
+		if m.AccumulateGrads {
+			acc, ok := m.be.(compute.GradAddBackend)
+			if !ok {
+				return fmt.Errorf("train: backend lacks in-place gradient add")
+			}
+			if err := acc.AddInto(views[0], *a); err != nil {
+				return err
+			}
+			if err := acc.AddInto(views[1], *b); err != nil {
+				return err
+			}
+		} else {
+			if err := m.be.Copy(views[0], *a); err != nil {
+				return err
+			}
+			if err := m.be.Copy(views[1], *b); err != nil {
+				return err
+			}
 		}
 		m.be.Free(*a)
 		m.be.Free(*b)
 		*a, *b = views[0], views[1]
+		if m.StageBank < len(m.gradUsed) {
+			m.gradUsed[m.StageBank][lin] = true
+		}
 		return nil
 	}
 	if g.Attn != nil {
@@ -935,9 +1048,23 @@ func (m *DeviceQwen4Model) backwardLogits(ctx *qwen4ModelCtx, dLogits, dMTPLogit
 		if err != nil {
 			return nil, nil, fmt.Errorf("mtp backward: %w", err)
 		}
+		if m.Checkpoint && mtpGrads != nil && !m.StageGrads {
+			// Copy before the layer loop resets the scratch arena. When
+			// staging is active stageMTPGrads already adds into the bank.
+			var owned *qwen4MTPGrads
+			if err := persistentAllocs(m.be, func() error {
+				return addMTPGrads(m.be, &owned, mtpGrads)
+			}); err != nil {
+				return nil, nil, err
+			}
+			mtpGrads = owned
+		}
 		if m.StageGrads {
 			if err := m.stageMTPGrads(mtpGrads); err != nil {
 				return nil, nil, err
+			}
+			if m.mtp != nil && m.mtp.moe != nil {
+				m.mtp.moe.FreeGroupedGrads()
 			}
 		}
 	}
@@ -971,7 +1098,16 @@ func (m *DeviceQwen4Model) backwardLogits(ctx *qwen4ModelCtx, dLogits, dMTPLogit
 		var lg *qwen4LayerGrads
 		var dx *compute.Tensor
 		if m.Checkpoint {
+			if m.ChunkSize > 0 {
+				if err := m.layers[i].RestoreChunkState(); err != nil {
+					return nil, nil, err
+				}
+				m.layers[i].SetReplay(true)
+			}
 			lc, _, err := m.layers[i].Forward(m.w.PLETable, ctx.xs[i], ctx.tokenIDs, ctx.positions)
+			if m.ChunkSize > 0 {
+				m.layers[i].SetReplay(false)
+			}
 			if err != nil {
 				return nil, nil, err
 			}
@@ -979,10 +1115,31 @@ func (m *DeviceQwen4Model) backwardLogits(ctx *qwen4ModelCtx, dLogits, dMTPLogit
 				return nil, nil, err
 			}
 			dx, lg, err = m.layers[i].Backward(lc, dX, ctx.positions)
-			m.layers[i].Release(lc)
 			if err != nil {
+				m.layers[i].Release(lc)
 				return nil, nil, err
 			}
+			if m.StageGrads {
+				if err := m.stageGrads(m.layers[i], lg); err != nil {
+					m.layers[i].Release(lc)
+					return nil, nil, err
+				}
+				if m.layers[i].moe != nil {
+					m.layers[i].moe.FreeGroupedGrads()
+				}
+			} else if lg != nil {
+				// Copy adapter gradients out of the scratch arena before the
+				// reset below reuses it.
+				var owned *qwen4LayerGrads
+				if err := persistentAllocs(m.be, func() error {
+					return addLayerGrads(m.be, &owned, lg)
+				}); err != nil {
+					m.layers[i].Release(lc)
+					return nil, nil, err
+				}
+				lg = owned
+			}
+			m.layers[i].Release(lc)
 			if err := m.be.Sync(); err != nil {
 				return nil, nil, err
 			}
@@ -993,13 +1150,17 @@ func (m *DeviceQwen4Model) backwardLogits(ctx *qwen4ModelCtx, dLogits, dMTPLogit
 			if err != nil {
 				return nil, nil, err
 			}
+			if m.StageGrads {
+				if err := m.stageGrads(m.layers[i], lg); err != nil {
+					m.layers[i].Release(ctx.layerCtx[i])
+					return nil, nil, err
+				}
+				if m.layers[i].moe != nil {
+					m.layers[i].moe.FreeGroupedGrads()
+				}
+			}
 			m.layers[i].Release(ctx.layerCtx[i])
 			ctx.layerCtx[i] = nil
-		}
-		if m.StageGrads {
-			if err := m.stageGrads(m.layers[i], lg); err != nil {
-				return nil, nil, err
-			}
 		}
 		grads[i] = lg
 		dX = dx
@@ -1057,6 +1218,19 @@ func (m *DeviceQwen4Model) SetHostKV(on bool) {
 	}
 }
 
+// SetKVQuant selects the device K/V cache storage type for chunked attention.
+// Call before PrepareChunked. Q8_0 halves-plus the cache footprint.
+func (m *DeviceQwen4Model) SetKVQuant(typ quant.Type) {
+	for _, l := range m.layers {
+		if l.attn != nil {
+			l.attn.SetKVQuant(typ)
+		}
+	}
+	if m.mtp != nil {
+		m.mtp.SetKVQuant(typ)
+	}
+}
+
 // PrepareChunked allocates the persistent chunk state before the scratch arena
 // is enabled. KV caches and QSA/GDN state must not be carved from the scratch
 // arena, because ResetScratch rewinds it between chunks.
@@ -1068,6 +1242,9 @@ func (m *DeviceQwen4Model) PrepareChunked(maxSeq int) error {
 		if l.attn != nil {
 			l.attn.SetChunked(true)
 			if err := l.attn.SetChunkCapacity(maxSeq); err != nil {
+				return err
+			}
+			if err := l.attn.prepareStage(m.cfg, m.graphT); err != nil {
 				return err
 			}
 			if l.attn.hasQSA && l.attn.qsaEnabled {
@@ -1100,6 +1277,11 @@ func (m *DeviceQwen4Model) PrepareChunked(maxSeq int) error {
 		m.mtp.SetChunked(true)
 		if err := m.mtp.SetChunkCapacity(maxSeq); err != nil {
 			return err
+		}
+		if m.mtp.attn != nil {
+			if err := m.mtp.attn.prepareStage(m.cfg, m.graphT); err != nil {
+				return err
+			}
 		}
 		m.mtp.ResetChunk()
 	}
@@ -1157,6 +1339,13 @@ func addGradBuf(be compute.Backend, dst *compute.Buffer, src compute.Buffer) err
 			return err
 		}
 		*dst = owned
+		return nil
+	}
+	if adder, ok := be.(compute.GradAddBackend); ok {
+		if err := adder.AddInto(*dst, src); err != nil {
+			return err
+		}
+		be.Free(src)
 		return nil
 	}
 	sum, err := be.Binary(compute.BinaryAdd, *dst, src)
@@ -1372,7 +1561,7 @@ func (m *DeviceQwen4Model) appendChunkStateBuffers(dst []compute.Buffer) []compu
 		if d == nil {
 			return
 		}
-		for _, b := range []compute.Buffer{d.kCache, d.vCache} {
+		for _, b := range []compute.Buffer{d.kCache, d.vCache, d.kStage, d.vStage} {
 			if b != nil {
 				dst = append(dst, b)
 			}
@@ -1393,7 +1582,7 @@ func (m *DeviceQwen4Model) appendChunkStateBuffers(dst []compute.Buffer) []compu
 	for _, l := range m.layers {
 		addAttn(l.attn)
 		if l.gdn != nil {
-			for _, b := range []compute.Buffer{l.gdn.state, l.gdn.convHist} {
+			for _, b := range []compute.Buffer{l.gdn.state, l.gdn.stateAlt, l.gdn.convHist, l.gdn.preConv} {
 				if b != nil {
 					dst = append(dst, b)
 				}
@@ -1447,6 +1636,17 @@ func (m *DeviceQwen4Model) ForwardBackwardChunkStep(tokens, targets, positions [
 	return m.forwardBackwardChunkedRange(tokens, targets, positions, start, end, true)
 }
 
+// snapshotChunkState saves the recurrent state of every stateful layer at the
+// chunk boundary so activation replay can restore it before recomputing.
+func (m *DeviceQwen4Model) snapshotChunkState() error {
+	for _, l := range m.layers {
+		if err := l.SnapshotChunkState(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (m *DeviceQwen4Model) forwardBackwardChunkedRange(tokens, targets, positions []int32, start, end int, chunkLocal bool) (float32, []*qwen4LayerGrads, *qwen4MTPGrads, error) {
 	if m.ChunkSize <= 0 {
 		return 0, nil, nil, fmt.Errorf("train: chunked training is disabled")
@@ -1490,11 +1690,12 @@ func (m *DeviceQwen4Model) forwardBackwardChunkedRange(tokens, targets, position
 	if chunkLocal {
 		total = countTargets(targets[start:end])
 	}
-	savedCP, savedStage := m.Checkpoint, m.StageGrads
-	m.Checkpoint = false // recompute would replay stateful blocks
-	m.StageGrads = false
+	bankMode := m.Checkpoint && m.ChunkSize > 0 && !chunkLocal && m.AccumulateGrads && m.StageGrads
+	savedStage := m.StageGrads
+	if !bankMode {
+		m.StageGrads = false
+	}
 	defer func() {
-		m.Checkpoint = savedCP
 		m.StageGrads = savedStage
 	}()
 	acc := make([]*qwen4LayerGrads, len(m.layers))
@@ -1504,6 +1705,11 @@ func (m *DeviceQwen4Model) forwardBackwardChunkedRange(tokens, targets, position
 		stop := pos + size
 		if stop > end {
 			stop = end
+		}
+		if m.Checkpoint {
+			if err := m.snapshotChunkState(); err != nil {
+				return 0, nil, nil, err
+			}
 		}
 		m.be.BeginScope()
 		ct, cg, cp, scale := chunkInputs(tokens, targets, positions, pos, stop, size, total)
@@ -1516,19 +1722,42 @@ func (m *DeviceQwen4Model) forwardBackwardChunkedRange(tokens, targets, position
 				pos, stop, l, scale, countTargets(targets[pos:stop]), total)
 		}
 		loss += l
-		for i := range lg {
-			if err := addLayerGrads(m.be, &acc[i], lg[i]); err != nil {
-				return 0, nil, nil, err
+		if bankMode {
+			// The bank already accumulated every layer and chunk; the last
+			// chunk's grads are views into it.
+			acc = lg
+			mtpAcc = mg
+		} else if m.Checkpoint && pos == start {
+			// backwardLogits already copied the adapter grads out of the
+			// scratch arena; adopt them instead of copying again.
+			acc = lg
+			mtpAcc = mg
+			for i := range m.layers {
+				if m.layers[i].moe != nil {
+					m.layers[i].moe.FreeGroupedGrads()
+				}
 			}
-			if m.layers[i].moe != nil {
-				m.layers[i].moe.FreeGroupedGrads()
+			if m.mtp != nil && m.mtp.moe != nil {
+				m.mtp.moe.FreeGroupedGrads()
 			}
-		}
-		if err := addMTPGrads(m.be, &mtpAcc, mg); err != nil {
+		} else if err := persistentAllocs(m.be, func() error {
+			for i := range lg {
+				if err := addLayerGrads(m.be, &acc[i], lg[i]); err != nil {
+					return err
+				}
+				if m.layers[i].moe != nil {
+					m.layers[i].moe.FreeGroupedGrads()
+				}
+			}
+			if err := addMTPGrads(m.be, &mtpAcc, mg); err != nil {
+				return err
+			}
+			if m.mtp != nil && m.mtp.moe != nil {
+				m.mtp.moe.FreeGroupedGrads()
+			}
+			return nil
+		}); err != nil {
 			return 0, nil, nil, err
-		}
-		if m.mtp != nil && m.mtp.moe != nil {
-			m.mtp.moe.FreeGroupedGrads()
 		}
 		keep := m.keepChunkGrads(acc, mtpAcc)
 		keep = m.appendChunkStateBuffers(keep)
@@ -1546,7 +1775,7 @@ func (m *DeviceQwen4Model) forwardBackwardChunkedRange(tokens, targets, position
 		resetScratch(m.be)
 	}
 	m.chunkResumeAt = 0
-	if savedStage {
+	if savedStage && !bankMode {
 		for i := range acc {
 			if acc[i] != nil {
 				if err := m.stageGrads(m.layers[i], acc[i]); err != nil {

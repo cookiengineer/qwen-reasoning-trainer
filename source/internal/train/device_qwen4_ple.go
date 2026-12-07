@@ -79,6 +79,8 @@ type DevicePLE struct {
 	chunked  bool
 	prev     [2]int32
 	convHist []float32
+	prePrev  [2]int32
+	preConv  []float32
 	hist     int
 	channels int
 
@@ -200,6 +202,21 @@ func (d *DevicePLE) ResetChunk() {
 		d.convHist[i] = 0
 	}
 	d.prev[0], d.prev[1] = d.cfg.PLEEOS, d.cfg.PLEEOS
+}
+
+// SnapshotState saves the host-side n-gram/conv history for a chunk replay.
+func (d *DevicePLE) SnapshotState() {
+	d.prePrev = d.prev
+	if len(d.preConv) != len(d.convHist) {
+		d.preConv = make([]float32, len(d.convHist))
+	}
+	copy(d.preConv, d.convHist)
+}
+
+// RestoreState puts the chunk-start history back before a replay forward.
+func (d *DevicePLE) RestoreState() {
+	d.prev = d.prePrev
+	copy(d.convHist, d.preConv)
 }
 
 func (d *DevicePLE) indices(tokens []int32) ([]int32, error) {

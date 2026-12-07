@@ -28,7 +28,37 @@ type DeviceQwen4GDN struct {
 	// Chunked prefill state.
 	chunked  bool
 	state    compute.Buffer
+	stateAlt compute.Buffer
 	convHist compute.Buffer
+	// preConv snapshots the chunk-start conv history for activation replay.
+	preConv compute.Buffer
+}
+
+// SnapshotState saves the conv history for a chunk replay. The recurrent state
+// is snapshotted implicitly by the forward buffer rotation.
+func (d *DeviceQwen4GDN) SnapshotState() error {
+	if d.convHist == nil {
+		return nil
+	}
+	if d.preConv == nil {
+		return fmt.Errorf("train: GDN replay snapshot is not initialised")
+	}
+	return d.be.Copy(d.preConv, d.convHist)
+}
+
+// RestoreState swaps the rotated recurrent buffers back so the replay forward
+// sees the chunk-start state, and restores the conv history.
+func (d *DeviceQwen4GDN) RestoreState() error {
+	if d.stateAlt == nil {
+		return nil
+	}
+	d.state, d.stateAlt = d.stateAlt, d.state
+	if d.convHist != nil && d.preConv != nil {
+		if err := d.be.Copy(d.convHist, d.preConv); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func NewDeviceQwen4GDN(be compute.Backend, cfg *qwen4.Config, lw *qwen4.LayerWeights, loCfg LoRAConfig, seed uint64) (*DeviceQwen4GDN, error) {
@@ -85,6 +115,12 @@ func (d *DeviceQwen4GDN) ResetChunk() {
 			d.be.Free(z)
 		}
 	}
+	if d.stateAlt != nil {
+		if z, err := uploadZeros(d.be, headVDim, headVDim, nV); err == nil {
+			_ = d.be.Copy(d.stateAlt, z)
+			d.be.Free(z)
+		}
+	}
 	if d.convHist != nil {
 		if z, err := uploadZeros(d.be, d.cfg.DConv-1, d.cfg.ConvDim()); err == nil {
 			_ = d.be.Copy(d.convHist, z)
@@ -103,12 +139,26 @@ func (d *DeviceQwen4GDN) ensureChunkState() error {
 		}
 		d.state = s
 	}
+	if d.stateAlt == nil {
+		s, err := uploadZeros(d.be, headVDim, headVDim, nV)
+		if err != nil {
+			return err
+		}
+		d.stateAlt = s
+	}
 	if d.convHist == nil && d.cfg.DConv > 1 {
 		h, err := uploadZeros(d.be, d.cfg.DConv-1, d.cfg.ConvDim())
 		if err != nil {
 			return err
 		}
 		d.convHist = h
+	}
+	if d.convHist != nil && d.preConv == nil {
+		h, err := uploadZeros(d.be, d.convHist.Dims()...)
+		if err != nil {
+			return err
+		}
+		d.preConv = h
 	}
 	return nil
 }
@@ -216,8 +266,15 @@ func (d *DeviceQwen4GDN) Forward(x compute.Buffer, positions []int32) (*qwen4GDN
 		return nil, err
 	}
 	if d.chunked {
-		d.state = ctx.newState
+		if d.stateAlt == nil {
+			return nil, fmt.Errorf("train: GDN chunk state is not initialised")
+		}
+		if err := be.Copy(d.stateAlt, ctx.newState); err != nil {
+			return nil, err
+		}
+		be.Free(ctx.newState)
 		ctx.newState = nil
+		d.state, d.stateAlt = d.stateAlt, d.state
 	}
 	if ctx.norm, err = be.RMSNorm(ctx.out, d.ssmNormB, cfg.RmsEps); err != nil {
 		return nil, err
@@ -396,6 +453,10 @@ func (d *DeviceQwen4GDN) releaseCtx(c *qwen4GDNCtx) {
 	if c == nil {
 		return
 	}
+	if d.chunked {
+		// zeroState alternates with d.state and is owned by the layer.
+		c.zeroState, c.newState = nil, nil
+	}
 	freeBufs(d.be, &c.qkvz, &c.qkv, &c.z, &c.ba, &c.betaRaw, &c.alpha, &c.beta,
 		&c.pre, &c.sigPre, &c.sp, &c.gate, &c.betaT, &c.convIn, &c.convRaw,
 		&c.convOut, &c.qPre, &c.kPre, &c.v, &c.q, &c.k, &c.q48, &c.k48,
@@ -409,7 +470,8 @@ func (d *DeviceQwen4GDN) Free() {
 		return
 	}
 	freeBufs(d.be, &d.ssmNormB, &d.conv1dB, &d.betaAlphaB)
-	freeBufs(d.be, &d.state, &d.convHist)
+	freeBufs(d.be, &d.state, &d.stateAlt, &d.convHist)
+	freeBufs(d.be, &d.preConv)
 	d.qkvz.Free()
 	d.out.Free()
 	d.be = nil

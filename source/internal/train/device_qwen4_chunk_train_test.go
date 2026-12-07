@@ -8,7 +8,14 @@ import (
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute/cpu"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute/vulkan"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen4"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/quant"
 )
+
+type chunkBackend struct {
+	name string
+	open func() (compute.Backend, error)
+}
 
 func qwen4ChunkExample(T int) (tokens, targets []int32, positions []int32) {
 	tokens = make([]int32, T)
@@ -1118,6 +1125,605 @@ func TestDeviceQwen4SuperPoolState(t *testing.T) {
 			if m2.layers[1].attn.qsa.nSupers != qsa.nSupers {
 				t.Fatalf("restored super groups %d != %d", m2.layers[1].attn.qsa.nSupers, qsa.nSupers)
 			}
+		})
+	}
+}
+
+// TestDeviceQwen4ChunkQ8Parity checks that a Q8_0 K/V cache gives the same
+// chunked loss and adapter gradients as a float32 cache, for both the dense
+// bootstrap chunks and the sparse QSA chunks.
+func TestDeviceQwen4ChunkQ8Parity(t *testing.T) {
+	t.Setenv("QWEN4_QSA_DEVICE", "1")
+	backends := []struct {
+		name string
+		open func() (compute.Backend, error)
+	}{
+		{"cpu", func() (compute.Backend, error) { return cpu.New(), nil }},
+		{"vulkan", func() (compute.Backend, error) { return vulkan.New() }},
+	}
+	cases := []struct {
+		name  string
+		T     int
+		chunk int
+	}{
+		{"dense", 4, 4},
+		{"mixed", 12, 4},
+	}
+	for _, bc := range backends {
+		for _, tc := range cases {
+			t.Run(bc.name+"/"+tc.name, func(t *testing.T) {
+				be, err := bc.open()
+				if err != nil {
+					t.Skipf("%s unavailable: %v", bc.name, err)
+				}
+				defer be.Close()
+				cfg, w := tinyQwen4Q8Weights(t)
+				lo := Qwen4LoRA()
+				lo.Rank = 16
+				lo.Alpha = 32
+				tokens, targets, positions := qwen4ChunkExample(tc.T)
+
+				run := func(q8 bool) (float32, map[string][2][]float32) {
+					m, err := NewDeviceQwen4Model(be, cfg, w, tc.chunk, lo, 7)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer m.Free()
+					if q8 {
+						m.SetKVQuant(quant.TypeQ8_0)
+					}
+					if err := m.SetChunkSize(tc.chunk); err != nil {
+						t.Fatal(err)
+					}
+					loss, lg, mg, err := m.ForwardBackward(tokens, targets, positions)
+					if err != nil {
+						t.Fatal(err)
+					}
+					out := map[string][2][]float32{}
+					for lin, g := range qwen4GradMap(m, lg, mg) {
+						if g.dA == nil || g.dB == nil {
+							continue
+						}
+						a, err := be.Download(g.dA)
+						if err != nil {
+							t.Fatal(err)
+						}
+						b, err := be.Download(g.dB)
+						if err != nil {
+							t.Fatal(err)
+						}
+						out[lin.name] = [2][]float32{a.F32, b.F32}
+					}
+					return loss, out
+				}
+
+				l32, g32 := run(false)
+				lq8, gq8 := run(true)
+				if math.Abs(float64(lq8-l32)) > 2e-2*math.Max(1, math.Abs(float64(l32))) {
+					t.Fatalf("q8 loss %g != f32 loss %g", lq8, l32)
+				}
+				for name, a := range g32 {
+					b, ok := gq8[name]
+					if !ok {
+						t.Fatalf("missing q8 gradient for %s", name)
+					}
+					for pair := 0; pair < 2; pair++ {
+						if len(a[pair]) != len(b[pair]) {
+							t.Fatalf("%s grad %d length %d != %d", name, pair, len(b[pair]), len(a[pair]))
+						}
+						for i := range a[pair] {
+							tol := 5e-2 * math.Max(1, math.Abs(float64(a[pair][i])))
+							if math.Abs(float64(b[pair][i]-a[pair][i])) > tol {
+								t.Fatalf("%s grad %d[%d]: q8 %g != f32 %g", name, pair, i, b[pair][i], a[pair][i])
+							}
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestDeviceQwen4ChunkStateCheckpointQ8 saves and restores a Q8_0 K/V cache
+// across the dense-to-sparse boundary and checks that the resumed suffix
+// matches an uninterrupted pass.
+func TestDeviceQwen4ChunkStateCheckpointQ8(t *testing.T) {
+	t.Setenv("QWEN4_QSA_DEVICE", "1")
+	backends := []struct {
+		name string
+		open func() (compute.Backend, error)
+	}{
+		{"cpu", func() (compute.Backend, error) { return cpu.New(), nil }},
+		{"vulkan", func() (compute.Backend, error) { return vulkan.New() }},
+	}
+	const T, chunk, prefix = 12, 4, 8
+	tokens, targets, positions := qwen4ChunkExample(T)
+	for _, bc := range backends {
+		t.Run(bc.name, func(t *testing.T) {
+			be, err := bc.open()
+			if err != nil {
+				t.Skipf("%s unavailable: %v", bc.name, err)
+			}
+			defer be.Close()
+			cfg, w := tinyQwen4Q8Weights(t)
+			lo := Qwen4LoRA()
+			lo.Rank = 16
+			lo.Alpha = 32
+			newModel := func() *DeviceQwen4Model {
+				m, err := NewDeviceQwen4Model(be, cfg, w, chunk, lo, 7)
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.SetQSA(true)
+				m.SetKVQuant(quant.TypeQ8_0)
+				if err := m.SetChunkSize(chunk); err != nil {
+					t.Fatal(err)
+				}
+				return m
+			}
+
+			full := newModel()
+			defer full.Free()
+			fullLoss, fullGrads, fullMTP, err := full.ForwardBackward(tokens, targets, positions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			preLoss, preGrads, preMTP, err := full.ForwardBackwardChunkedRange(tokens, targets, positions, 0, prefix)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sufLoss, sufGrads, sufMTP, err := full.ForwardBackwardChunkedRange(tokens, targets, positions, prefix, T)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if math.Abs(float64(preLoss+sufLoss-fullLoss)) > 5e-4*math.Max(1, math.Abs(float64(fullLoss))) {
+				t.Fatalf("prefix+suffix loss %g+%g != full %g", preLoss, sufLoss, fullLoss)
+			}
+
+			src := newModel()
+			if _, _, _, err := src.ForwardBackwardChunkedRange(tokens, targets, positions, 0, prefix); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "chunk-q8.state")
+			if err := src.SaveChunkState(path); err != nil {
+				t.Fatal(err)
+			}
+			src.Free()
+
+			dst := newModel()
+			defer dst.Free()
+			if err := dst.LoadChunkStateFor(path, T); err != nil {
+				t.Fatal(err)
+			}
+			resLoss, resGrads, resMTP, err := dst.ForwardBackwardChunkedRange(tokens, targets, positions, prefix, T)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if math.Abs(float64(resLoss-sufLoss)) > 1e-5*math.Max(1, math.Abs(float64(sufLoss))) {
+				t.Fatalf("restored suffix loss %g != uninterrupted %g", resLoss, sufLoss)
+			}
+			compareChunkGradMaps(t, be, chunkGradByName(full, sufGrads, sufMTP), chunkGradByName(dst, resGrads, resMTP))
+
+			// Prefix and restored suffix gradients accumulate to the full
+			// chunked gradient after a Q8 round-trip.
+			acc := make([]*qwen4LayerGrads, len(full.layers))
+			var accMTP *qwen4MTPGrads
+			for i := range preGrads {
+				if err := addLayerGrads(be, &acc[i], preGrads[i]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := addMTPGrads(be, &accMTP, preMTP); err != nil {
+				t.Fatal(err)
+			}
+			for i := range resGrads {
+				if err := addLayerGrads(be, &acc[i], resGrads[i]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := addMTPGrads(be, &accMTP, resMTP); err != nil {
+				t.Fatal(err)
+			}
+			compareChunkGradMaps(t, be, chunkGradByName(full, fullGrads, fullMTP), chunkGradByName(full, acc, accMTP))
+		})
+	}
+}
+
+// TestDeviceQwen4ChunkQ8HostParity checks that the host Q8 cache produces the
+// same chunked loss and gradients as the device Q8 cache, for the dense
+// staging path and the compact sparse path.
+func TestDeviceQwen4ChunkQ8HostParity(t *testing.T) {
+	t.Setenv("QWEN4_QSA_DEVICE", "1")
+	backends := []struct {
+		name string
+		open func() (compute.Backend, error)
+	}{
+		{"cpu", func() (compute.Backend, error) { return cpu.New(), nil }},
+		{"vulkan", func() (compute.Backend, error) { return vulkan.New() }},
+	}
+	cases := []struct {
+		name  string
+		T     int
+		chunk int
+	}{
+		{"dense", 4, 4},
+		{"mixed", 12, 4},
+	}
+	for _, bc := range backends {
+		for _, tc := range cases {
+			t.Run(bc.name+"/"+tc.name, func(t *testing.T) {
+				cfg, w := tinyQwen4Q8Weights(t)
+				lo := Qwen4LoRA()
+				lo.Rank = 16
+				lo.Alpha = 32
+				tokens, targets, positions := qwen4ChunkExample(tc.T)
+
+				run := func(host bool) (float32, map[string][2][]float32) {
+					be, err := bc.open()
+					if err != nil {
+						t.Skipf("%s unavailable: %v", bc.name, err)
+					}
+					defer be.Close()
+					m, err := NewDeviceQwen4Model(be, cfg, w, tc.chunk, lo, 7)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer m.Free()
+					if host {
+						m.SetHostKV(true)
+					}
+					m.SetKVQuant(quant.TypeQ8_0)
+					if err := m.SetChunkSize(tc.chunk); err != nil {
+						t.Fatal(err)
+					}
+					loss, lg, mg, err := m.ForwardBackward(tokens, targets, positions)
+					if err != nil {
+						t.Fatal(err)
+					}
+					out := map[string][2][]float32{}
+					for lin, g := range qwen4GradMap(m, lg, mg) {
+						if g.dA == nil || g.dB == nil {
+							continue
+						}
+						a, err := be.Download(g.dA)
+						if err != nil {
+							t.Fatal(err)
+						}
+						b, err := be.Download(g.dB)
+						if err != nil {
+							t.Fatal(err)
+						}
+						out[lin.name] = [2][]float32{a.F32, b.F32}
+					}
+					return loss, out
+				}
+
+				dl, dg := run(false)
+				hl, hg := run(true)
+				if math.Abs(float64(hl-dl)) > 1e-5*math.Max(1, math.Abs(float64(dl))) {
+					t.Fatalf("host q8 loss %g != device q8 loss %g", hl, dl)
+				}
+				for name, a := range dg {
+					b, ok := hg[name]
+					if !ok {
+						t.Fatalf("missing host q8 gradient for %s", name)
+					}
+					for pair := 0; pair < 2; pair++ {
+						if len(a[pair]) != len(b[pair]) {
+							t.Fatalf("%s grad %d length %d != %d", name, pair, len(b[pair]), len(a[pair]))
+						}
+						for i := range a[pair] {
+							tol := 1e-5 * math.Max(1, math.Abs(float64(a[pair][i])))
+							if math.Abs(float64(b[pair][i]-a[pair][i])) > tol {
+								t.Fatalf("%s grad %d[%d]: host %g != device %g", name, pair, i, b[pair][i], a[pair][i])
+							}
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestDeviceQwen4ChunkStateCheckpointQ8Host round-trips a host-resident Q8
+// cache through the chunk checkpoint format (kind 3).
+func TestDeviceQwen4ChunkStateCheckpointQ8Host(t *testing.T) {
+	t.Setenv("QWEN4_QSA_DEVICE", "1")
+	backends := []struct {
+		name string
+		open func() (compute.Backend, error)
+	}{
+		{"cpu", func() (compute.Backend, error) { return cpu.New(), nil }},
+		{"vulkan", func() (compute.Backend, error) { return vulkan.New() }},
+	}
+	const T, chunk, prefix = 12, 4, 8
+	tokens, targets, positions := qwen4ChunkExample(T)
+	for _, bc := range backends {
+		t.Run(bc.name, func(t *testing.T) {
+			be, err := bc.open()
+			if err != nil {
+				t.Skipf("%s unavailable: %v", bc.name, err)
+			}
+			defer be.Close()
+			cfg, w := tinyQwen4Q8Weights(t)
+			lo := Qwen4LoRA()
+			lo.Rank = 16
+			lo.Alpha = 32
+			newModel := func() *DeviceQwen4Model {
+				m, err := NewDeviceQwen4Model(be, cfg, w, chunk, lo, 7)
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.SetHostKV(true)
+				m.SetQSA(true)
+				m.SetKVQuant(quant.TypeQ8_0)
+				if err := m.SetChunkSize(chunk); err != nil {
+					t.Fatal(err)
+				}
+				return m
+			}
+
+			full := newModel()
+			defer full.Free()
+			fullLoss, fullGrads, fullMTP, err := full.ForwardBackward(tokens, targets, positions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			preLoss, preGrads, preMTP, err := full.ForwardBackwardChunkedRange(tokens, targets, positions, 0, prefix)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sufLoss, sufGrads, sufMTP, err := full.ForwardBackwardChunkedRange(tokens, targets, positions, prefix, T)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if math.Abs(float64(preLoss+sufLoss-fullLoss)) > 5e-4*math.Max(1, math.Abs(float64(fullLoss))) {
+				t.Fatalf("prefix+suffix loss %g+%g != full %g", preLoss, sufLoss, fullLoss)
+			}
+
+			src := newModel()
+			if _, _, _, err := src.ForwardBackwardChunkedRange(tokens, targets, positions, 0, prefix); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "chunk-q8-host.state")
+			if err := src.SaveChunkState(path); err != nil {
+				t.Fatal(err)
+			}
+			src.Free()
+
+			dst := newModel()
+			defer dst.Free()
+			if err := dst.LoadChunkStateFor(path, T); err != nil {
+				t.Fatal(err)
+			}
+			resLoss, resGrads, resMTP, err := dst.ForwardBackwardChunkedRange(tokens, targets, positions, prefix, T)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if math.Abs(float64(resLoss-sufLoss)) > 1e-5*math.Max(1, math.Abs(float64(sufLoss))) {
+				t.Fatalf("restored suffix loss %g != uninterrupted %g", resLoss, sufLoss)
+			}
+			compareChunkGradMaps(t, be, chunkGradByName(full, sufGrads, sufMTP), chunkGradByName(dst, resGrads, resMTP))
+
+			acc := make([]*qwen4LayerGrads, len(full.layers))
+			var accMTP *qwen4MTPGrads
+			for i := range preGrads {
+				if err := addLayerGrads(be, &acc[i], preGrads[i]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := addMTPGrads(be, &accMTP, preMTP); err != nil {
+				t.Fatal(err)
+			}
+			for i := range resGrads {
+				if err := addLayerGrads(be, &acc[i], resGrads[i]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := addMTPGrads(be, &accMTP, resMTP); err != nil {
+				t.Fatal(err)
+			}
+			compareChunkGradMaps(t, be, chunkGradByName(full, fullGrads, fullMTP), chunkGradByName(full, acc, accMTP))
+		})
+	}
+}
+
+func chunkedRunWithCheckpoint(t *testing.T, bc chunkBackend, cfg *qwen4.Config, w *qwen4.Weights, lo LoRAConfig, tokens, targets, positions []int32, T, chunk int, cp bool, setup func(*DeviceQwen4Model)) (float32, map[string][2][]float32) {
+	t.Helper()
+	be, err := bc.open()
+	if err != nil {
+		t.Skipf("%s unavailable: %v", bc.name, err)
+	}
+	defer be.Close()
+	m, err := NewDeviceQwen4Model(be, cfg, w, chunk, lo, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Free()
+	if setup != nil {
+		setup(m)
+	}
+	if err := m.SetChunkSize(chunk); err != nil {
+		t.Fatal(err)
+	}
+	m.SetCheckpoint(cp)
+	if cp {
+		if err := m.PrepareChunked(T); err != nil {
+			t.Fatal(err)
+		}
+		if sc, ok := be.(interface{ EnableScratch(uint64) error }); ok {
+			if err := sc.EnableScratch(64 << 20); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	loss, lg, mg, err := m.ForwardBackward(tokens, targets, positions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string][2][]float32{}
+	for lin, g := range qwen4GradMap(m, lg, mg) {
+		if g.dA == nil || g.dB == nil {
+			continue
+		}
+		a, err := be.Download(g.dA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := be.Download(g.dB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out[lin.name] = [2][]float32{a.F32, b.F32}
+	}
+	return loss, out
+}
+
+func compareChunkedCheckpoint(t *testing.T, name string, l0 float32, g0 map[string][2][]float32, l1 float32, g1 map[string][2][]float32) {
+	t.Helper()
+	if math.Abs(float64(l1-l0)) > 1e-5*math.Max(1, math.Abs(float64(l0))) {
+		t.Fatalf("%s: checkpoint loss %g != plain %g", name, l1, l0)
+	}
+	for n, a := range g0 {
+		b, ok := g1[n]
+		if !ok {
+			t.Fatalf("%s: missing checkpoint gradient for %s", name, n)
+		}
+		for pair := 0; pair < 2; pair++ {
+			if len(a[pair]) != len(b[pair]) {
+				t.Fatalf("%s: %s grad %d length %d != %d", name, n, pair, len(b[pair]), len(a[pair]))
+			}
+			for i := range a[pair] {
+				tol := 2e-3 * math.Max(1, math.Abs(float64(a[pair][i])))
+				if math.Abs(float64(b[pair][i]-a[pair][i])) > tol {
+					t.Fatalf("%s: %s grad %d[%d]: checkpoint %g != plain %g", name, n, pair, i, b[pair][i], a[pair][i])
+				}
+			}
+		}
+	}
+}
+
+func TestDeviceQwen4ChunkedActivationCheckpoint(t *testing.T) {
+	t.Setenv("QWEN4_QSA_DEVICE", "1")
+	backends := []chunkBackend{
+		{"cpu", func() (compute.Backend, error) { return cpu.New(), nil }},
+		{"vulkan", func() (compute.Backend, error) { return vulkan.New() }},
+	}
+	const T, chunk = 12, 6
+	tokens, targets, positions := qwen4ChunkExample(T)
+	for _, bc := range backends {
+		t.Run(bc.name, func(t *testing.T) {
+			cfg, w := tinyQwen4Weights(t)
+			lo := Qwen4LoRA()
+			lo.Rank = 16
+			lo.Alpha = 32
+			setup := func(m *DeviceQwen4Model) { m.SetQSA(true) }
+			l0, g0 := chunkedRunWithCheckpoint(t, bc, cfg, w, lo, tokens, targets, positions, T, chunk, false, setup)
+			l1, g1 := chunkedRunWithCheckpoint(t, bc, cfg, w, lo, tokens, targets, positions, T, chunk, true, setup)
+			compareChunkedCheckpoint(t, bc.name, l0, g0, l1, g1)
+		})
+	}
+}
+
+func TestDeviceQwen4ChunkedActivationCheckpointHostQ8(t *testing.T) {
+	t.Setenv("QWEN4_QSA_DEVICE", "1")
+	backends := []chunkBackend{
+		{"cpu", func() (compute.Backend, error) { return cpu.New(), nil }},
+		{"vulkan", func() (compute.Backend, error) { return vulkan.New() }},
+	}
+	const T, chunk = 12, 4
+	tokens, targets, positions := qwen4ChunkExample(T)
+	for _, bc := range backends {
+		t.Run(bc.name, func(t *testing.T) {
+			cfg, w := tinyQwen4Q8Weights(t)
+			lo := Qwen4LoRA()
+			lo.Rank = 16
+			lo.Alpha = 32
+			setup := func(m *DeviceQwen4Model) {
+				m.SetHostKV(true)
+				m.SetQSA(true)
+				m.SetKVQuant(quant.TypeQ8_0)
+			}
+			l0, g0 := chunkedRunWithCheckpoint(t, bc, cfg, w, lo, tokens, targets, positions, T, chunk, false, setup)
+			l1, g1 := chunkedRunWithCheckpoint(t, bc, cfg, w, lo, tokens, targets, positions, T, chunk, true, setup)
+			compareChunkedCheckpoint(t, bc.name, l0, g0, l1, g1)
+		})
+	}
+}
+
+func TestDeviceQwen4ChunkedGradBank(t *testing.T) {
+	t.Setenv("QWEN4_QSA_DEVICE", "1")
+	backends := []chunkBackend{
+		{"cpu", func() (compute.Backend, error) { return cpu.New(), nil }},
+		{"vulkan", func() (compute.Backend, error) { return vulkan.New() }},
+	}
+	const T, chunk = 12, 6
+	tokens, targets, positions := qwen4ChunkExample(T)
+	for _, bc := range backends {
+		t.Run(bc.name, func(t *testing.T) {
+			cfg, w := tinyQwen4Weights(t)
+			lo := Qwen4LoRA()
+			lo.Rank = 16
+			lo.Alpha = 32
+			run := func(bank bool) (float32, map[string][2][]float32) {
+				be, err := bc.open()
+				if err != nil {
+					t.Skipf("%s unavailable: %v", bc.name, err)
+				}
+				defer be.Close()
+				m, err := NewDeviceQwen4Model(be, cfg, w, chunk, lo, 7)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer m.Free()
+				m.SetQSA(true)
+				if err := m.SetChunkSize(chunk); err != nil {
+					t.Fatal(err)
+				}
+				m.SetCheckpoint(true)
+				if bank {
+					if err := m.PrepareChunked(T); err != nil {
+						t.Fatal(err)
+					}
+					if sc, ok := be.(interface{ EnableScratch(uint64) error }); ok {
+						if err := sc.EnableScratch(64 << 20); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := persistentAllocs(be, func() error { return m.ensureGradBanks(1) }); err != nil {
+						t.Fatal(err)
+					}
+					m.StageGrads = true
+					m.AccumulateGrads = true
+					m.StageBank = 0
+					if err := m.ResetGradBank(0); err != nil {
+						t.Fatal(err)
+					}
+				}
+				loss, lg, mg, err := m.ForwardBackward(tokens, targets, positions)
+				if err != nil {
+					t.Fatal(err)
+				}
+				out := map[string][2][]float32{}
+				for lin, g := range qwen4GradMap(m, lg, mg) {
+					if g.dA == nil || g.dB == nil {
+						continue
+					}
+					a, err := be.Download(g.dA)
+					if err != nil {
+						t.Fatal(err)
+					}
+					b, err := be.Download(g.dB)
+					if err != nil {
+						t.Fatal(err)
+					}
+					out[lin.name] = [2][]float32{a.F32, b.F32}
+				}
+				return loss, out
+			}
+			l0, g0 := run(false)
+			l1, g1 := run(true)
+			compareChunkedCheckpoint(t, bc.name+"/bank", l0, g0, l1, g1)
 		})
 	}
 }

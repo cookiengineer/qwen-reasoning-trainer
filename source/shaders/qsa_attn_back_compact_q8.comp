@@ -1,0 +1,135 @@
+#version 450
+// Selected-attention backward over a compact Q8_0 K/V buffer. dQ is computed
+// from the shared union rows; dK/dV for the current chunk are scattered into
+// chunk-local buffers through the absolute token map. Prefix gradients are
+// truncated.
+
+#extension GL_EXT_shader_atomic_float : require
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly  buffer Q      { float q[];      };
+layout(binding = 1) readonly  buffer KCache { uint kw[];      };
+layout(binding = 2) readonly  buffer VCache { uint vw[];      };
+layout(binding = 3) readonly  buffer Start  { float start[];  };
+layout(binding = 4) readonly  buffer Count  { float count[];  };
+layout(binding = 5) readonly  buffer Abs    { float absTok[]; };
+layout(binding = 6) readonly  buffer DOut   { float dOut[];   };
+layout(binding = 7) writeonly buffer DQ     { float dq[];     };
+layout(binding = 8)          buffer DK      { float dk[];     };
+layout(binding = 9)          buffer DV      { float dv[];     };
+
+layout(push_constant) uniform P {
+    uint  hd;
+    uint  nHead;
+    uint  nKV;
+    uint  seqLen;
+    uint  totalSel;
+    uint  tokenBase;
+    float scale;
+    uint  pad;
+} p;
+
+#include "qsa_q8_io.glsl"
+
+#define MAXSEL 2304
+shared float prob[MAXSEL];
+shared float ds[MAXSEL];
+shared float red[64];
+
+void main() {
+    uint i = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    if (i >= p.seqLen || (p.hd & 31u) != 0u) {
+        return;
+    }
+    uint s = uint(start[i]);
+    uint n = uint(count[i]);
+    if (n == 0u || n > MAXSEL || s + n > p.totalSel) {
+        return;
+    }
+    uint per = (p.hd >> 5u) * 34u;
+    uint group = p.nHead / p.nKV;
+    for (uint h = 0u; h < p.nHead; h++) {
+        uint kv = h / group;
+        uint qb = (i * p.nHead + h) * p.hd;
+        for (uint j = lane; j < n; j += 64u) {
+            uint kb = ((s + j) * p.nKV + kv) * per;
+            float dot = 0.0;
+            for (uint b = 0u; b < p.hd; b += 32u) {
+                uint bo = kb + (b >> 5u) * 34u;
+                float sc = q8ScaleK(bo);
+                for (uint e = 0u; e < 32u; e++) {
+                    dot += q[qb + b + e] * float(q8Int8K(bo + 2u + e)) * sc;
+                }
+            }
+            prob[j] = dot * p.scale;
+        }
+        barrier();
+        if (lane == 0u) {
+            float mx = -3.0e38;
+            for (uint j = 0u; j < n; j++) {
+                mx = max(mx, prob[j]);
+            }
+            float sum = 0.0;
+            for (uint j = 0u; j < n; j++) {
+                prob[j] = exp(prob[j] - mx);
+                sum += prob[j];
+            }
+            float inv = 1.0 / sum;
+            for (uint j = 0u; j < n; j++) {
+                prob[j] *= inv;
+            }
+        }
+        barrier();
+        for (uint j = lane; j < n; j += 64u) {
+            uint vb = ((s + j) * p.nKV + kv) * per;
+            float dot = 0.0;
+            for (uint b = 0u; b < p.hd; b += 32u) {
+                uint bo = vb + (b >> 5u) * 34u;
+                float sc = q8ScaleV(bo);
+                for (uint e = 0u; e < 32u; e++) {
+                    dot += dOut[qb + b + e] * float(q8Int8V(bo + 2u + e)) * sc;
+                }
+            }
+            ds[j] = dot;
+        }
+        barrier();
+        if (lane == 0u) {
+            float pd = 0.0;
+            for (uint j = 0u; j < n; j++) {
+                pd += prob[j] * ds[j];
+            }
+            red[0] = pd;
+        }
+        barrier();
+        float pd = red[0];
+        for (uint j = lane; j < n; j += 64u) {
+            ds[j] = prob[j] * (ds[j] - pd);
+        }
+        barrier();
+        for (uint d = lane; d < p.hd; d += 64u) {
+            float acc = 0.0;
+            uint boff = (d >> 5u) * 34u + 2u + (d & 31u);
+            uint soff = (d >> 5u) * 34u;
+            for (uint j = 0u; j < n; j++) {
+                uint kb = ((s + j) * p.nKV + kv) * per;
+                acc += ds[j] * p.scale * float(q8Int8K(kb + boff)) * q8ScaleK(kb + soff);
+            }
+            dq[qb + d] = acc;
+        }
+        for (uint j = lane; j < n; j += 64u) {
+            uint tok = uint(absTok[s + j]);
+            if (tok < p.tokenBase || tok >= p.tokenBase + p.seqLen) {
+                continue;
+            }
+            uint local = tok - p.tokenBase;
+            uint ob = local * (p.hd * p.nKV) + kv * p.hd;
+            for (uint d = 0u; d < p.hd; d++) {
+                atomicAdd(dk[ob + d], ds[j] * p.scale * q[qb + d]);
+                atomicAdd(dv[ob + d], prob[j] * dOut[qb + d]);
+            }
+        }
+        barrier();
+    }
+}
