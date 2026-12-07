@@ -663,6 +663,17 @@ func (b *Backend) QSAPoolChunk(kRaw, kNorm, raw, pooled, pooledPos compute.Buffe
 	if newRawCount == 0 {
 		return 0, 0, nil
 	}
+	if newGroups == 0 {
+		if rawCount+cfg.SeqLen > cfg.R {
+			return 0, 0, compute.ErrShape
+		}
+		copy(tr.F32[rawCount*cfg.IdxDim:(rawCount+cfg.SeqLen)*cfg.IdxDim], tk.F32[:cfg.SeqLen*cfg.IdxDim])
+		pos := groupPos
+		if rawCount == 0 {
+			pos = positions[0]
+		}
+		return rawCount + cfg.SeqLen, pos, nil
+	}
 	start := newGroups*cfg.R - rawCount
 	if start < 0 || start+newRawCount > cfg.SeqLen {
 		return 0, 0, compute.ErrShape
