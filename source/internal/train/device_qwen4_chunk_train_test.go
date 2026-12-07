@@ -924,20 +924,21 @@ func TestDeviceQwen4HostKVChunked(t *testing.T) {
 	tokens, targets, positions := qwen4ChunkExample(T)
 	for _, bc := range backends {
 		t.Run(bc.name, func(t *testing.T) {
-			be, err := bc.open()
-			if err != nil {
-				t.Skipf("%s unavailable: %v", bc.name, err)
-			}
-			defer be.Close()
-			cfg, w := tinyQwen4Weights(t)
-			lo := Qwen4LoRA()
-			lo.Rank = 16
-			lo.Alpha = 32
-			run := func(hostKV bool) (*DeviceQwen4Model, float32, []*qwen4LayerGrads, *qwen4MTPGrads) {
+			run := func(hostKV bool) (float32, map[string][2][]float32) {
+				be, err := bc.open()
+				if err != nil {
+					t.Skipf("%s unavailable: %v", bc.name, err)
+				}
+				defer be.Close()
+				cfg, w := tinyQwen4Weights(t)
+				lo := Qwen4LoRA()
+				lo.Rank = 16
+				lo.Alpha = 32
 				m, err := NewDeviceQwen4Model(be, cfg, w, chunk, lo, 21)
 				if err != nil {
 					t.Fatal(err)
 				}
+				defer m.Free()
 				m.SetQSA(false)
 				m.SetHostKV(hostKV)
 				if err := m.SetChunkSize(chunk); err != nil {
@@ -950,29 +951,36 @@ func TestDeviceQwen4HostKVChunked(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				// Keep buffers alive until the comparison below; models share the
-				// same backend and must not be freed before download.
-				return m, loss, lg, mg
+				gm := chunkGradByName(m, lg, mg)
+				out := make(map[string][2][]float32, len(gm))
+				for name, g := range gm {
+					a, err := be.Download(g.dA)
+					if err != nil {
+						t.Fatal(err)
+					}
+					b, err := be.Download(g.dB)
+					if err != nil {
+						t.Fatal(err)
+					}
+					out[name] = [2][]float32{a.F32, b.F32}
+				}
+				return loss, out
 			}
-			devModel, devLoss, devGrads, devMTP := run(false)
-			hostModel, hostLoss, hostGrads, hostMTP := run(true)
-			defer devModel.Free()
-			defer hostModel.Free()
+			devLoss, devGrads := run(false)
+			hostLoss, hostGrads := run(true)
 			if math.Abs(float64(devLoss-hostLoss)) > 1e-5*math.Max(1, math.Abs(float64(devLoss))) {
 				t.Fatalf("host KV loss %g != device %g", hostLoss, devLoss)
 			}
-			devMap := chunkGradByName(devModel, devGrads, devMTP)
-			hostMap := chunkGradByName(hostModel, hostGrads, hostMTP)
-			for name, a := range devMap {
-				b, ok := hostMap[name]
+			for name, a := range devGrads {
+				b, ok := hostGrads[name]
 				if !ok {
 					t.Fatalf("missing host-KV gradient %s", name)
 				}
-				x, _ := be.Download(a.dA)
-				y, _ := be.Download(b.dA)
-				for i := range x.F32 {
-					if math.Abs(float64(x.F32[i]-y.F32[i])) > 1e-4*math.Max(1, math.Abs(float64(x.F32[i]))) {
-						t.Fatalf("%s host-KV grad [%d]: %g != %g", name, i, y.F32[i], x.F32[i])
+				for f := 0; f < 2; f++ {
+					for i := range a[f] {
+						if math.Abs(float64(a[f][i]-b[f][i])) > 1e-4*math.Max(1, math.Abs(float64(a[f][i]))) {
+							t.Fatalf("%s host-KV grad %d [%d]: %g != %g", name, f, i, b[f][i], a[f][i])
+						}
 					}
 				}
 			}
