@@ -624,6 +624,7 @@ func (m *DeviceQwen4Model) stageGrads(d *DeviceQwen4Layer, g *qwen4LayerGrads) e
 				return err
 			}
 		}
+		d.moe.FreeGroupedGrads()
 	}
 	return nil
 }
@@ -698,6 +699,7 @@ func (m *DeviceQwen4Model) stageMTPGrads(g *qwen4MTPGrads) error {
 				return err
 			}
 		}
+		m.mtp.moe.FreeGroupedGrads()
 	}
 	if err := pair(&m.mtp.eh, &g.Eh[0], &g.Eh[1]); err != nil {
 		return err
@@ -1029,18 +1031,38 @@ func (m *DeviceQwen4Model) SetChunkSize(n int) error {
 	return nil
 }
 
-// prepareChunked resets the recurrent, conv and KV state for a new sequence.
-func (m *DeviceQwen4Model) prepareChunked(maxSeq int) error {
+// PrepareChunked allocates the persistent chunk state before the scratch arena
+// is enabled. KV caches and QSA/GDN state must not be carved from the scratch
+// arena, because ResetScratch rewinds it between chunks.
+func (m *DeviceQwen4Model) PrepareChunked(maxSeq int) error {
+	if m.ChunkSize <= 0 {
+		return fmt.Errorf("train: chunked training is disabled")
+	}
 	for _, l := range m.layers {
 		if l.attn != nil {
 			l.attn.SetChunked(true)
 			if err := l.attn.SetChunkCapacity(maxSeq); err != nil {
 				return err
 			}
+			if l.attn.hasQSA && l.attn.qsaEnabled {
+				r := m.cfg.CompressRatio(l.il)
+				idxDim, nIdx := m.cfg.IndexerDim, m.cfg.IndexerNHead
+				block := qwen4.QSABlockSize()
+				budget := m.cfg.IndexerTopK / r
+				if budget <= 0 {
+					budget = 1
+				}
+				if err := l.attn.ensureQSA(maxSeq, m.graphT, r, block, budget, idxDim, nIdx, true); err != nil {
+					return err
+				}
+			}
 			l.attn.ResetChunk()
 		}
 		if l.gdn != nil {
 			l.gdn.SetChunked(true)
+			if err := l.gdn.ensureChunkState(); err != nil {
+				return err
+			}
 			l.gdn.ResetChunk()
 		}
 		if l.ple != nil {
@@ -1056,6 +1078,11 @@ func (m *DeviceQwen4Model) prepareChunked(maxSeq int) error {
 		m.mtp.ResetChunk()
 	}
 	return nil
+}
+
+// prepareChunked resets the recurrent, conv and KV state for a new sequence.
+func (m *DeviceQwen4Model) prepareChunked(maxSeq int) error {
+	return m.PrepareChunked(maxSeq)
 }
 
 func countTargets(targets []int32) int {
@@ -1097,7 +1124,13 @@ func addGradBuf(be compute.Backend, dst *compute.Buffer, src compute.Buffer) err
 		return nil
 	}
 	if *dst == nil {
-		*dst = src
+		// src may be a shared view into a MoE gradient arena. Copy it so the
+		// arena can be released after this chunk is merged.
+		owned, err := be.Scale(src, 1)
+		if err != nil {
+			return err
+		}
+		*dst = owned
 		return nil
 	}
 	sum, err := be.Binary(compute.BinaryAdd, *dst, src)
@@ -1248,6 +1281,112 @@ func addMTPGrads(be compute.Backend, dst **qwen4MTPGrads, src *qwen4MTPGrads) er
 	return nil
 }
 
+func appendLayerGradBuffers(dst []compute.Buffer, g *qwen4LayerGrads) []compute.Buffer {
+	if g == nil {
+		return dst
+	}
+	if g.Attn != nil {
+		for i := 0; i < 2; i++ {
+			for _, b := range []compute.Buffer{g.Attn.DQ[i], g.Attn.DK[i], g.Attn.DV[i], g.Attn.DO[i]} {
+				if b != nil {
+					dst = append(dst, b)
+				}
+			}
+		}
+	}
+	if g.GDN != nil {
+		for i := 0; i < 2; i++ {
+			for _, b := range []compute.Buffer{g.GDN.DQKV[i], g.GDN.DOUT[i]} {
+				if b != nil {
+					dst = append(dst, b)
+				}
+			}
+		}
+	}
+	if g.MoE != nil {
+		for _, lg := range []Qwen4LinearGrad{g.MoE.SharedGate, g.MoE.SharedUp, g.MoE.SharedDown} {
+			if lg.DA != nil {
+				dst = append(dst, lg.DA)
+			}
+			if lg.DB != nil {
+				dst = append(dst, lg.DB)
+			}
+		}
+		for i := range g.MoE.GateExps {
+			for _, lg := range []Qwen4LinearGrad{g.MoE.GateExps[i], g.MoE.UpExps[i], g.MoE.DownExps[i]} {
+				if lg.DA != nil {
+					dst = append(dst, lg.DA)
+				}
+				if lg.DB != nil {
+					dst = append(dst, lg.DB)
+				}
+			}
+		}
+	}
+	return dst
+}
+
+func appendMTPGradBuffers(dst []compute.Buffer, g *qwen4MTPGrads) []compute.Buffer {
+	if g == nil {
+		return dst
+	}
+	dst = appendLayerGradBuffers(dst, &qwen4LayerGrads{Attn: g.Attn, MoE: g.MoE})
+	for i := 0; i < 2; i++ {
+		for _, b := range []compute.Buffer{g.Eh[i], g.HeadDown[i], g.HeadUp[i]} {
+			if b != nil {
+				dst = append(dst, b)
+			}
+		}
+	}
+	return dst
+}
+
+func (m *DeviceQwen4Model) appendChunkStateBuffers(dst []compute.Buffer) []compute.Buffer {
+	addAttn := func(d *DeviceQwen4Attention) {
+		if d == nil {
+			return
+		}
+		for _, b := range []compute.Buffer{d.kCache, d.vCache} {
+			if b != nil {
+				dst = append(dst, b)
+			}
+		}
+		if d.qsa != nil {
+			for _, b := range []compute.Buffer{
+				d.qsa.pooled, d.qsa.pooledPos, d.qsa.qIdx, d.qsa.scores,
+				d.qsa.groups, d.qsa.counts, d.qsa.raw,
+			} {
+				if b != nil {
+					dst = append(dst, b)
+				}
+			}
+		}
+	}
+	for _, l := range m.layers {
+		addAttn(l.attn)
+		if l.gdn != nil {
+			for _, b := range []compute.Buffer{l.gdn.state, l.gdn.convHist} {
+				if b != nil {
+					dst = append(dst, b)
+				}
+			}
+		}
+	}
+	if m.mtp != nil {
+		addAttn(m.mtp.attn)
+	}
+	return dst
+}
+
+func (m *DeviceQwen4Model) keepChunkGrads(acc []*qwen4LayerGrads, mtp *qwen4MTPGrads) []compute.Buffer {
+	keep := make([]compute.Buffer, 0, 4096)
+	for _, g := range acc {
+		keep = appendLayerGradBuffers(keep, g)
+	}
+	keep = appendMTPGradBuffers(keep, mtp)
+	return keep
+}
+
 // forwardBackwardChunked runs one example as a sequence of graph-sized chunks,
 // carrying attention/GDN/PLE state and truncating prefix gradients.
 func (m *DeviceQwen4Model) forwardBackwardChunked(tokens, targets, positions []int32) (float32, []*qwen4LayerGrads, *qwen4MTPGrads, error) {
@@ -1338,20 +1477,38 @@ func (m *DeviceQwen4Model) forwardBackwardChunkedRange(tokens, targets, position
 		if stop > end {
 			stop = end
 		}
+		m.be.BeginScope()
 		ct, cg, cp, scale := chunkInputs(tokens, targets, positions, pos, stop, size, total)
 		l, lg, mg, err := m.forwardBackwardScaled(ct, cg, cp, scale)
 		if err != nil {
 			return 0, nil, nil, err
+		}
+		if os.Getenv("QWEN4_TRACE_CHUNK") != "" {
+			fmt.Fprintf(os.Stderr, "chunk %d..%d: scaled_loss=%g scale=%g targets=%d total=%d\n",
+				pos, stop, l, scale, countTargets(targets[pos:stop]), total)
 		}
 		loss += l
 		for i := range lg {
 			if err := addLayerGrads(m.be, &acc[i], lg[i]); err != nil {
 				return 0, nil, nil, err
 			}
+			if m.layers[i].moe != nil {
+				m.layers[i].moe.FreeGroupedGrads()
+			}
 		}
 		if err := addMTPGrads(m.be, &mtpAcc, mg); err != nil {
 			return 0, nil, nil, err
 		}
+		if m.mtp != nil && m.mtp.moe != nil {
+			m.mtp.moe.FreeGroupedGrads()
+		}
+		keep := m.keepChunkGrads(acc, mtpAcc)
+		keep = m.appendChunkStateBuffers(keep)
+		m.be.EndScope(keep...)
+		if err := m.be.Sync(); err != nil {
+			return 0, nil, nil, err
+		}
+		resetScratch(m.be)
 	}
 	m.chunkResumeAt = 0
 	if savedStage {

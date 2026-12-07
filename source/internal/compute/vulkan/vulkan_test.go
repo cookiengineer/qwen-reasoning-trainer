@@ -1257,6 +1257,24 @@ func TestVulkanAttentionChunkForward(t *testing.T) {
 	compare(t, "attn-chunk-tail", down(t, c, out), want)
 }
 
+func TestVulkanAttentionChunkRealDims(t *testing.T) {
+	c, v := newBackends(t)
+	scale := float32(1.0 / math.Sqrt(256))
+	const hd, nHead, nHeadKV, nQ, nKV = 256, 16, 2, 512, 1024
+	q := autograd.Random(80, 1.0, hd, nHead, nQ)
+	k := autograd.Random(81, 1.0, hd, nHeadKV, nKV)
+	vv := autograd.Random(82, 1.0, hd, nHeadKV, nKV)
+	co, err := c.(compute.Qwen4ChunkAttnBackend).AttentionChunk(up(t, c, q.Dims, q.F32), up(t, c, k.Dims, k.F32), up(t, c, vv.Dims, vv.F32), nHead, nHeadKV, scale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vo, err := v.(compute.Qwen4ChunkAttnBackend).AttentionChunk(up(t, v, q.Dims, q.F32), up(t, v, k.Dims, k.F32), up(t, v, vv.Dims, vv.F32), nHead, nHeadKV, scale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compare(t, "attn-chunk-real", down(t, v, vo), down(t, c, co))
+}
+
 func TestVulkanAttentionBackwardChunk(t *testing.T) {
 	c, v := newBackends(t)
 	scale := float32(1.0 / math.Sqrt(3))

@@ -260,6 +260,7 @@ func (t *DeviceQwen4Trainer) runChunkStream(data []Example, sched func(step int)
 			if end > T {
 				end = T
 			}
+			m.be.BeginScope()
 			loss, lg, mg, err := m.ForwardBackwardChunkStep(tokens, targets, positions, off, end)
 			if err != nil {
 				return history, err
@@ -270,10 +271,23 @@ func (t *DeviceQwen4Trainer) runChunkStream(data []Example, sched func(step int)
 				if err := addLayerGrads(m.be, &acc[i], lg[i]); err != nil {
 					return history, err
 				}
+				if m.layers[i].moe != nil {
+					m.layers[i].moe.FreeGroupedGrads()
+				}
 			}
 			if err := addMTPGrads(m.be, &accMTP, mg); err != nil {
 				return history, err
 			}
+			if m.mtp != nil && m.mtp.moe != nil {
+				m.mtp.moe.FreeGroupedGrads()
+			}
+			keep := m.keepChunkGrads(acc, accMTP)
+			keep = m.appendChunkStateBuffers(keep)
+			m.be.EndScope(keep...)
+			if err := m.be.Sync(); err != nil {
+				return history, err
+			}
+			resetScratch(m.be)
 			off = end
 			if off >= T {
 				exampleIdx = (exampleIdx + 1) % examples

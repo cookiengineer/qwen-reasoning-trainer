@@ -248,9 +248,19 @@ Phase 4 device chunking is complete for forward and backward attention:
   example/offset
 - the CLI writes the device checkpoint first and the chunk checkpoint second;
   resume ignores a chunk file whose step does not match the device checkpoint
+- chunked mode preallocates persistent KV/QSA/GDN state before the scratch
+  arena; allocating it from scratch corrupted state after `ResetScratch`
+- each chunk runs inside a backend allocation scope, keeping only accumulated
+  gradients and persistent state; MoE grouped-gradient arenas are released
+  after merge
+- 48 GiB profile: 512-token graph/chunk, 2 GiB scratch, 1 GiB pool; real 35B
+  Qwen4 at seq 1024/2048 matches full-sequence loss and peaks at 44.82/44.88 GiB
+- 1M remains blocked by the ~41 GiB F32 K/V cache for the ten full-attention
+  layers (model + cache exceeds 48 GiB); quantized or host-offloaded K/V is
+  required in addition to the selection scaling
 
-Next: the parallel 1M top-k, device selection packing and the two-level
-hierarchy.
+Next: parallel 1M top-k, device selection packing, two-level hierarchy, and a
+quantized/offloaded KV cache for 1M.
 
 ### Target Design
 

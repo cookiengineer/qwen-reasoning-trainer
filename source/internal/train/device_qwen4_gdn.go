@@ -74,9 +74,23 @@ type qwen4GDNGrads struct {
 // SetChunked enables persistent GDN state for chunked prefill.
 func (d *DeviceQwen4GDN) SetChunked(on bool) { d.chunked = on }
 
-// ResetChunk clears the recurrent state and conv history.
+// ResetChunk clears the recurrent state and conv history in place. Buffers are
+// kept allocated so they never come from the scratch arena.
 func (d *DeviceQwen4GDN) ResetChunk() {
-	freeBufs(d.be, &d.state, &d.convHist)
+	headVDim := d.cfg.HeadVDim()
+	nV := d.cfg.DtRank
+	if d.state != nil {
+		if z, err := uploadZeros(d.be, headVDim, headVDim, nV); err == nil {
+			_ = d.be.Copy(d.state, z)
+			d.be.Free(z)
+		}
+	}
+	if d.convHist != nil {
+		if z, err := uploadZeros(d.be, d.cfg.DConv-1, d.cfg.ConvDim()); err == nil {
+			_ = d.be.Copy(d.convHist, z)
+			d.be.Free(z)
+		}
+	}
 }
 
 func (d *DeviceQwen4GDN) ensureChunkState() error {

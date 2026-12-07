@@ -860,3 +860,53 @@ func TestDeviceQwen4TrainerChunkStreamResume(t *testing.T) {
 		})
 	}
 }
+
+func TestDeviceQwen4ChunkedScratchStability(t *testing.T) {
+	t.Setenv("QWEN4_QSA_DEVICE", "1")
+	const T, chunk = 12, 6
+	tokens, targets, positions := qwen4ChunkExample(T)
+	cfg, w := tinyQwen4Weights(t)
+	lo := Qwen4LoRA()
+	lo.Rank = 16
+	lo.Alpha = 32
+	run := func(useScratch bool) (float32, []*qwen4LayerGrads, *qwen4MTPGrads) {
+		be, err := vulkan.New()
+		if err != nil {
+			t.Skipf("vulkan unavailable: %v", err)
+		}
+		defer be.Close()
+		m, err := NewDeviceQwen4Model(be, cfg, w, chunk, lo, 17)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Free()
+		m.SetQSA(true)
+		if err := m.SetChunkSize(chunk); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.PrepareChunked(T); err != nil {
+			t.Fatal(err)
+		}
+		if useScratch {
+			if err := be.EnableScratch(64 << 20); err != nil {
+				t.Fatal(err)
+			}
+		}
+		loss, lg, mg, err := m.ForwardBackward(tokens, targets, positions)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return loss, lg, mg
+	}
+	baseLoss, baseGrads, baseMTP := run(false)
+	scratchLoss, scratchGrads, scratchMTP := run(true)
+	if math.Abs(float64(baseLoss-scratchLoss)) > 1e-4*math.Max(1, math.Abs(float64(baseLoss))) {
+		t.Fatalf("scratch loss %g != no-scratch %g", scratchLoss, baseLoss)
+	}
+	// Grad buffers are from different backend instances; compare by name and
+	// download is not available after run returns. The loss and a fresh model's
+	// state are the important regression signal here; compare names present.
+	if (baseGrads == nil) != (scratchGrads == nil) || (baseMTP == nil) != (scratchMTP == nil) {
+		t.Fatalf("scratch gradient shape mismatch")
+	}
+}

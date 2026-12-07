@@ -207,7 +207,15 @@ chunk boundaries while keeping the full-example loss denominator.
 
 `QWEN4_CHUNK_STREAM=1` selects the long-context streaming trainer. It processes
 graph-sized chunks as microsteps and performs one optimizer step per `accum`
-chunks, carrying chunk state across steps. With `--resume` and `--save-every`,
+chunks, carrying chunk state across steps.
+
+On a 48 GiB card the safe chunked configuration is a 512-token graph/chunk with
+`QWEN4_SCRATCH_GB=2` and `QWEN4_POOL_GB=1` (the defaults when chunking). Larger
+graphs or scratch/pool caps push the peak over 44.98 GiB and spill into GTT.
+Persistent chunk state is allocated before the scratch arena is enabled; do not
+enable scratch before `PrepareChunked`. At 1M the F32 K/V caches alone are
+about 41 GiB across the ten full-attention layers, so 1M still needs a
+quantized or host-offloaded KV cache in addition to the selection scaling. With `--resume` and `--save-every`,
 each checkpoint also writes `<resume>.chunk` (state plus the next example and
 token offset); resuming restores both files and continues at the saved chunk
 boundary. The chunk file is written after the device checkpoint, so if the

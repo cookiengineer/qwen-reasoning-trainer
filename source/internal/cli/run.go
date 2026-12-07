@@ -1677,6 +1677,15 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 		return 1
 	}
 	defer dm.Free()
+	poolCap := uint64(12 << 30)
+	if graphT != T {
+		poolCap = 1 << 30
+	}
+	if v := os.Getenv("QWEN4_POOL_GB"); v != "" {
+		if n, perr := strconv.ParseUint(v, 10, 64); perr == nil {
+			poolCap = n << 30
+		}
+	}
 	if graphT != T {
 		if err := dm.SetChunkSize(graphT); err != nil {
 			fmt.Fprintln(stderr, "error:", err)
@@ -1694,6 +1703,11 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 			dm.SetQSA(false)
 			fmt.Fprintln(stderr, "note: QWEN4_QSA_DEVICE is not set; chunked training uses dense attention")
 		}
+		// Allocate persistent chunk state before the scratch arena is enabled.
+		if err := dm.PrepareChunked(T); err != nil {
+			fmt.Fprintln(stderr, "error: prepare chunk state:", err)
+			return 1
+		}
 	}
 	if o.out == "" {
 		// Adapter-only runs do not need the host weight bytes; releasing them
@@ -1703,7 +1717,7 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 		debug.FreeOSMemory()
 	}
 	dm.SetCheckpoint(o.checkpoint)
-	trimBackendPool(be)
+	trimBackendPool(be, poolCap)
 	if cfg.LogLevel != "quiet" {
 		logMemory(stderr, "device model resident")
 	}
@@ -1713,7 +1727,7 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
-	trimBackendPool(be)
+	trimBackendPool(be, poolCap)
 	if o.checkpoint {
 		if sc, ok := be.(interface{ EnableScratch(uint64) error }); ok {
 			scratch := uint64(3<<30) + uint64(graphT)*(16<<20)
@@ -1723,7 +1737,19 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 			if scratch > 12<<30 {
 				scratch = 12 << 30
 			}
-			if err := sc.EnableScratch(scratch); err != nil {
+			// Chunked training keeps activations chunk-sized; leave VRAM for
+			// the KV caches and selection buffers on 48 GiB cards.
+			if graphT != T {
+				scratch = 2 << 30
+			}
+			if v := os.Getenv("QWEN4_SCRATCH_GB"); v != "" {
+				if n, perr := strconv.ParseUint(v, 10, 64); perr == nil {
+					scratch = n << 30
+				}
+			}
+			if scratch == 0 {
+				// Explicitly disabled.
+			} else if err := sc.EnableScratch(scratch); err != nil {
 				fmt.Fprintf(stderr, "warning: device scratch arena unavailable: %v\n", err)
 			} else if cfg.LogLevel != "quiet" {
 				fmt.Fprintf(stderr, "device scratch arena: %s (seq len %d)\n", humanBytes(int64(scratch)), graphT)
@@ -2576,7 +2602,7 @@ func fileModelBytes(path string) uint64 {
 // must Close it.
 // trimBackendPool releases cached one-off upload buffers when the backend
 // supports it, so the training loop can reuse the pool for its own shapes.
-func trimBackendPool(be compute.Backend) {
+func trimBackendPool(be compute.Backend, poolCap uint64) {
 	type poolTrimmer interface{ TrimPool() }
 	if err := be.Sync(); err != nil {
 		return
@@ -2587,7 +2613,7 @@ func trimBackendPool(be compute.Backend) {
 	// Keep enough recycled activation buffers for a whole MoE batch so the
 	// training loop does not churn vkAllocateMemory/vkFreeMemory per expert.
 	if c, ok := be.(interface{ SetPoolCap(uint64) }); ok {
-		c.SetPoolCap(12 << 30)
+		c.SetPoolCap(poolCap)
 	}
 }
 

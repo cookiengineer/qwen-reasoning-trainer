@@ -159,10 +159,24 @@ func expertView(be compute.Backend, parentBase compute.Buffer, parent, view *qwe
 	return be.UploadWeight(view.Typ, view.Raw, view.Dims)
 }
 
+// FreeGroupedGrads releases the expert-gradient arenas retained by the last
+// grouped backward. Call it only after the gradients have been copied or
+// accumulated into owned buffers.
+func (d *DeviceMoE) FreeGroupedGrads() {
+	if d == nil || d.be == nil {
+		return
+	}
+	for _, b := range d.groupedGrads {
+		d.be.Free(b)
+	}
+	d.groupedGrads = nil
+}
+
 func (d *DeviceMoE) Free() {
 	if d == nil || d.be == nil {
 		return
 	}
+	d.FreeGroupedGrads()
 	d.be.Free(d.router)
 	d.be.Free(d.sharedInp)
 	d.be.Free(d.gateExpsBase)
