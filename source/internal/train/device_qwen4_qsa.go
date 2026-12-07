@@ -2,6 +2,8 @@ package train
 
 import (
 	"fmt"
+	"math"
+	"sort"
 
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen4"
@@ -338,6 +340,87 @@ func (d *DeviceQwen4Attention) ensureQSA(maxSeq, T, r, block, budget, idxDim, nI
 	return nil
 }
 
+func (d *DeviceQwen4Attention) refineGroups(qIdx, pooled compute.Buffer, positions []int32, b, block, r, nGroups, budget, idxDim, nIdx int, cand []int32) ([]int32, error) {
+	viewer, ok := d.be.(compute.WeightViewBackend)
+	if !ok {
+		return nil, fmt.Errorf("train: backend lacks weight views")
+	}
+	if len(cand) == 0 {
+		return nil, nil
+	}
+	b0 := b * block
+	if b0 >= len(positions) {
+		b0 = len(positions) - 1
+	}
+	qView, err := viewer.WeightView(qIdx, 0, []int{nIdx * idxDim, len(positions)})
+	if err != nil {
+		return nil, err
+	}
+	qRows, err := d.be.GetRows(qView, []int32{int32(b0)})
+	if err != nil {
+		return nil, err
+	}
+	q, err := d.be.Download(qRows)
+	d.be.Free(qRows)
+	if err != nil {
+		return nil, err
+	}
+	pView, err := viewer.WeightView(pooled, 0, []int{idxDim, d.qsa.capacity})
+	if err != nil {
+		return nil, err
+	}
+	idx := make([]int32, len(cand))
+	for i, g := range cand {
+		idx[i] = g
+	}
+	pRows, err := d.be.GetRows(pView, idx)
+	if err != nil {
+		return nil, err
+	}
+	p, err := d.be.Download(pRows)
+	d.be.Free(pRows)
+	if err != nil {
+		return nil, err
+	}
+	nComplete := int(positions[b0]) / r
+	inv := float32(1 / math.Sqrt(float64(idxDim)))
+	type scored struct {
+		s float32
+		g int32
+	}
+	ss := make([]scored, 0, len(cand))
+	for ci, g := range cand {
+		if int(g) >= nComplete || int(g) >= nGroups {
+			continue
+		}
+		var sum float32
+		for h := 0; h < nIdx; h++ {
+			var dot float32
+			for dd := 0; dd < idxDim; dd++ {
+				dot += q.F32[h*idxDim+dd] * p.F32[ci*idxDim+dd]
+			}
+			if dot > 0 {
+				sum += dot
+			}
+		}
+		ss = append(ss, scored{s: sum * inv, g: g})
+	}
+	sort.Slice(ss, func(i, j int) bool {
+		if ss[i].s == ss[j].s {
+			return ss[i].g < ss[j].g
+		}
+		return ss[i].s > ss[j].s
+	})
+	if len(ss) > budget {
+		ss = ss[:budget]
+	}
+	out := make([]int32, len(ss))
+	for i := range ss {
+		out[i] = ss[i].g
+	}
+	return out, nil
+}
+
 // qsaDeviceSelect runs the resident pool/prepare/score/top-k path and expands
 // the selected groups into per-query token indices for the attention path.
 func (d *DeviceQwen4Attention) qsaDeviceSelect(qbe compute.Qwen4QSABackend, qRaw, kRaw compute.Buffer, positions []int32) ([][]int32, error) {
@@ -425,12 +508,23 @@ func (d *DeviceQwen4Attention) qsaDeviceSelect(qbe compute.Qwen4QSABackend, qRaw
 			if keep > d.qsa.superBudget {
 				keep = d.qsa.superBudget
 			}
-			gs := make([]int32, 0, budget)
-			for k := 0; k < keep && len(gs) < budget; k++ {
+			cand := make([]int32, 0, budget*2)
+			seen := map[int32]struct{}{}
+			for k := 0; k < keep; k++ {
 				base := int(sg.F32[b*d.qsa.superBudget+k]) * superSize
-				for g := base; g < base+superSize && g < d.qsa.nGroups && len(gs) < budget; g++ {
-					gs = append(gs, int32(g))
+				for g := base; g < base+superSize && g < d.qsa.nGroups; g++ {
+					g32 := int32(g)
+					if _, ok := seen[g32]; ok {
+						continue
+					}
+					seen[g32] = struct{}{}
+					cand = append(cand, g32)
 				}
+			}
+			gs, err := d.refineGroups(d.qsa.qIdx, d.qsa.pooled, positions, b, block, r,
+				d.qsa.nGroups, budget, idxDim, nIdx, cand)
+			if err != nil {
+				return nil, err
 			}
 			b0 := b * block
 			nComplete := int(positions[b0]) / r
