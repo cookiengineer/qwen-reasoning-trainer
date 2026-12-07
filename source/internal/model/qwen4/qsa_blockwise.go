@@ -446,8 +446,18 @@ func QSASuperSize() int {
 	return 64
 }
 
-// QSAHierarchyEnabled selects coarse super-group selection.
-func QSAHierarchyEnabled() bool { return os.Getenv("QWEN4_QSA_HIER") == "1" }
+// QSAHierarchyEnabledFor selects super-group selection. QWEN4_QSA_HIER=1/0
+// forces it; by default it activates once enough groups exist for the scan to
+// dominate.
+func QSAHierarchyEnabledFor(nGroups int) bool {
+	switch os.Getenv("QWEN4_QSA_HIER") {
+	case "1":
+		return true
+	case "0":
+		return false
+	}
+	return nGroups > 8192
+}
 
 // QSASuperBudget returns how many super-groups a block keeps. The default is
 // the minimum needed to cover the group budget.

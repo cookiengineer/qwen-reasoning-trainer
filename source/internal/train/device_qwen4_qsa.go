@@ -482,7 +482,7 @@ func (d *DeviceQwen4Attention) qsaDeviceSelect(qbe compute.Qwen4QSABackend, qRaw
 		return nil, err
 	}
 	sel := make([][]int32, T)
-	if qwen4.QSAHierarchyEnabled() && d.qsa.nSupers > 0 {
+	if qwen4.QSAHierarchyEnabledFor(d.qsa.nGroups) && d.qsa.nSupers > 0 {
 		superR := r * qwen4.QSASuperSize()
 		superCfg := qc
 		superCfg.R = superR
