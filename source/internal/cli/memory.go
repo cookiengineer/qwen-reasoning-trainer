@@ -8,6 +8,10 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/compute/vulkan"
+	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen4"
 )
 
 // logMemory writes a one-line memory snapshot (process RSS plus GPU GTT/VRAM
@@ -103,4 +107,40 @@ func readIntFile(path string) int64 {
 		return 0
 	}
 	return v
+}
+
+// logDeviceStats prints live and peak device allocation counters when the
+// backend exposes them.
+func logDeviceStats(w io.Writer, label string, be compute.Backend) {
+	s, ok := be.(interface{ Stats() vulkan.Stats })
+	if !ok {
+		return
+	}
+	st := s.Stats()
+	fmt.Fprintf(w, "memory[%s]: device=%s peak=%s pooled=%s\n", label,
+		humanBytes(int64(st.DeviceBytes)), humanBytes(int64(st.PeakDeviceBytes)), humanBytes(int64(st.PooledBytes)))
+}
+
+// logQwen4KVEstimate reports the flat F32 and Q8 KV budgets plus QSA group
+// counts for the selected sequence length.
+func logQwen4KVEstimate(w io.Writer, cfg *qwen4.Config, T int) {
+	fullAttn := 0
+	for il := 0; il < cfg.NLayer; il++ {
+		if !cfg.IsRecurrent(il) {
+			fullAttn++
+		}
+	}
+	if fullAttn == 0 || cfg.HeadDim <= 0 || cfg.NHeadKV <= 0 {
+		return
+	}
+	f32 := int64(fullAttn) * 2 * int64(T) * int64(cfg.HeadDim) * int64(cfg.NHeadKV) * 4
+	blocks := int64((cfg.HeadDim + 31) / 32)
+	q8 := int64(fullAttn) * 2 * int64(T) * int64(cfg.NHeadKV) * blocks * 34
+	r := 4
+	if len(cfg.Compress) > 0 && cfg.Compress[0] > 0 {
+		r = cfg.Compress[0]
+	}
+	groups := int64(T / r)
+	fmt.Fprintf(w, "memory estimate[%d]: f32_kv=%s q8_kv=%s qsa_groups=%d\n",
+		T, humanBytes(f32), humanBytes(q8), groups)
 }

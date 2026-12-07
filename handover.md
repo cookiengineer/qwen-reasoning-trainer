@@ -266,6 +266,11 @@ Phase 4 device chunking is complete for forward and backward attention:
   backward scatters only chunk-local dK/dV with float atomics
 - real 35B QSA at 4096 tokens (chunk 512, block 128) completes; peak 45.05 GiB,
   so a small GTT spill. `QWEN4_POOL_GB=0` can trim it
+- dev memory accounting: at seq 1024 the steady live device footprint is
+  26.36 GiB (model 22.75 + optimizer 0.61 + scratch 2 + pool 1); the 44.82 GiB
+  peak is a per-chunk transient. F32 KV 40 MiB vs Q8 10.6 MiB at this length;
+  at 1M Q8 KV is ~10.9 GiB, so steady state should fit but the chunk transient
+  must be reduced before assuming 1M
 - 1M remains blocked by the ~41 GiB F32 K/V cache for the ten full-attention
   layers; a quantized device cache is the likely final form
 

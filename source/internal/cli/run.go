@@ -1724,6 +1724,7 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 			fmt.Fprintln(stderr, "error: prepare chunk state:", err)
 			return 1
 		}
+		logQwen4KVEstimate(stderr, qcfg, T)
 	}
 	if o.out == "" {
 		// Adapter-only runs do not need the host weight bytes; releasing them
@@ -1736,6 +1737,7 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 	trimBackendPool(be, poolCap)
 	if cfg.LogLevel != "quiet" {
 		logMemory(stderr, "device model resident")
+		logDeviceStats(stderr, "device model resident", be)
 	}
 	fmt.Fprintln(stderr, "allocating device optimizer state...")
 	opt, err := train.NewDeviceAdamW(be, train.DefaultAdamW(float32(o.lr)), dm.AdapterLins())
@@ -1744,6 +1746,9 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 		return 1
 	}
 	trimBackendPool(be, poolCap)
+	if cfg.LogLevel != "quiet" {
+		logDeviceStats(stderr, "optimizer resident", be)
+	}
 	if o.checkpoint {
 		if sc, ok := be.(interface{ EnableScratch(uint64) error }); ok {
 			scratch := uint64(3<<30) + uint64(graphT)*(16<<20)
@@ -1769,6 +1774,7 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 				fmt.Fprintf(stderr, "warning: device scratch arena unavailable: %v\n", err)
 			} else if cfg.LogLevel != "quiet" {
 				fmt.Fprintf(stderr, "device scratch arena: %s (seq len %d)\n", humanBytes(int64(scratch)), graphT)
+				logDeviceStats(stderr, "scratch configured", be)
 			}
 		}
 	}
@@ -1899,6 +1905,7 @@ func runQwen4DeviceTrain(cfg *Config, set *gguf.Set, w *qwen4.Weights, qcfg *qwe
 		fmt.Fprintf(stderr, "step %d/%d: loss %.4f lr %.2e  %s/step  elapsed %s  eta %s\n",
 			step+1, o.steps, loss, sched(step),
 			dt.Round(time.Millisecond), elapsed.Round(time.Second), remaining.Round(time.Second))
+		logDeviceStats(stderr, fmt.Sprintf("step %d", step+1), be)
 	}
 	hist, err := tr.Run(data, sched, onStep)
 	if err != nil {
