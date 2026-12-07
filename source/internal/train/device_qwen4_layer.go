@@ -12,6 +12,19 @@ import (
 	"github.com/cookiengineer/qwen-reasoning-trainer/internal/model/qwen4"
 )
 
+func humanBytesTrain(v uint64) string {
+	const unit = 1024
+	if v < unit {
+		return fmt.Sprintf("%d B", v)
+	}
+	div, exp := uint64(unit), 0
+	for n := v / unit; n >= unit; n /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.2f %ciB", float64(v)/float64(div), "KMGTPE"[exp])
+}
+
 // resetScratch rewinds the backend's temporary arena when supported.
 func resetScratch(be compute.Backend) {
 	if r, ok := be.(interface{ ResetScratch() }); ok {
@@ -1520,6 +1533,13 @@ func (m *DeviceQwen4Model) forwardBackwardChunkedRange(tokens, targets, position
 		m.be.EndScope(keep...)
 		if err := m.be.Sync(); err != nil {
 			return 0, nil, nil, err
+		}
+		if os.Getenv("QWEN4_TRACE_MEM") != "" {
+			if mem, ok := m.be.(interface{ DeviceMemory() (uint64, uint64) }); ok {
+				live, peak := mem.DeviceMemory()
+				fmt.Fprintf(os.Stderr, "chunk %d..%d: device_live=%s device_peak=%s\n",
+					pos, stop, humanBytesTrain(live), humanBytesTrain(peak))
+			}
 		}
 		resetScratch(m.be)
 	}

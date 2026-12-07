@@ -1319,6 +1319,13 @@ func (b *Backend) poolPut(buf *buffer) bool {
 	return true
 }
 
+// DeviceMemory returns the live and peak device allocation bytes.
+func (b *Backend) DeviceMemory() (live, peak uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.deviceBytes, b.peakBytes
+}
+
 // Stats returns a snapshot of device activity counters.
 func (b *Backend) Stats() Stats {
 	b.mu.Lock()
